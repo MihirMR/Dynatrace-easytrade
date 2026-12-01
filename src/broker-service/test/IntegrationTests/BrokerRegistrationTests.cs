@@ -7,6 +7,7 @@ using EasyTrade.BrokerService.Entities.Instruments.Service;
 using EasyTrade.BrokerService.Entities.Portfolio.Service;
 using EasyTrade.BrokerService.Entities.Trades.Scheduler;
 using EasyTrade.BrokerService.Entities.Trades.Service;
+using EasyTrade.BrokerService.Helpers;
 using EasyTrade.BrokerService.Helpers.FeatureFlags;
 using EasyTrade.BrokerService.Helpers.Metrics;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature;
@@ -14,9 +15,11 @@ using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers;
 using EasyTrade.BrokerService.Test.Fakes;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenFeature;
+using OpenFeature.Model;
 
 namespace EasyTrade.BrokerService.Test.IntegrationTests
 {
@@ -24,7 +27,9 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// The shipped composition root, <c>AddBrokerServiceDependencyGroup()</c>, as the broker
     /// process builds it: what it registers for Portfolio Insights, the lifetimes it gives them,
     /// that the existing registrations stay in place, and that the host starts and skips its
-    /// startup evaluation cycle while the flag service refuses connections.
+    /// startup evaluation cycle while the flag service refuses connections. Over a plain service
+    /// collection, it also keeps a clock registered before it, and the feature reads the flag
+    /// through whichever FeatureProvider is registered.
     /// </summary>
     [Collection(BrokerHostCollection.Name)]
     public class BrokerRegistrationTests
@@ -79,13 +84,12 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             StubRecordedRequest[] readsAfterDisabled = FlagReads(stub);
 
             // Assert
-            // The Portfolio Insights registrations, each with its planned implementation.
-            Assert.IsType<AlertRepository>(services.GetService<IAlertRepository>());
-            Assert.IsType<PortfolioInsightsService>(
-                services.GetService<IPortfolioInsightsService>()
-            );
-            Assert.IsType<AlertService>(services.GetService<IAlertService>());
-            Assert.IsType<AlertEvaluationService>(services.GetService<IAlertEvaluationService>());
+            // The Portfolio Insights registrations, each with its planned implementation; the
+            // four transients give a new instance on every resolution.
+            AssertTransient<IAlertRepository, AlertRepository>(services);
+            AssertTransient<IPortfolioInsightsService, PortfolioInsightsService>(services);
+            AssertTransient<IAlertService, AlertService>(services);
+            AssertTransient<IAlertEvaluationService, AlertEvaluationService>(services);
             Assert.IsType<PortfolioInsightsFeature>(feature);
             Assert.NotNull(gate);
             Assert.NotNull(metrics);
@@ -166,6 +170,74 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Null(stopFailure);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AddBrokerServiceDependencyGroup_TimeProvider_ShouldKeepExplicitOverride(
+            bool registeredFirst
+        )
+        {
+            // Arrange
+            // A plain collection, because the host's own overrides are registered after the
+            // composition root and would win whatever the root registers.
+            ServiceCollection services = new();
+            TimeProvider expected = registeredFirst
+                ? new ManualTimeProvider()
+                : TimeProvider.System;
+            if (registeredFirst)
+            {
+                services.AddSingleton(expected);
+            }
+
+            // Act
+            services.AddBrokerServiceDependencyGroup();
+            using ServiceProvider provider = services.BuildServiceProvider();
+            TimeProvider resolved = provider.GetRequiredService<TimeProvider>();
+
+            // Assert
+            // A clock registered first is kept; otherwise the system clock is the only one.
+            Assert.Same(expected, resolved);
+            Assert.Single(services, descriptor => descriptor.ServiceType == typeof(TimeProvider));
+        }
+
+        [Fact]
+        public async Task AddBrokerServiceDependencyGroup_SubstitutedProvider_ShouldReadThroughIt()
+        {
+            // Arrange
+            // No flag-service address or HTTP client is registered, so a feature that built its
+            // own provider over the flag connector could not read the flag: only a read through
+            // the registered FeatureProvider singleton answers enabled.
+            ServiceCollection services = new();
+            services.AddLogging();
+            services.AddBrokerServiceDependencyGroup();
+            RecordingFeatureProvider substitute = new();
+            services.Replace(ServiceDescriptor.Singleton<FeatureProvider>(substitute));
+            await using ServiceProvider provider = services.BuildServiceProvider();
+            IPortfolioInsightsFeature feature =
+                provider.GetRequiredService<IPortfolioInsightsFeature>();
+
+            // Act
+            bool enabled = await feature.IsEnabledAsync(CancellationToken.None);
+
+            // Assert
+            Assert.True(enabled);
+            string resolvedKey = Assert.Single(substitute.ResolvedKeys);
+            Assert.Equal(Constants.PortfolioInsightsEnabled, resolvedKey);
+        }
+
+        // Resolves the service twice from one scope: the planned implementation both times, as
+        // two distinct instances, which neither a scoped nor a singleton registration gives.
+        private static void AssertTransient<TService, TImplementation>(IServiceProvider scope)
+            where TService : class
+            where TImplementation : TService
+        {
+            TService first = scope.GetRequiredService<TService>();
+            TService second = scope.GetRequiredService<TService>();
+            Assert.IsType<TImplementation>(first);
+            Assert.IsType<TImplementation>(second);
+            Assert.NotSame(first, second);
+        }
+
         private static StubRecordedRequest[] FlagReads(StubHttpServer stub)
         {
             return stub
@@ -187,6 +259,104 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     BrokerTestHost.AlertEvaluationSkippedMessage,
                     StringComparison.Ordinal
                 );
+        }
+
+        /// <summary>
+        /// Stands in for the registered <see cref="FeatureProvider"/> singleton and records the
+        /// key of every boolean read. It answers the portfolio insights flag enabled, naming that
+        /// flag as <see cref="PluginProvider"/> names the flag the service answered with; any
+        /// other key gets its default, as when the service gives no answer. The feature reads
+        /// only a boolean, so the other value types are never resolved.
+        /// </summary>
+        private sealed class RecordingFeatureProvider : FeatureProvider
+        {
+            private readonly Lock _gate = new();
+            private readonly List<string> _resolvedKeys = [];
+
+            public string[] ResolvedKeys
+            {
+                get
+                {
+                    lock (_gate)
+                    {
+                        return _resolvedKeys.ToArray();
+                    }
+                }
+            }
+
+            public override Metadata GetMetadata()
+            {
+                return new Metadata("Recording feature provider");
+            }
+
+            public override Task<ResolutionDetails<bool>> ResolveBooleanValueAsync(
+                string flagKey,
+                bool defaultValue,
+                EvaluationContext? context = null,
+                CancellationToken cancellationToken = default
+            )
+            {
+                lock (_gate)
+                {
+                    _resolvedKeys.Add(flagKey);
+                }
+                if (flagKey != Constants.PortfolioInsightsEnabled)
+                {
+                    return Task.FromResult(new ResolutionDetails<bool>(flagKey, defaultValue));
+                }
+                return Task.FromResult(
+                    new ResolutionDetails<bool>(
+                        flagKey,
+                        true,
+                        flagMetadata: new ImmutableMetadata(
+                            new Dictionary<string, object>
+                            {
+                                [PluginProvider.FlagIdMetadataKey] = flagKey,
+                            }
+                        )
+                    )
+                );
+            }
+
+            public override Task<ResolutionDetails<string>> ResolveStringValueAsync(
+                string flagKey,
+                string defaultValue,
+                EvaluationContext? context = null,
+                CancellationToken cancellationToken = default
+            )
+            {
+                throw new NotSupportedException();
+            }
+
+            public override Task<ResolutionDetails<int>> ResolveIntegerValueAsync(
+                string flagKey,
+                int defaultValue,
+                EvaluationContext? context = null,
+                CancellationToken cancellationToken = default
+            )
+            {
+                throw new NotSupportedException();
+            }
+
+            public override Task<ResolutionDetails<double>> ResolveDoubleValueAsync(
+                string flagKey,
+                double defaultValue,
+                EvaluationContext? context = null,
+                CancellationToken cancellationToken = default
+            )
+            {
+                throw new NotSupportedException();
+            }
+
+            public override Task<ResolutionDetails<Value>> ResolveStructureValueAsync(
+                string flagKey,
+                Value defaultValue,
+                EvaluationContext? context = null,
+                CancellationToken cancellationToken = default
+            )
+            {
+                throw new NotSupportedException();
+            }
         }
     }
 }

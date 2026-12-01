@@ -31,8 +31,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
     /// caller cancellation, the read deadline and the Warning logged for an unreadable flag; of
     /// the token path through <see cref="PluginProvider"/> and
     /// <see cref="FeatureFlagServiceConnector"/>, including the unchanged token-less request that
-    /// problem-pattern reads send; of how <see cref="PortfolioInsightsFeatureGate"/> uses the
-    /// read when its request is aborted; and of <see cref="PortfolioInsightsFeatureMatcherPolicy"/>,
+    /// problem-pattern reads send; of how <see cref="PortfolioInsightsFeatureGate"/> uses the read
+    /// when its request is aborted; and of <see cref="PortfolioInsightsFeatureMatcherPolicy"/>,
     /// which takes the gate's decision while the request is routed. Each feature is built over a
     /// provider instance and the gate and policy over fake features, so the process-wide
     /// OpenFeature API is never touched.
@@ -50,11 +50,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         // Bounds every read, so a regression that hangs fails its test instead of the run.
         private static readonly TimeSpan ReadBound = TimeSpan.FromSeconds(10);
 
-        // Both sides of the fixed 2 s read deadline, as literals rather than the feature's own
-        // value, so a changed deadline fails: the lower bound allows for timer granularity and
-        // the upper for scheduling jitter, while any deadline of 2.5 s or more lands outside.
+        // The least time a read ended by the fixed 2 s deadline takes, below 2 s to allow for
+        // timer granularity. Host load only delays the timer and the continuation, lengthening
+        // the read, so no wall-clock upper bound applies beyond the ReadBound hang guard. The
+        // 2 s itself is asserted as a literal against PortfolioInsightsFeature.ReadDeadline, so
+        // a changed deadline fails without depending on any timing.
         private static readonly TimeSpan DeadlineLowerBound = TimeSpan.FromSeconds(1.9);
-        private static readonly TimeSpan DeadlineUpperBound = TimeSpan.FromSeconds(2.5);
 
         [Theory]
         [InlineData(SwitchableFlagMode.Enabled, true, 0)]
@@ -108,15 +109,16 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Assert
             Assert.Equal(
                 new DeadlineRead(
+                    ConfiguredDeadline: TimeSpan.FromSeconds(2),
                     Enabled: false,
-                    EndedAtDeadline: true,
+                    EndedNoEarlierThanDeadline: true,
                     ConnectorTokenCancelled: true,
                     WarningReasons: "timeout"
                 ),
                 new DeadlineRead(
+                    PortfolioInsightsFeature.ReadDeadline,
                     enabled,
-                    (stopwatch.Elapsed >= DeadlineLowerBound)
-                        && (stopwatch.Elapsed < DeadlineUpperBound),
+                    stopwatch.Elapsed >= DeadlineLowerBound,
                     connector.ObservedCancellation,
                     string.Join(
                         ",",
@@ -154,10 +156,19 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Act
             caller.Cancel();
-            _ = await Record.ExceptionAsync(() => read.WaitAsync(ReadBound));
+            Exception? error = await Record.ExceptionAsync(() => read.WaitAsync(ReadBound));
 
             // Assert
-            Assert.Empty(subject.Logger.Sink.ByLevel(LogLevel.Warning));
+            // Only a read that ended in cancellation has finished logging, so the outcome is
+            // part of the check: the bound's TimeoutException for a read that never settles, or
+            // a value for a swallowed cancellation, fails it even with no Warning logged.
+            Assert.Equal(
+                (true, 0),
+                (
+                    error is OperationCanceledException,
+                    subject.Logger.Sink.ByLevel(LogLevel.Warning).Count
+                )
+            );
         }
 
         [Fact]
@@ -497,12 +508,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
 
             // Act
-            _ = await Record.ExceptionAsync(
+            Exception? error = await Record.ExceptionAsync(
                 () => feature.IsEnabledAsync(caller.Token).WaitAsync(ReadBound)
             );
 
             // Assert
-            Assert.Empty(sink.ByLevel(LogLevel.Warning));
+            // Only a read that ended in cancellation has finished logging, so the outcome is part
+            // of the check: a value, or the bound's TimeoutException, fails it with no Warning.
+            Assert.Equal(
+                (true, 0),
+                (error is OperationCanceledException, sink.ByLevel(LogLevel.Warning).Count)
+            );
         }
 
         [Theory]
@@ -1170,7 +1186,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
         }
 
-        /// <summary>A flag read that always answers <paramref name="enabled"/> and counts calls.</summary>
+        /// <summary>
+        /// A flag read that always answers <paramref name="enabled"/> and counts calls.
+        /// </summary>
         private sealed class FixedFeature(bool enabled) : IPortfolioInsightsFeature
         {
             private int _calls;
@@ -1255,7 +1273,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             return Assert.Single(builder.Metadata).GetType();
         }
 
-        /// <summary>Applies each convention it is given straight to <paramref name="builder"/>.</summary>
+        /// <summary>
+        /// Applies each convention it is given straight to <paramref name="builder"/>.
+        /// </summary>
         private sealed class ConventionCollector(EndpointBuilder builder)
             : IEndpointConventionBuilder
         {
@@ -1310,12 +1330,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         );
 
         /// <summary>
-        /// What a read ended by the deadline showed, compared whole so one assertion reports
-        /// every part that differs.
+        /// The deadline the feature is configured with and what a read ended by it showed,
+        /// compared whole so one assertion reports every part that differs.
         /// </summary>
         private sealed record DeadlineRead(
+            TimeSpan ConfiguredDeadline,
             bool Enabled,
-            bool EndedAtDeadline,
+            bool EndedNoEarlierThanDeadline,
             bool ConnectorTokenCancelled,
             string WarningReasons
         );

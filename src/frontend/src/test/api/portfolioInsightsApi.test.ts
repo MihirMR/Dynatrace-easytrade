@@ -130,6 +130,88 @@ function rejectionOf(pending: Promise<unknown>): Promise<unknown> {
     )
 }
 
+/**
+ * Maps each top-level member name of a JSON object text to the raw source
+ * text of its value, in any member order and with any insignificant
+ * whitespace, so a number token is compared exactly as sent and never
+ * through a JavaScript Number. `undefined` unless the text is a JSON object.
+ */
+function jsonMemberTokens(text: string): Map<string, string> | undefined {
+    let parsed: unknown
+    try {
+        parsed = JSON.parse(text)
+    } catch {
+        return undefined
+    }
+    if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+    ) {
+        return undefined
+    }
+    // The text is now one valid JSON object, so the walk below only finds
+    // where each member name and value starts and ends.
+    const skipWhitespace = (from: number): number => {
+        let at = from
+        while (/[ \t\n\r]/.test(text.charAt(at))) {
+            at += 1
+        }
+        return at
+    }
+    const stringEnd = (opening: number): number => {
+        let at = opening + 1
+        while (at < text.length && text.charAt(at) !== '"') {
+            at += text.charAt(at) === "\\" ? 2 : 1
+        }
+        return at + 1
+    }
+    // A nested object or array ends at its matching bracket, counting only
+    // brackets outside strings; a number or literal at whitespace, `,` or `}`.
+    const valueEnd = (start: number): number => {
+        const first = text.charAt(start)
+        if (first === '"') {
+            return stringEnd(start)
+        }
+        let at = start
+        if (first !== "{" && first !== "[") {
+            while (at < text.length && !/[ \t\n\r,}]/.test(text.charAt(at))) {
+                at += 1
+            }
+            return at
+        }
+        let depth = 0
+        do {
+            const char = text.charAt(at)
+            if (char === '"') {
+                at = stringEnd(at)
+                continue
+            }
+            if (char === "{" || char === "[") {
+                depth += 1
+            } else if (char === "}" || char === "]") {
+                depth -= 1
+            }
+            at += 1
+        } while (depth > 0 && at < text.length)
+        return at
+    }
+    const members = new Map<string, string>()
+    let at = skipWhitespace(skipWhitespace(0) + 1)
+    while (at < text.length && text.charAt(at) !== "}") {
+        const nameEnd = stringEnd(at)
+        const name: unknown = JSON.parse(text.slice(at, nameEnd))
+        const valueStart = skipWhitespace(skipWhitespace(nameEnd) + 1)
+        const end = valueEnd(valueStart)
+        members.set(String(name), text.slice(valueStart, end))
+        at = skipWhitespace(end)
+        if (text.charAt(at) === ",") {
+            at = skipWhitespace(at + 1)
+        }
+    }
+    return members
+}
+
 function apiErrorShape(error: unknown) {
     return {
         isApiError: error instanceof ApiError,
@@ -562,6 +644,62 @@ it.each(alertReads)(
     }
 )
 
+const acknowledgedTriggeredAlert: Alert = {
+    ...triggeredAlert,
+    id: "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e52",
+    triggeredAt: "2026-01-15T10:50:00.000Z",
+    acknowledged: true,
+}
+
+// Omitted means true, unacknowledged only; false reads all, acknowledged too.
+const unacknowledgedOptions: {
+    option: string
+    call: () => Promise<Alert[]>
+    url: string
+    entries: Alert[]
+}[] = [
+    {
+        option: "omitted",
+        call: () => listAlertNotifications(accountId),
+        url: notificationsUrl,
+        entries: [triggeredAlert, disabledTriggeredAlert],
+    },
+    {
+        option: "true",
+        call: () => listAlertNotifications(accountId, true),
+        url: notificationsUrl,
+        entries: [triggeredAlert, disabledTriggeredAlert],
+    },
+    {
+        option: "false",
+        call: () => listAlertNotifications(accountId, false),
+        url: `${services.broker()}/alerts/notifications?accountId=${accountId}&unacknowledged=false`,
+        entries: [
+            triggeredAlert,
+            acknowledgedTriggeredAlert,
+            disabledTriggeredAlert,
+        ],
+    },
+]
+
+it.each(unacknowledgedOptions)(
+    "listAlertNotifications_unacknowledgedOption_requestsMatchingQuery ($option)",
+    async ({ call, url, entries }) => {
+        const fetchSpy = stubFetch({
+            method: "GET",
+            url,
+            respond: respondWith({ results: entries }),
+        })
+
+        const alerts = await call()
+
+        expect({
+            alerts,
+            urls: fetchSpy.mock.calls.map(([input]) => requestUrl(input)),
+        }).toEqual({ alerts: entries, urls: [url] })
+    }
+)
+
 // A row the list accepts as armed is malformed as a notification: one without
 // its trigger time and value would show a reading the broker never took. The
 // message names only the failing field: no URL, account id or value.
@@ -844,14 +982,12 @@ it.each(featureRequests)(
     }
 )
 
-// Asserted on the raw body text: parsing it would turn the token into a
-// Number and round 9999999999.99999999 to 10000000000.
+// The threshold is asserted as its raw token in the body text: parsing it
+// would turn the token into a Number and round 9999999999.99999999 to
+// 10000000000.
 it.each([
-    {
-        input: "9999999999.99999999",
-        token: /"threshold":\s*9999999999\.99999999[,}]/,
-    },
-    { input: "1.500", token: /"threshold":\s*1\.5[,}]/ },
+    { input: "9999999999.99999999", token: "9999999999.99999999" },
+    { input: "1.500", token: "1.5" },
 ])(
     "createAlert_threshold_sentAsExactToken ($input)",
     async ({ input, token }) => {
@@ -874,7 +1010,25 @@ it.each([
 
         await createAlert(request)
 
-        expect(sentBody).toEqual(expect.stringMatching(token))
+        const bodyToken =
+            typeof sentBody === "string"
+                ? jsonMemberTokens(sentBody)?.get("threshold")
+                : undefined
+        const otherFields: unknown =
+            typeof sentBody === "string"
+                ? JSON.parse(sentBody, (name: string, value: unknown) =>
+                      name === "threshold" ? undefined : value
+                  )
+                : undefined
+        expect({ bodyToken, otherFields }).toEqual({
+            bodyToken: token,
+            otherFields: {
+                accountId,
+                type: "TARGET_PRICE",
+                instrumentId,
+                direction: "ABOVE",
+            },
+        })
     }
 )
 
@@ -1145,13 +1299,30 @@ it.each([
 
     const bodyToken =
         typeof sentBody === "string"
-            ? /"threshold":([^,}]+)\}$/.exec(sentBody)?.[1]
+            ? jsonMemberTokens(sentBody)?.get("threshold")
+            : undefined
+    const otherFields: unknown =
+        typeof sentBody === "string"
+            ? JSON.parse(sentBody, (name: string, value: unknown) =>
+                  name === "threshold" ? undefined : value
+              )
             : undefined
     expect({
         alert: created.alert,
         threshold: created.threshold,
         bodyToken,
-    }).toEqual({ alert, threshold: sent, bodyToken: sent })
+        otherFields,
+    }).toEqual({
+        alert,
+        threshold: sent,
+        bodyToken: sent,
+        otherFields: {
+            accountId,
+            type: "TARGET_PRICE",
+            instrumentId,
+            direction: "ABOVE",
+        },
+    })
 })
 
 // A typed-API caller that bypasses the form is held to the same grammar,

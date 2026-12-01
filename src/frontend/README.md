@@ -74,15 +74,19 @@ make redeploy services=frontend   # rebuild and recreate it in the running stack
     discarded, and an open `/insights` page leaves for `/home`. A direct visit
     to `/insights` while the flag is off redirects to `/home`. When the flag
     turns on again, the data is loaded afresh.
-  - Triggered alerts raise one Toast per alert arming per browser tab. The
-    deduplication key `${accountId}:${id}:${armingRevision}` is kept in
-    `sessionStorage` under `portfolio-insights.notified`, so a reload does not
-    repeat a Toast, an independently opened tab shows it once more, and a
-    re-armed alert that triggers again toasts again. When `sessionStorage`
-    rejects the write (quota exceeded or storage disabled), the open page
-    still remembers the key, so it toasts once there, but a reload can show it
-    once more. The server's `acknowledged` flag is the state of record, shown
-    in the notifications list; "Acknowledge" removes the item.
+  - Triggered alerts raise at most one Toast per alert arming per browser tab,
+    and a tab toasts only an arming that its notifications poll returns while
+    the arming is still unacknowledged. The deduplication key
+    `${accountId}:${id}:${armingRevision}` is kept in `sessionStorage` under
+    `portfolio-insights.notified`, so a reload does not repeat a Toast, an
+    independently opened tab shows it once more if its poll still finds the
+    arming unacknowledged, and a re-armed alert that triggers again toasts
+    again. When `sessionStorage` rejects the write (quota exceeded or storage
+    disabled), the open page still remembers the key, so it toasts once there,
+    but a reload can show it once more. The server's `acknowledged` flag is the
+    state of record. The notifications list shows only unacknowledged
+    triggers, and "Acknowledge" removes the item from it; a tab whose poll
+    reads the arming after that never toasts it.
   - Endpoints, the startup variable `ENABLE_PORTFOLIO_INSIGHTS`, the database-recreate note and a demo walkthrough: see [Portfolio insights (demo feature)](../../README.md#portfolio-insights-demo-feature).
 
 ---
@@ -100,19 +104,29 @@ make redeploy services=frontend   # rebuild and recreate it in the running stack
 It also matches the `instrument-card` and `owned-instrument` **class names**.
 
 Changing or removing one of those ids, changing the element's tag, or renaming
-those classes **breaks load generation**, and nothing in this project's tests
-will catch it. Check `selectors.ts` before touching markup, and keep ids unique.
+those classes **breaks load generation**. The frontend tests cover only part of
+that contract: `src/frontend/src/test/navigation/Navigation.test.tsx` checks
+the ids, hrefs, text and `nav-link` class of the five existing sidebar links
+(`nav-home`, `nav-instruments`, `nav-deposit`, `nav-withdraw` and
+`nav-credit-card`), and no frontend test checks the other existing ids or
+classes in `selectors.ts`, so passing tests are no substitute for reading it.
+Check `selectors.ts` before touching markup, and keep ids unique.
 
 ### Portfolio Insights ids and classes
 
-The `portfolio_insights_alert` visit binds further selectors in
-`src/loadgen/src/selectors.ts`, and the browser check
-`src/loadgen/verification/portfolio-insights-page-check.mjs` reads the page by
-the ids and classes below. Changing or removing one of them, changing an
-element's tag, or renaming one of the classes **breaks load generation or the
-browser check**. Check both files before touching this markup.
+The ids and classes below are one contract shared by three consumers: the
+`portfolio_insights_alert` visit, through the selectors it binds in
+`src/loadgen/src/selectors.ts`; the browser check
+`src/loadgen/verification/portfolio-insights-page-check.mjs`; and the frontend
+tests under `src/frontend/src/test/`. Each list below names the consumers that
+read it. Changing or removing one of them, changing an element's tag, or
+renaming one of the classes **breaks load generation, the browser check or the
+frontend tests**. Check `selectors.ts` and the browser check before touching
+this markup.
 
-Bound by `selectors.ts`, so the element tag matters:
+Bound by `selectors.ts`, so the element tag matters. The frontend tests query
+them too, and the browser check opens the page through the link and the root
+and reads the rows:
 
 - `a#nav-portfolio-insights`: the sidebar `NavLink`, rendered only while the
   flag is on
@@ -128,19 +142,32 @@ Bound by `selectors.ts`, so the element tag matters:
   deleted id
 - `li[data-alert-id="<id>"]` alert rows, and their `button.alert-delete`
 
-Other ids, used by the tests and the browser check: `insights-total-value`,
-`insights-total-invested`, `insights-unrealized-pnl`,
+Other ids, read by the browser check and the frontend tests:
+`insights-total-value`, `insights-total-invested`, `insights-unrealized-pnl`,
 `insights-unrealized-pnl-percent`, `insights-largest-position`,
 `insights-risk-badge`, `insights-allocations` (the allocation table),
-`insights-empty-state`, `insights-loading` (rendered inside the persistent
-`role="status"` region `insights-status`), `insights-error`,
-`insights-disclaimer`, `alerts-panel`, `alert-form`, `alert-form-error`,
-`alerts-list`, `alerts-empty` and `alert-notifications`.
+`insights-empty-state`, `alerts-panel` and `alert-notifications`.
 
-Classes: `alert-item`, `alert-toggle`, `alert-disable`, `alert-delete`,
-`alert-notification` (on items that also carry the `data-notification-id` the
-browser check reads) and `alert-acknowledge`. The browser check also observes
-the existing `.toast-container` / `.toast` elements of `ToastContext`.
+Other ids, queried by the frontend tests; the browser check reads them only
+through the id form described next: `insights-loading` (rendered inside the
+persistent `role="status"` region `insights-status`), `insights-error`,
+`insights-disclaimer`, `alert-form`, `alert-form-error`, `alerts-list` and
+`alerts-empty`.
+
+Whenever the flag is off, the browser check visits `/insights` directly and
+fails if the page shows, even for a moment, any element whose id has the
+feature's form: `nav-portfolio-insights`, `portfolio-insights`, or `insights-`,
+`alert-` or `alerts-` followed by 1 to 64 lowercase letters, digits or
+hyphens. Keep every feature id, new ones included, in that form, or that check
+cannot see it.
+
+Classes: `alert-item`, `alert-toggle`, `alert-notification` (on items that
+also carry the `data-notification-id` the browser check reads) and
+`alert-acknowledge` are read by the browser check and the frontend tests;
+`alert-disable` by the frontend tests; `alert-delete` is the class
+`selectors.ts` binds (above), and the frontend tests query it too. The browser
+check also observes the existing `.toast-container` / `.toast` elements of
+`ToastContext`.
 
 The page avoids the ids `submitButton`, `amount`, `price` and `time` that
 existing selectors use, and no existing id, class or `/feature-flags`

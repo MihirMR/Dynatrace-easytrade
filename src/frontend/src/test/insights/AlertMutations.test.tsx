@@ -150,7 +150,10 @@ let client: QueryClient
 let requests: string[] = []
 /** The raw body of every create request sent in the current case, in order. */
 let createBodies: unknown[] = []
-/** Releases the held responses still waiting. */
+/**
+ * Settles the held requests still waiting. Only `afterEach` runs them all,
+ * once the case has unmounted.
+ */
 let releases: (() => void)[] = []
 let createSpy: MockInstance<(typeof BizEvents)["alertCreate"]>
 
@@ -237,7 +240,10 @@ function hold(response: StubResponse): {
 
 /**
  * A request that is never answered: it rejects as `fetch` does once its
- * signal aborts, and records that signal in `signals`.
+ * signal aborts, and records that signal in `signals`. One that no abort
+ * ends is rejected by `afterEach`, after the case's own checks, with an error
+ * that is not an `AbortError`, so its mutation settles without passing for
+ * an aborted one.
  */
 function heldUntilAborted(signals: (AbortSignal | undefined)[]): Handler {
     return (init) => {
@@ -251,6 +257,11 @@ function heldUntilAborted(signals: (AbortSignal | undefined)[]): Handler {
                 return
             }
             signal?.addEventListener("abort", abort, { once: true })
+            // Once an abort has rejected the request, this changes nothing.
+            releases.push(() => {
+                signal?.removeEventListener("abort", abort)
+                reject(new Error("held request settled by test teardown"))
+            })
         })
     }
 }
@@ -362,9 +373,123 @@ function failAlertCreateEvent(): Error {
     return reportingError
 }
 
-/** The exact body text of a `TARGET_PRICE` `ABOVE` create carrying `token`. */
-function createBodyWith(token: string): string {
-    return `{"accountId":"${ACCOUNT_ID}","type":"TARGET_PRICE","instrumentId":"${INSTRUMENT_ID}","direction":"ABOVE","threshold":${token}}`
+/**
+ * Maps each top-level member name of a JSON object text to the raw source
+ * text of its value, in any member order and with any insignificant
+ * whitespace, so a number token is compared exactly as sent and never
+ * through a JavaScript Number. `undefined` unless the text is a JSON object.
+ */
+function jsonMemberTokens(text: string): Map<string, string> | undefined {
+    let parsed: unknown
+    try {
+        parsed = JSON.parse(text)
+    } catch {
+        return undefined
+    }
+    if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+    ) {
+        return undefined
+    }
+    // The text is now one valid JSON object, so the walk below only finds
+    // where each member name and value starts and ends.
+    const skipWhitespace = (from: number): number => {
+        let at = from
+        while (/[ \t\n\r]/.test(text.charAt(at))) {
+            at += 1
+        }
+        return at
+    }
+    const stringEnd = (opening: number): number => {
+        let at = opening + 1
+        while (at < text.length && text.charAt(at) !== '"') {
+            at += text.charAt(at) === "\\" ? 2 : 1
+        }
+        return at + 1
+    }
+    // A nested object or array ends at its matching bracket, counting only
+    // brackets outside strings; a number or literal at whitespace, `,` or `}`.
+    const valueEnd = (start: number): number => {
+        const first = text.charAt(start)
+        if (first === '"') {
+            return stringEnd(start)
+        }
+        let at = start
+        if (first !== "{" && first !== "[") {
+            while (at < text.length && !/[ \t\n\r,}]/.test(text.charAt(at))) {
+                at += 1
+            }
+            return at
+        }
+        let depth = 0
+        do {
+            const char = text.charAt(at)
+            if (char === '"') {
+                at = stringEnd(at)
+                continue
+            }
+            if (char === "{" || char === "[") {
+                depth += 1
+            } else if (char === "}" || char === "]") {
+                depth -= 1
+            }
+            at += 1
+        } while (depth > 0 && at < text.length)
+        return at
+    }
+    const members = new Map<string, string>()
+    let at = skipWhitespace(skipWhitespace(0) + 1)
+    while (at < text.length && text.charAt(at) !== "}") {
+        const nameEnd = stringEnd(at)
+        const name: unknown = JSON.parse(text.slice(at, nameEnd))
+        const valueStart = skipWhitespace(skipWhitespace(nameEnd) + 1)
+        const end = valueEnd(valueStart)
+        members.set(String(name), text.slice(valueStart, end))
+        at = skipWhitespace(end)
+        if (text.charAt(at) === ",") {
+            at = skipWhitespace(at + 1)
+        }
+    }
+    return members
+}
+
+/** A create body as the raw text of its `threshold` and its other fields. */
+type CreateBodyParts = {
+    thresholdToken: string | undefined
+    otherFields: unknown
+}
+
+/**
+ * Splits a recorded create body into the raw text of its `threshold` token
+ * and its other fields, parsed, so field order and whitespace make no
+ * difference. Both are `undefined` unless the body is a JSON object text.
+ */
+function createBodyParts(body: unknown): CreateBodyParts {
+    const tokens = typeof body === "string" ? jsonMemberTokens(body) : undefined
+    if (typeof body !== "string" || tokens === undefined) {
+        return { thresholdToken: undefined, otherFields: undefined }
+    }
+    const otherFields: unknown = JSON.parse(
+        body,
+        (name: string, value: unknown) =>
+            name === "threshold" ? undefined : value
+    )
+    return { thresholdToken: tokens.get("threshold"), otherFields }
+}
+
+/** The parts of a `TARGET_PRICE` `ABOVE` create body carrying `token`. */
+function createBodyPartsWith(token: string): CreateBodyParts {
+    return {
+        thresholdToken: token,
+        otherFields: {
+            accountId: ACCOUNT_ID,
+            type: "TARGET_PRICE",
+            instrumentId: INSTRUMENT_ID,
+            direction: "ABOVE",
+        },
+    }
 }
 
 /** Provides the case's client to a hook rendered on its own. */
@@ -732,18 +857,25 @@ describe("Alert mutations", () => {
     })
 
     afterEach(async () => {
-        // Back online while still mounted, so a mutation a failed case left
-        // paused resumes and settles below.
-        act(() => onlineManager.setOnline(true))
-        // Unmount first, so a released response refetches nothing.
-        cleanup()
-        releases.forEach((release) => release())
-        releases = []
-        // The spies stay in place until every released mutation has settled.
-        await waitFor(() => expect(client.isMutating()).toBe(0))
-        sessionStorage.clear()
-        vi.restoreAllMocks()
-        client.clear()
+        try {
+            // Back online while still mounted, so a mutation a failed case
+            // left paused resumes and settles below.
+            act(() => onlineManager.setOnline(true))
+            // Unmount first, so a released response refetches nothing.
+            cleanup()
+            releases.forEach((release) => release())
+            // The spies stay in place until every released mutation has
+            // settled.
+            await waitFor(() => expect(client.isMutating()).toBe(0))
+        } finally {
+            // Also when a mutation never settled, which the wait above still
+            // reports, so the next case starts from a clean tab.
+            releases = []
+            onlineManager.setOnline(true)
+            sessionStorage.clear()
+            vi.restoreAllMocks()
+            client.clear()
+        }
     })
 
     it("createAlert_success_invalidatesListAndNotifications", async () => {
@@ -783,6 +915,40 @@ describe("Alert mutations", () => {
         })
     })
 
+    // Through the real `alertCreate`, so the event id and body are the ones
+    // the OneAgent sink receives, and no other event reaches it.
+    it("createAlert_success_sendsAlertCreateEventToSink", async () => {
+        createSpy.mockRestore()
+        const sendBizEvent = vi.fn<(type: string, body: unknown) => void>()
+        window.dynatrace = { sendBizEvent }
+        try {
+            stubFetch()
+            const user = userEvent.setup({ delay: null })
+            renderPanel(client)
+            await waitForInitialLoad()
+
+            await fillAndSubmit(user)
+            await screen.findByText(createdAlert.id, { selector: "output" })
+
+            expect(sendBizEvent.mock.calls).toEqual([
+                [
+                    "com.easytrade.alert.create",
+                    {
+                        accountId: ACCOUNT_ID,
+                        alertId: createdAlert.id,
+                        type: "TARGET_PRICE",
+                        instrumentId: INSTRUMENT_ID,
+                        direction: "ABOVE",
+                        threshold: 105.5,
+                    },
+                ],
+            ])
+        } finally {
+            // jsdom does not define the global; no other case expects it.
+            delete window.dynatrace
+        }
+    })
+
     // The confirmation reports the token the body carried, not the typed text.
     it("createAlert_nonCanonicalThreshold_reportsSentToken", async () => {
         stubFetch()
@@ -797,10 +963,10 @@ describe("Alert mutations", () => {
 
         expect({
             dataThreshold: output.getAttribute("data-threshold"),
-            sentBodies: createBodies,
+            sentBodies: createBodies.map(createBodyParts),
         }).toEqual({
             dataThreshold: "105.5",
-            sentBodies: [createBodyWith("105.5")],
+            sentBodies: [createBodyPartsWith("105.5")],
         })
     })
 
@@ -809,6 +975,8 @@ describe("Alert mutations", () => {
     it.each([
         { input: "1.500", sent: "1.5" },
         { input: "2.", sent: "2" },
+        // A JavaScript Number would turn this token into `10000000000`.
+        { input: "9999999999.999999990", sent: "9999999999.99999999" },
     ])(
         "useCreateAlertMutation_nonCanonicalThreshold_recordsSentToken ($input)",
         async ({ input, sent }) => {
@@ -830,8 +998,11 @@ describe("Alert mutations", () => {
 
             expect({
                 recorded: result.current.created?.thresholdText,
-                sentBodies: createBodies,
-            }).toEqual({ recorded: sent, sentBodies: [createBodyWith(sent)] })
+                sentBodies: createBodies.map(createBodyParts),
+            }).toEqual({
+                recorded: sent,
+                sentBodies: [createBodyPartsWith(sent)],
+            })
         }
     )
 

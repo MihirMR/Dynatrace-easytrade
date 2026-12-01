@@ -245,10 +245,24 @@ function releaseHeldPoll(stub: FetchStub, notifications: Alert[]): void {
     poll.release(notifications)
 }
 
+/**
+ * One Toast as it was added: its message and its variant, which its
+ * `toast-*` class names (`toast toast-info` is an info Toast).
+ */
+type ShownToast = { message: string; variant: string }
+
 // Toasts dismiss themselves after 4 s, and a 15 s poll outlives that, so the
 // recorder keeps every Toast ever added instead of counting visible nodes.
-let toasts: string[] = []
+let toasts: ShownToast[] = []
 let toastObserver: MutationObserver | null = null
+
+/** The variants the Toast's `toast-*` classes name, "" when none does. */
+function toastVariant(toast: Element): string {
+    return Array.from(toast.classList)
+        .filter((name) => name.startsWith("toast-"))
+        .map((name) => name.slice("toast-".length))
+        .join(" ")
+}
 
 function collectToasts(records: MutationRecord[]): void {
     for (const record of records) {
@@ -258,9 +272,12 @@ function collectToasts(records: MutationRecord[]): void {
                 ? [node]
                 : Array.from(node.querySelectorAll(".toast"))
             for (const toast of added) {
-                toasts.push(
-                    toast.querySelector(".toast-message")?.textContent ?? ""
-                )
+                toasts.push({
+                    message:
+                        toast.querySelector(".toast-message")?.textContent ??
+                        "",
+                    variant: toastVariant(toast),
+                })
             }
         })
     }
@@ -272,12 +289,17 @@ function startToastRecorder(): void {
     toastObserver.observe(document.body, { childList: true, subtree: true })
 }
 
-/** Every Toast message shown so far, dismissed ones included. */
-function shownToasts(): string[] {
+/** Every Toast shown so far, dismissed ones included, with its variant. */
+function shownToastEntries(): ShownToast[] {
     // Records not yet delivered to the callback are drained here, so an
     // assertion never depends on when the observer callback runs.
     if (toastObserver !== null) collectToasts(toastObserver.takeRecords())
     return toasts
+}
+
+/** Every Toast message shown so far, dismissed ones included. */
+function shownToasts(): string[] {
+    return shownToastEntries().map((toast) => toast.message)
 }
 
 let clients: QueryClient[] = []
@@ -343,6 +365,41 @@ function renderSwitchableWatcher(
             sessionStorage.setItem(SESSION_KEY, userId)
             rerender(watcherTree(client, userId, probe))
         },
+    }
+}
+
+/**
+ * Loads the app's modules afresh, as a tab reload does, and returns the
+ * watcher tree of that new page for `ACCOUNT_ID`: its own watcher, tracker,
+ * feature and query modules under its own user and Toast providers, so
+ * nothing the earlier page held in memory carries over. The tab's
+ * `sessionStorage` stays, and so do the installed packages, React and the
+ * query library among them, which both pages share.
+ */
+async function loadReloadedWatcherTree(): Promise<
+    (client: QueryClient) => ReactElement
+> {
+    vi.resetModules()
+    const { AlertNotificationWatcher: ReloadedWatcher } =
+        await import("../../components/insights/AlertNotificationWatcher")
+    // The modules the reloaded watcher reads its user and Toast contexts from.
+    const { UserContextProvider: ReloadedUserProvider } =
+        await import("../../contexts/UserContext/context")
+    const { ToastProvider: ReloadedToastProvider } =
+        await import("../../contexts/ToastContext/context")
+    return function reloadedWatcherTree(client: QueryClient): ReactElement {
+        return (
+            <QueryClientProvider client={client}>
+                <ReloadedUserProvider
+                    userId={ACCOUNT_ID}
+                    logoutHandler={vi.fn()}
+                >
+                    <ReloadedToastProvider>
+                        <ReloadedWatcher />
+                    </ReloadedToastProvider>
+                </ReloadedUserProvider>
+            </QueryClientProvider>
+        )
     }
 }
 
@@ -445,15 +502,18 @@ describe("AlertNotificationWatcher", () => {
         {
             // An identical poll keeps the cached data reference, but its new
             // `dataUpdatedAt` runs delivery again, so the first row is held
-            // back by the shown-notification record too. A reload starts from
-            // an empty cache, so only the tab's sessionStorage record keeps
-            // the same notification from toasting again.
-            repeat: "after a tab reload",
+            // back by the shown-notification record too. A remount with a new
+            // client starts from an empty cache, so only that record keeps
+            // the same notification from toasting again. The page's modules
+            // stay loaded, so the record may come from the tracker's memory;
+            // watcher_sameNotificationAfterTabReload_toastsOnce loads them
+            // afresh, as a tab reload does.
+            repeat: "after a remount with an empty cache",
             pollAgain: (first) => {
                 first.unmount()
-                const reloaded = newClient()
-                seedInstruments(reloaded)
-                renderWatcher(reloaded)
+                const remounted = newClient()
+                seedInstruments(remounted)
+                renderWatcher(remounted)
                 return settle()
             },
         },
@@ -472,6 +532,50 @@ describe("AlertNotificationWatcher", () => {
             expect(shownToasts()).toHaveLength(1)
         }
     )
+
+    it("watcher_sameNotificationAfterTabReload_toastsOnce", async () => {
+        // Another alert of the account, triggered while the tab reloads. The
+        // reloaded page toasts it, so its watcher polled and delivered, and
+        // only the tab's stored record holds the first arming back.
+        const triggeredDuringReload: Alert = {
+            ...triggeredAlert,
+            id: "a0000000-0000-4000-8000-000000000003",
+            direction: "BELOW",
+            threshold: 11,
+            triggerValue: 10.75,
+        }
+        stub.replies = [
+            [triggeredAlert],
+            [triggeredAlert, triggeredDuringReload],
+        ]
+        seedInstruments(client)
+        const first = renderWatcher(client)
+        await waitFor(() => expect(shownToasts()).toHaveLength(1))
+        // The run that marked the arming ends before the page goes away, as
+        // it does before a browser handles a reload, so its write lands.
+        await settle()
+        first.unmount()
+
+        const reloadedTree = await loadReloadedWatcherTree()
+        const reloaded = newClient()
+        seedInstruments(reloaded)
+        render(reloadedTree(reloaded))
+        await waitFor(() => expect(stub.notificationRequests).toBe(2))
+        await servedPollsSettled(stub)
+
+        expect(shownToastEntries()).toEqual([
+            {
+                message:
+                    "Alert triggered: EasyTravel Price above 10 (now 10.5)",
+                variant: "info",
+            },
+            {
+                message:
+                    "Alert triggered: EasyTravel Price below 11 (now 10.75)",
+                variant: "info",
+            },
+        ])
+    })
 
     it("watcher_newArmingRevision_toastsAgain", async () => {
         stub.replies = [
@@ -1053,7 +1157,11 @@ describe("AlertNotificationWatcher", () => {
             seedCache(client)
             renderWatcher(client)
 
-            await waitFor(() => expect(shownToasts()).toEqual([expected]))
+            await waitFor(() =>
+                expect(shownToastEntries()).toEqual([
+                    { message: expected, variant: "info" },
+                ])
+            )
         }
     )
 
@@ -1093,7 +1201,11 @@ describe("AlertNotificationWatcher", () => {
             seedInstruments(client)
             renderWatcher(client)
 
-            await waitFor(() => expect(shownToasts()).toEqual([expected]))
+            await waitFor(() =>
+                expect(shownToastEntries()).toEqual([
+                    { message: expected, variant: "info" },
+                ])
+            )
         }
     )
 

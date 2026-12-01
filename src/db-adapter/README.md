@@ -80,7 +80,7 @@ func newDBBackend(cfg config.DatabaseConfig) (repository.DBBackend, error) {
 
 ### Option B — entirely new database (non-SQL)
 
-Create a new package `repository/<name>/` that exposes a constructor returning a `repository.DBBackend` (which implements all 9 interfaces from `repository/interfaces.go`).
+Create a new package `repository/<name>/` that exposes a constructor returning a `repository.DBBackend`: a backend that implements `Ping(ctx)` and one accessor per repository interface (`Account()`, `Balance()`, `CreditCard()`, `Instrument()`, `Package()`, `Pricing()`, `Product()`, `Trade()`, `Alert()`), each returning its own implementation of one of the 9 repository interfaces from `repository/interfaces.go`.
 
 ```go
 // repository/<name>/backend.go
@@ -126,23 +126,50 @@ go mod tidy
 
 ### Real-database tests
 
+Run in `src/db-adapter` once per dialect, with that dialect's block below, while the dev stack's
+`db` runs on that dialect (it publishes 1433 and 5432); the password is read from the repository
+`.env` at run time.
+
+MSSQL (the default `DB_TYPE`):
+
 ```bash
-# Alerts repository against a real database (dev stack db running on that dialect)
-DB_TYPE=<mssql|postgres> DB_URL='<url>' go test ./repository/sql/ -run TestAlertRepository -args -integration
+DB_PASSWORD="$(sed -n 's/^DB_PASSWORD=//p' ../../.env)"
+DB_TYPE=mssql DB_URL="sqlserver://sa:${DB_PASSWORD}@localhost:1433?database=TradeManagement&encrypt=disable" \
+  go test ./repository/sql/ -run TestAlertRepository -args -integration
 ```
 
-Plain `go test ./...`, which the Dockerfile also runs, covers the `AlertService` handler tests in
-`server/alert_test.go` and skips the repository tests in `repository/sql/alert_test.go`: those
-run only when the test binary receives `-integration`, and with `-integration` but no `DB_URL`
-they fail rather than skip. They reuse the `DB_TYPE` and `DB_URL` settings from [Config](#config),
-so no new environment variable is involved. Pass `-args -integration` only to `./repository/sql/`,
-because the other packages do not define the flag. Example URLs, with the password taken from
-`.env` at run time:
+PostgreSQL (a stack started with `DB_TYPE=postgres`):
 
-- MSSQL: `sqlserver://sa:<DB_PASSWORD>@localhost:1433?database=TradeManagement&encrypt=disable`
-- PostgreSQL: `postgres://postgres:<DB_PASSWORD>@localhost:5432/TradeManagement?sslmode=disable`
+```bash
+DB_PASSWORD="$(sed -n 's/^DB_PASSWORD=//p' ../../.env)"
+DB_TYPE=postgres DB_URL="postgres://postgres:${DB_PASSWORD}@localhost:5432/TradeManagement?sslmode=disable" \
+  go test ./repository/sql/ -run TestAlertRepository -args -integration
+```
 
-The tests use the seeded owner account and first instrument, and delete every alert they create.
+The URLs take the password as `.env` holds it; percent-encode it first if it contains a
+URL-reserved character (`@`, `:`, `/`, `?` or `#`).
+
+Plain `go test ./...`, which the Dockerfile also runs, needs no database. It runs the
+`AlertService` handler tests in `server/alert_test.go` and the unit tests in
+`repository/sql/alert_test.go` that need no database, and skips only the `TestAlertRepository_*`
+cases, which connect to the database in `DB_TYPE` and `DB_URL`. Those run only when the test
+binary receives `-integration`, and with `-integration` but no `DB_URL` they fail rather than
+skip. They reuse the `DB_TYPE` and `DB_URL` settings from [Config](#config), so no new
+environment variable is involved. Pass `-args -integration` only to `./repository/sql/`, because
+the other packages do not define the flag.
+
+The `TestAlertRepository_*` cases create their alerts on the seeded owner account
+`a0000000-0000-4000-8000-000000000000` and first instrument `c0000000-0000-4000-8000-000000000001`,
+which have the same ids on both dialects. `TestAlertRepository_listFilters_apply` also creates one
+on the seeded account `james_norton`, whose id it looks up by username. Each case deletes the
+alerts it created, by their ids, when it ends. Its list assertions look for its own alerts by id
+and otherwise only check that rows the request must exclude or must not store are absent: another
+account's, ones naming an unknown account or instrument, or, after a create the adapter must
+refuse, ones carrying the case's own random threshold. Other rows in the table therefore do not
+change the outcome, except that such a case stops before its call if a row already carries its
+threshold. Keep `portfolio-insights-enabled` off while they run, with every evaluation cycle that
+started while it was on finished, or let no broker-service use that database, so that no broker
+evaluates their alerts.
 
 ## Config
 

@@ -15,20 +15,67 @@ Load generator for the EasyTrade app based on the implementation using Puppeteer
 | sellAndWithdraw                                     | Sells and withdraw generated amount of assets                                                                                                                                                                                                                               |
 | portfolioInsightsAlert (`portfolio_insights_alert`) | Opt-in (weight 0 by default); skips, as a success, while flag `portfolio-insights-enabled` is off or unreadable, otherwise logs in, opens Portfolio Insights, creates one target-price alert and deletes it by its own id, failing unless it ends deleted or already absent |
 
-At visit start `portfolioInsightsAlert` first requires `EASYTRADE_URL` to be an http or https origin without credentials, path, query or fragment; any other value fails the visit, before any request or page action, with an error that names no part of the URL. It then reads `GET <EASYTRADE_URL>/feature-flag-service/v1/flags/portfolio-insights-enabled` with a 2 s deadline. Anything other than a 200 whose body is this flag with `enabled: true` counts as off, and the visit logs `Flag [portfolio-insights-enabled] is off, skipping portfolio insights visit` before opening any page.
-Before that skip line a read that does not count logs why, at warn: `Flag [portfolio-insights-enabled] read returned status [<status>], treating as disabled` for any other status, a redirect's included, since a redirect is never followed; `Flag [portfolio-insights-enabled] response invalid, treating as disabled: reason [<reason>] status [200]`, where `<reason>` is `invalid_json`, `not_object`, `id_mismatch`, `enabled_not_boolean` or `body_too_large`, the last for a body over 16 KiB, which is cancelled once it passes that limit; `Flag [portfolio-insights-enabled] unreadable, treating as disabled: reason [timeout]` when the deadline ends the read; and `Flag [portfolio-insights-enabled] unreadable, treating as disabled: reason [transport] error [<name>] cause [<code>]` for a connection or body-read failure, where `<name>` is the error's name when it is on a fixed list of built-in and undici error names, such as `TypeError` or `AbortError`, and `unknown` otherwise, and `cause` appears only for a code on a fixed list of network codes, such as `ECONNREFUSED` or `UND_ERR_SOCKET`. A 200 with `enabled: false` logs `Flag [portfolio-insights-enabled] is disabled` at debug. These lines never carry the response body, a parser message, the error text or any name or code off those lists.
-Otherwise the alert it creates carries a marker threshold, `1000000.` followed by 8 random digits, and the visit logs `Created alert [<id>] threshold [<marker>]`.
-It deletes only that id: through the UI (`Deleted alert [<id>] via ui`) or, as a fallback, through `DELETE /broker-service/v1/alerts/{id}` with a 5 s deadline (`Deleted alert [<id>] via api`, `Alert [<id>] already absent`, or `Alert [<id>] left in place: <status>`, where `<status>` is the HTTP status, a redirect's included, since a redirect is never followed, `timeout` or `error`). An `error` line is followed by `Alert [<id>] delete request failed: reason [transport] error [<name>] cause [<code>]`, with the name and the code taken from the same fixed lists as the flag read's.
-When the create cannot be confirmed it logs `Create unconfirmed threshold [<marker>], outcome unknown` and deletes nothing; when the instrument options never load it logs `Alert instrument options did not load, no alert created`.
-The visit writes the username and the password into their fields in the page, never through a loadgen-core input action, so no log line carries them, at `LOG_LEVEL=debug` included.
-It writes each credential only into a field of a document at the `EASYTRADE_URL` origin: the page checks the document (as `document.location.origin`) in the same synchronous step as the write, so no redirect or focus change can come between them. A document anywhere else, for example after a redirect, gets nothing written and fails the visit, before any later credential is written, with `Browser document not verified at the configured EasyTrade origin; credentials not entered`, an error that names no URL.
+At visit start `portfolioInsightsAlert` first requires `EASYTRADE_URL` to be an http or https origin without credentials, path, query or fragment; any other value fails the visit, before any request or page action, with an error that names no part of the URL.
+
+It then reads `GET <EASYTRADE_URL>/feature-flag-service/v1/flags/portfolio-insights-enabled` with a 2 s deadline.
+Anything other than a 200 whose body is this flag with `enabled: true` counts as off, and the visit logs `Flag [portfolio-insights-enabled] is off, skipping portfolio insights visit` before opening any page.
+Before that skip line a read that does not count logs why, at warn:
+
+- `Flag [portfolio-insights-enabled] read returned status [<status>], treating as disabled` for any other status, a redirect's included, since a redirect is never followed;
+- `Flag [portfolio-insights-enabled] response invalid, treating as disabled: reason [<reason>] status [200]`, where `<reason>` is `invalid_json`, `not_object`, `id_mismatch`, `enabled_not_boolean` or `body_too_large`, the last for a body over 16 KiB, which is cancelled once it passes that limit;
+- `Flag [portfolio-insights-enabled] unreadable, treating as disabled: reason [timeout]` when the deadline ends the read;
+- `Flag [portfolio-insights-enabled] unreadable, treating as disabled: reason [transport] error [<name>] cause [<code>]` for a connection or body-read failure, where `<name>` is the error's name when it is on a fixed list of built-in and undici error names, such as `TypeError` or `AbortError`, and `unknown` otherwise, and `cause` appears only for a code on a fixed list of network codes, such as `ECONNREFUSED` or `UND_ERR_SOCKET`.
+
+A 200 with `enabled: false` logs `Flag [portfolio-insights-enabled] is disabled` at debug.
+These lines never carry the response body, a parser message, the error text or any name or code off those lists.
+
+With the flag on, the visit logs in.
+The username is part of its normal info lines: `Setting up page for user [<username>|<ip4>]`, `Logging in as user [<username>]` and `Logging out user [<username>]`.
+The password is never logged, at `LOG_LEVEL=debug` included: the visit writes each credential into its field in one write in the page, never through a loadgen-core input action, which logs at debug the value it types and the value it clears.
+It writes each credential only into a field of a document at the `EASYTRADE_URL` origin: the page checks the document (as `document.location.origin`) in the same synchronous step as the write, so no redirect or focus change can come between them.
+A document anywhere else, for example after a redirect, gets nothing written and fails the visit, before any later credential is written, with `Browser document not verified at the configured EasyTrade origin; credentials not entered`, an error that names no URL.
+
+It then opens Portfolio Insights and waits for the instrument options; when they never load it logs `Alert instrument options did not load, no alert created`.
+The alert it creates carries a marker threshold, `1000000.` followed by 8 random digits.
+After the submit click the visit checks up to 20 times for the created-id receipt of that marker; a receipt read that fails logs `Created alert output for threshold [<marker>] unreadable, retrying` at debug and is retried within those 20 checks.
+Once a check yields the id the visit logs `Created alert [<id>] threshold [<marker>]`; when none does, it logs `Create unconfirmed threshold [<marker>], outcome unknown` and deletes nothing, with outcome `unconfirmed`.
+
+It deletes only that id:
+
+- through the UI, logging `Deleted alert [<id>] via ui` once the deleted-id receipt confirms the deletion;
+- otherwise, as a fallback, through `DELETE /broker-service/v1/alerts/{id}` with a 5 s deadline, logging `Deleted alert [<id>] via api`, `Alert [<id>] already absent`, or `Alert [<id>] left in place: <status>`, where `<status>` is the HTTP status, a redirect's included, since a redirect is never followed, `timeout` or `error`; an `error` line is followed by `Alert [<id>] delete request failed: reason [transport] error [<name>] cause [<code>]`, with the name and the code taken from the same fixed lists as the flag read's.
+
+The API fallback decides the outcome whenever the UI deletion is not confirmed:
+
+- a UI deletion that throws, for example because its delete click fails, first logs `UI deletion of alert [<id>] failed, using the api`;
+- a UI deletion that ends unconfirmed, because the alert's row does not appear within 20 checks or the deleted-id receipt does not appear within 20 checks after the click, falls back without that line.
+
 Once logged in it always logs out (`Logging out user [<username>]`) and ends the Dynatrace session (`Attempting to end dynatrace session`) before it settles.
-It then counts as failed unless the create was confirmed and its alert deleted or already absent, failing with `Owned alert outcome [<kind>]: ...`, where `<kind>` is `not_submitted`, `unconfirmed` or `left_in_place`; the flag-off skip counts as a success.
-A page error fails it as well, after the same logout; if logging out then fails too, it logs `Closing the session after a failed visit failed` and keeps the first error.
 The session end is attempted even when logging out failed; if it then fails as well, it logs `Ending the dynatrace session failed after the logout failed: error [<name>]` at warn, where `<name>` comes from the same fixed list as the flag lines, and the first error is still the one kept.
-Each click, input, option selection and navigation of the visit has a 30 s deadline: one still waiting at it, for example for a control that never scrolls into view, fails as a page error named `TimeoutError`, and no click, option selection or input is dispatched once its deadline has passed, so an abandoned action cannot run late.
-When the flag turns off mid-visit the frontend removes the Portfolio Insights link from the navigation, and a page step that fails while one DOM query finds the navigation still shown without that link ends with its owned-id outcome: `Portfolio insights page unavailable, no alert created` when opening the page, `Portfolio insights feature lost before submit, no alert created` while filling the form, or the unconfirmed line from the submit click on. Any other page error before the id is read propagates and fails the visit, including one on a page that shows no navigation at all, such as an error page that replaced the layout.
-Once the id is known, a failing UI deletion logs `UI deletion of alert [<id>] failed, using the api` and the API fallback decides the outcome.
+
+It then counts as failed unless the create was confirmed and its alert deleted or already absent, failing with `Owned alert outcome [<kind>]: ...`, where `<kind>` is `not_submitted`, `unconfirmed` or `left_in_place`; the flag-off skip counts as a success.
+A page error after the login fails it as well, after the same logout.
+When the visit has already failed either way and its logout or its session end then fails too, it logs `Closing the session after a failed visit failed` at warn and keeps the first error.
+
+Each click, input (the two credential writes included), option selection and navigation through an element has a 30 s deadline that starts once the element has been found.
+Finding it, before the deadline starts, is Puppeteer's wait for a visible element, bounded by Puppeteer's own 30 s default timeout.
+The deadline covers the wait for the element to scroll into view, a click's clickable point and the dispatch, and for a navigation also the navigation its click causes.
+An action still waiting at its deadline, for example for a control that never scrolls into view, fails as a page error named `TimeoutError`, and how the stage it abandoned ends is logged at debug.
+No click, option selection or input is dispatched once its deadline has passed, so an abandoned action cannot run late; browser work dispatched before the deadline is not undone.
+The initial load of `EASYTRADE_URL` has no such deadline: only Puppeteer's 30 s default navigation timeout bounds it.
+
+When the flag turns off mid-visit the frontend removes the Portfolio Insights link from the navigation.
+A page step that fails while one DOM query finds the navigation still shown without that link ends with its owned-id outcome:
+
+- `Portfolio insights page unavailable, no alert created` when opening the page;
+- `Portfolio insights feature lost before submit, no alert created` while waiting for the instrument options or filling the form;
+- the unconfirmed line from the submit click on.
+
+From the submit click on, an error of the click or of the receipt wait logs the unconfirmed line before that DOM query runs, so the line is logged whatever the query finds.
+That entry carries the error only as metadata, which the visit's console format does not print; unless the query finds the feature lost, the error then propagates and fails the visit, and the worker's `Worker had error when running visit` line shows it.
+Before the id is read, any other page error that the steps above do not handle themselves propagates and fails the visit, including one on a page that shows no navigation at all, such as an error page that replaced the layout.
+So does the step's error when the DOM query itself fails, which logs `Portfolio insights feature check failed, loss not verified: error [<name>]` at debug.
+
 It never touches another alert, so concurrent visits sharing a preset user are safe.
 
 Endpoints, the database recreate note and the demo walkthrough: see [Portfolio insights (demo feature)](../../README.md#portfolio-insights-demo-feature).
@@ -103,7 +150,7 @@ This is an overview and may be out of date, check [`src/config/getConfig.ts`](sr
     - _default:_ 0
     - opt-in weight of the `portfolio_insights_alert` visit: a weight of 0 or less drops the visit from the weighted provider, so the default workload is unchanged
     - set it above 0 only together with the `portfolio-insights-enabled` flag on, otherwise every run of the visit only logs its skip line
-    - a value that is not a finite number, or a positive value so large relative to the other weights that the weighted provider could not schedule it, is rejected at startup
+    - a value that is not a finite number is rejected at startup, and so is a positive value too large or too small relative to the other weights: the weighted provider draws each visit `Math.round(weight / smallest weight above 0)` times per weighted cycle, and a value that gives any visit a count above `Number.MAX_SAFE_INTEGER` that the visit would not have without it cannot be scheduled; with the other weights at their default 1, `1e16` and `1e-16` are rejected, while `9007199254740991` and `1e-15` are accepted
 
 To run the visit in a demo, start the stack with the flag on and the visit weighted, with no file edit (from the repository root):
 

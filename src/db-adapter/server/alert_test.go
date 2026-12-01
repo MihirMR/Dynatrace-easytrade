@@ -50,16 +50,25 @@ var fakeTime = time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
 // alertCall is one repository call with the id it received; Create and List record the account id
 type alertCall struct{ method, id string }
 
+// triggerCall is the arguments one Trigger call received
+type triggerCall struct {
+	id             string
+	armingRevision int32
+	triggerValue   string
+}
+
 // fakeAlertRepository is an in-memory AlertRepository with the semantics its interface documents and
-// the SQL repository implements. It records every call with the id it received and, with err set,
-// fails every call with err before reading its alerts. The mutex orders a server goroutine's writes
-// before the test's reads
+// the SQL repository implements. It records every call with the id it received, a copy of every List
+// request and the arguments of every Trigger and, with err set, fails every call with err before
+// reading its alerts. The mutex orders a server goroutine's writes before the test's reads
 type fakeAlertRepository struct {
-	mu      sync.Mutex
-	alerts  []*pb.AlertMessage // in creation order
-	created int
-	calls   []alertCall
-	err     error
+	mu       sync.Mutex
+	alerts   []*pb.AlertMessage // in creation order
+	created  int
+	calls    []alertCall
+	lists    []*pb.ListAlertsRequest
+	triggers []triggerCall
+	err      error
 }
 
 var _ repository.AlertRepository = (*fakeAlertRepository)(nil)
@@ -83,6 +92,35 @@ func (r *fakeAlertRepository) recorded() []alertCall {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.calls)
+}
+
+// listRequests returns the requests List received, in call order, as List copied them on receipt
+func (r *fakeAlertRepository) listRequests() []*pb.ListAlertsRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	reqs := make([]*pb.ListAlertsRequest, len(r.lists))
+	for i, req := range r.lists {
+		reqs[i] = proto.CloneOf(req)
+	}
+	return reqs
+}
+
+// triggerCalls returns the arguments of every Trigger call, in call order
+func (r *fakeAlertRepository) triggerCalls() []triggerCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.triggers)
+}
+
+// heldAlerts returns copies of the alerts the fake holds, in the order it holds them
+func (r *fakeAlertRepository) heldAlerts() []*pb.AlertMessage {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	alerts := make([]*pb.AlertMessage, len(r.alerts))
+	for i, a := range r.alerts {
+		alerts[i] = proto.CloneOf(a)
+	}
+	return alerts
 }
 
 // find returns the held alert with id, or nil. The caller holds r.mu
@@ -134,14 +172,15 @@ func (r *fakeAlertRepository) Create(_ context.Context, req *pb.CreateAlertReque
 	return proto.CloneOf(a), nil
 }
 
-// List returns every account's alerts for an empty account id, combines the three filters with AND,
-// and orders as the SQL repository does: newest CreatedAt first, then the higher Id, or newest
-// TriggeredAt first with TriggeredOnly. Ids compare as their canonical text, which both dialects
-// agree with for ids that differ only in the last hex digit. Alerts the contract leaves unordered,
-// notifications triggered at one instant, keep the order the fake holds them in
+// List records a copy of req. It returns every account's alerts for an empty account id, combines
+// the three filters with AND, and orders as the SQL repository does: newest CreatedAt first, then the
+// higher Id, or newest TriggeredAt first with TriggeredOnly. Ids compare as their canonical text,
+// which both dialects agree with for ids that differ only in the last hex digit. Alerts the contract
+// leaves unordered, notifications triggered at one instant, keep the order the fake holds them in
 func (r *fakeAlertRepository) List(_ context.Context, req *pb.ListAlertsRequest) ([]*pb.AlertMessage, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.lists = append(r.lists, proto.CloneOf(req))
 	if err := r.record("List", req.AccountId); err != nil {
 		return nil, err
 	}
@@ -213,11 +252,13 @@ func (r *fakeAlertRepository) Delete(_ context.Context, id string) (int32, error
 	return 1, nil
 }
 
-// Trigger is the conditional write: only an enabled, untriggered alert in the given arming triggers.
-// Any other alert, or none, is zero rows and returns (false, nil)
+// Trigger records its arguments and is the conditional write: only an enabled, untriggered alert in
+// the given arming triggers, taking the trigger value as sent. Any other alert, or none, is zero rows
+// and returns (false, nil)
 func (r *fakeAlertRepository) Trigger(_ context.Context, id string, armingRevision int32, triggerValue string) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.triggers = append(r.triggers, triggerCall{id, armingRevision, triggerValue})
 	if err := r.record("Trigger", id); err != nil {
 		return false, err
 	}
@@ -271,6 +312,16 @@ func (nilBackend) Pricing() repository.PricingRepository            { return nil
 func (nilBackend) Product() repository.ProductRepository            { return nil }
 func (nilBackend) Trade() repository.TradeRepository                { return nil }
 func (nilBackend) Alert() repository.AlertRepository                { return nil }
+
+// alertBackend is nilBackend with an Alert accessor that returns alert
+type alertBackend struct {
+	nilBackend
+	alert repository.AlertRepository
+}
+
+var _ repository.DBBackend = alertBackend{}
+
+func (b alertBackend) Alert() repository.AlertRepository { return b.alert }
 
 // armedAlert is a held TARGET_PRICE alert in its first arming, enabled and not triggered
 func armedAlert() *pb.AlertMessage {
@@ -436,7 +487,13 @@ func TestAlertRPCs_invalidInput_invalidArgument(t *testing.T) {
 	}
 	cases := []invalidCase{
 		withValue(createTypeField, "lowerCase", "target_price"),
+		// Enums match exactly here: the narrow columns can drop over-width trailing spaces before their CHECK
+		withValue(createTypeField, "trailingSpace", repository.AlertTypeTargetPrice+" "),
+		withValue(createTypeField, "leadingSpace", " "+repository.AlertTypeTargetPrice),
 		withValue(createDirectionField, "unknown", "UP"),
+		withValue(createDirectionField, "lowerCase", "above"),
+		withValue(createDirectionField, "trailingSpace", repository.AlertDirectionAbove+" "),
+		withValue(createDirectionField, "leadingSpace", " "+repository.AlertDirectionAbove),
 		withValue(createThresholdField, "empty", ""),
 		withValue(createThresholdField, "exponent", "1e5"),
 		withValue(createThresholdField, "notNormalised", "1.50"),
@@ -473,6 +530,9 @@ func TestAlertRPCs_invalidInput_invalidArgument(t *testing.T) {
 	}
 }
 
+// protoEqual is proto.Equal over one message type, for slices.EqualFunc
+func protoEqual[M proto.Message](a, b M) bool { return proto.Equal(a, b) }
+
 func TestAlertRPCs_validInput_delegated(t *testing.T) {
 	type delegatedCase struct {
 		name     string
@@ -480,6 +540,11 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 		call     func(ctx context.Context, s *AlertServer) (proto.Message, error)
 		wantCall alertCall
 		want     proto.Message
+		// The requests List receives and the arguments Trigger receives; none for the other RPCs
+		wantLists    []*pb.ListAlertsRequest
+		wantTriggers []triggerCall
+		// The alerts the fake holds afterwards, compared where set
+		wantHeld []*pb.AlertMessage
 	}
 	createCase := func(label string, set func(*pb.CreateAlertRequest)) delegatedCase {
 		req := createRequest(set)
@@ -490,14 +555,34 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 			want:     createdAlert(req),
 		}
 	}
-	// listCase lists with req from a fake seeded with seed in its order
+	// listCase lists with req, whose account id is canonical, from a fake seeded with seed in its
+	// order; List receives req as sent
 	listCase := func(label string, req *pb.ListAlertsRequest, seed []*pb.AlertMessage, want ...*pb.AlertMessage) delegatedCase {
 		return delegatedCase{
-			name:     "ListAlerts/" + label,
-			seed:     seed,
-			call:     func(ctx context.Context, s *AlertServer) (proto.Message, error) { return s.ListAlerts(ctx, req) },
-			wantCall: alertCall{"List", req.AccountId},
-			want:     &pb.AlertsResponse{Alerts: want},
+			name:      "ListAlerts/" + label,
+			seed:      seed,
+			call:      func(ctx context.Context, s *AlertServer) (proto.Message, error) { return s.ListAlerts(ctx, req) },
+			wantCall:  alertCall{"List", req.AccountId},
+			want:      &pb.AlertsResponse{Alerts: want},
+			wantLists: []*pb.ListAlertsRequest{proto.CloneOf(req)},
+		}
+	}
+	// triggerCase triggers, at value, a held alert in its third arming, re-armed twice since creation
+	triggerCase := func(label, value string) delegatedCase {
+		return delegatedCase{
+			name: "TriggerAlert/" + label,
+			seed: []*pb.AlertMessage{alertWith(func(a *pb.AlertMessage) { a.ArmingRevision = 3 })},
+			call: func(ctx context.Context, s *AlertServer) (proto.Message, error) {
+				return s.TriggerAlert(ctx, &pb.TriggerAlertRequest{Id: testAlertID, ArmingRevision: 3, TriggerValue: value})
+			},
+			wantCall:     alertCall{"Trigger", testAlertID},
+			want:         &pb.TriggerAlertResponse{Triggered: true},
+			wantTriggers: []triggerCall{{testAlertID, 3, value}},
+			wantHeld: []*pb.AlertMessage{alertWith(func(a *pb.AlertMessage) {
+				a.ArmingRevision = 3
+				a.TriggeredAt = timestamppb.New(fakeTime)
+				a.TriggerValue = value
+			})},
 		}
 	}
 	otherAccountAlert := alertWith(func(a *pb.AlertMessage) { a.Id = testOtherAlertID; a.AccountId = testOtherAccountID })
@@ -517,6 +602,28 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 		markTriggered(a)
 		a.TriggeredAt = hoursLater(2)
 	})
+	// Alerts in the states the list flags filter on, so a dropped or forced flag adds one to a list or
+	// takes one out. The account's two are created after armedAlert, an hour apart, so CreatedAt alone
+	// orders the three
+	disabledAlert := alertWith(func(a *pb.AlertMessage) {
+		a.Id = "8b5e2f9c-4d1a-4e7b-9c3d-2a6f7e8d9c11"
+		a.Enabled = false
+		a.CreatedAt = hoursLater(1)
+	})
+	otherAccountTriggered := alertWith(func(a *pb.AlertMessage) {
+		a.Id = "8b5e2f9c-4d1a-4e7b-9c3d-2a6f7e8d9c12"
+		a.AccountId = testOtherAccountID
+		markTriggered(a)
+	})
+	// Triggered after laterTriggered and earlierTriggered, so a notification list that kept it would
+	// put it first
+	acknowledgedAlert := alertWith(func(a *pb.AlertMessage) {
+		a.Id = "8b5e2f9c-4d1a-4e7b-9c3d-2a6f7e8d9c13"
+		a.CreatedAt = hoursLater(2)
+		markTriggered(a)
+		a.TriggeredAt = hoursLater(4)
+		a.Acknowledged = true
+	})
 	notificationsRequest := &pb.ListAlertsRequest{AccountId: testAccountID, TriggeredOnly: true, UnacknowledgedOnly: true}
 	largestTriggerValue := strings.Repeat("9", 20) + ".99999999"
 	cases := []delegatedCase{
@@ -535,30 +642,50 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 			r.Threshold = "-0"
 		}),
 		{
+			// With no flag set, the account's disabled and acknowledged alerts are listed with its armed one
 			name: "ListAlerts/account",
-			seed: []*pb.AlertMessage{armedAlert(), otherAccountAlert},
+			seed: []*pb.AlertMessage{armedAlert(), disabledAlert, acknowledgedAlert, otherAccountAlert},
 			call: func(ctx context.Context, s *AlertServer) (proto.Message, error) {
 				return s.ListAlerts(ctx, &pb.ListAlertsRequest{AccountId: testAccountID})
 			},
-			wantCall: alertCall{"List", testAccountID},
-			want:     &pb.AlertsResponse{Alerts: []*pb.AlertMessage{armedAlert()}},
+			wantCall:  alertCall{"List", testAccountID},
+			want:      &pb.AlertsResponse{Alerts: []*pb.AlertMessage{acknowledgedAlert, disabledAlert, armedAlert()}},
+			wantLists: []*pb.ListAlertsRequest{{AccountId: testAccountID}},
 		},
 		{
-			// An empty account id lists every account's alerts
+			// An empty account id lists every account's alerts; ArmedOnly leaves out one account's
+			// disabled alert and the other account's triggered one
 			name: "ListAlerts/allAccounts",
-			seed: []*pb.AlertMessage{armedAlert(), otherAccountAlert},
+			seed: []*pb.AlertMessage{armedAlert(), disabledAlert, otherAccountTriggered, otherAccountAlert},
 			call: func(ctx context.Context, s *AlertServer) (proto.Message, error) {
 				return s.ListAlerts(ctx, &pb.ListAlertsRequest{ArmedOnly: true})
 			},
-			wantCall: alertCall{"List", ""},
-			want:     &pb.AlertsResponse{Alerts: []*pb.AlertMessage{otherAccountAlert, armedAlert()}},
+			wantCall:  alertCall{"List", ""},
+			want:      &pb.AlertsResponse{Alerts: []*pb.AlertMessage{otherAccountAlert, armedAlert()}},
+			wantLists: []*pb.ListAlertsRequest{{ArmedOnly: true}},
+		},
+		{
+			// List receives the canonical account id with every flag as sent
+			name: "ListAlerts/unacknowledgedNotifications/alternateAccountSpelling",
+			seed: []*pb.AlertMessage{armedAlert(), laterTriggered, acknowledgedAlert},
+			call: func(ctx context.Context, s *AlertServer) (proto.Message, error) {
+				return s.ListAlerts(ctx, &pb.ListAlertsRequest{
+					AccountId:          "URN:UUID:" + strings.ToUpper(testAccountID),
+					TriggeredOnly:      true,
+					UnacknowledgedOnly: true,
+				})
+			},
+			wantCall:  alertCall{"List", testAccountID},
+			want:      &pb.AlertsResponse{Alerts: []*pb.AlertMessage{laterTriggered}},
+			wantLists: []*pb.ListAlertsRequest{proto.CloneOf(notificationsRequest)},
 		},
 		// Each ordering case is seeded both ways round, so no insertion order passes in place of the
-		// contract's: notifications newest trigger first, other lists newest CreatedAt then higher id first
+		// contract's: notifications newest trigger first, other lists newest CreatedAt then higher id
+		// first. The notification lists leave out the account's armed alert and its acknowledged one
 		listCase("unacknowledgedNotifications/laterTriggerSeededFirst", notificationsRequest,
-			[]*pb.AlertMessage{armedAlert(), laterTriggered, earlierTriggered}, laterTriggered, earlierTriggered),
+			[]*pb.AlertMessage{armedAlert(), laterTriggered, earlierTriggered, acknowledgedAlert}, laterTriggered, earlierTriggered),
 		listCase("unacknowledgedNotifications/earlierTriggerSeededFirst", notificationsRequest,
-			[]*pb.AlertMessage{earlierTriggered, laterTriggered, armedAlert()}, laterTriggered, earlierTriggered),
+			[]*pb.AlertMessage{acknowledgedAlert, earlierTriggered, laterTriggered, armedAlert()}, laterTriggered, earlierTriggered),
 		listCase("sameCreatedAt/lowerIDSeededFirst", &pb.ListAlertsRequest{AccountId: testAccountID},
 			[]*pb.AlertMessage{lowerIDAlert, higherIDAlert}, higherIDAlert, lowerIDAlert),
 		listCase("sameCreatedAt/higherIDSeededFirst", &pb.ListAlertsRequest{AccountId: testAccountID},
@@ -603,24 +730,8 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 			wantCall: alertCall{"Delete", testAlertID},
 			want:     &pb.BatchResponse{Affected: 1},
 		},
-		{
-			name: "TriggerAlert/largestValue",
-			seed: []*pb.AlertMessage{armedAlert()},
-			call: func(ctx context.Context, s *AlertServer) (proto.Message, error) {
-				return s.TriggerAlert(ctx, &pb.TriggerAlertRequest{Id: testAlertID, ArmingRevision: 1, TriggerValue: largestTriggerValue})
-			},
-			wantCall: alertCall{"Trigger", testAlertID},
-			want:     &pb.TriggerAlertResponse{Triggered: true},
-		},
-		{
-			name: "TriggerAlert/smallestValue",
-			seed: []*pb.AlertMessage{armedAlert()},
-			call: func(ctx context.Context, s *AlertServer) (proto.Message, error) {
-				return s.TriggerAlert(ctx, &pb.TriggerAlertRequest{Id: testAlertID, ArmingRevision: 1, TriggerValue: "-" + largestTriggerValue})
-			},
-			wantCall: alertCall{"Trigger", testAlertID},
-			want:     &pb.TriggerAlertResponse{Triggered: true},
-		},
+		triggerCase("largestValue", largestTriggerValue),
+		triggerCase("smallestValue", "-"+largestTriggerValue),
 		{
 			name: "AcknowledgeAlert/triggered",
 			seed: []*pb.AlertMessage{alertWith(markTriggered)},
@@ -638,8 +749,13 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 			got, err := tc.call(t.Context(), NewAlertServer(repo))
 
 			wantCalls := []alertCall{tc.wantCall}
-			if calls := repo.recorded(); err != nil || !slices.Equal(calls, wantCalls) || !proto.Equal(got, tc.want) {
-				t.Errorf("%s = %v, %v with repository calls %v, want %v, nil with %v", tc.name, got, err, calls, tc.want, wantCalls)
+			calls, lists, triggers, held := repo.recorded(), repo.listRequests(), repo.triggerCalls(), repo.heldAlerts()
+			if err != nil || !proto.Equal(got, tc.want) || !slices.Equal(calls, wantCalls) ||
+				!slices.EqualFunc(lists, tc.wantLists, protoEqual) || !slices.Equal(triggers, tc.wantTriggers) ||
+				(tc.wantHeld != nil && !slices.EqualFunc(held, tc.wantHeld, protoEqual)) {
+				t.Errorf("%s = %v, %v with repository calls %v, List requests %v, Trigger calls %v and held alerts %v;"+
+					" want %v, nil with %v, %v, %v and held alerts %v (nil: not compared)",
+					tc.name, got, err, calls, lists, triggers, held, tc.want, wantCalls, tc.wantLists, tc.wantTriggers, tc.wantHeld)
 			}
 		})
 	}
@@ -733,6 +849,77 @@ func TestRegister_alertService_registered(t *testing.T) {
 	}
 }
 
+// recoverUnary answers a handler panic with Internal, so a server miswired to a nil repository fails
+// the calling test instead of ending the test binary
+func recoverUnary(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = status.Errorf(codes.Internal, "handler panic: %v", r)
+		}
+	}()
+	return handler(ctx, req)
+}
+
+// wireCallBound is the deadline of each call made through registeredAlertClient. It only ends a call
+// that a stalled server never answers, with DeadlineExceeded, so the test fails and its cleanup runs;
+// a passing call is answered at once and never waits it out
+const wireCallBound = 10 * time.Second
+
+// boundedUnary gives every unary call the wireCallBound deadline, or the caller's earlier one
+func boundedUnary(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	ctx, cancel := context.WithTimeout(ctx, wireCallBound)
+	defer cancel()
+	return invoker(ctx, method, req, reply, cc, opts...)
+}
+
+// registeredAlertClient serves what Register builds from backend on a loopback listener and returns a
+// generated AlertService client connected to it without TLS and with opts. Every call it makes is
+// bounded by wireCallBound. The test's cleanup closes the connection, stops the server and reports any
+// Close or Serve error
+func registeredAlertClient(t *testing.T, backend repository.DBBackend, opts ...grpc.DialOption) pb.AlertServiceClient {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	srv := grpc.NewServer(grpc.UnaryInterceptor(recoverUnary))
+	Register(srv, backend)
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(lis) }()
+	t.Cleanup(func() {
+		srv.Stop()
+		if err := <-served; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+	conn, err := grpc.NewClient(lis.Addr().String(),
+		append([]grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithChainUnaryInterceptor(boundedUnary)}, opts...)...)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return pb.NewAlertServiceClient(conn)
+}
+
+// A generated client's call reaches the repository that Register takes from the backend's Alert accessor
+func TestRegister_populatedAlertBackend_rpcDelegated(t *testing.T) {
+	repo := newFakeAlertRepository(armedAlert())
+	client := registeredAlertClient(t, alertBackend{alert: repo})
+
+	got, err := client.GetAlert(t.Context(), &pb.AlertIdRequest{Id: testAlertID})
+
+	want := []alertCall{{"GetByID", testAlertID}}
+	if calls := repo.recorded(); err != nil || !proto.Equal(got, armedAlert()) || !slices.Equal(calls, want) {
+		t.Errorf("GetAlert(%s) through Register = %v, %v with repository calls %v, want %v, nil with %v",
+			testAlertID, got, err, calls, armedAlert(), want)
+	}
+}
+
 func TestAlertRPCs_alternateUUIDSpelling_canonicalDelegated(t *testing.T) {
 	for _, spelling := range alternateSpellings {
 		for _, field := range idFields {
@@ -814,34 +1001,10 @@ func TestAlertRPCs_oversizedValue_shortInvalidArgument(t *testing.T) {
 // Over a real HTTP/2 connection, a client that advertises the 64 KiB header list limit of the broker's
 // .NET client must still receive InvalidArgument for a request that echoed would exceed it
 func TestCreateAlert_oversizedThresholdOverWire_invalidArgument(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	srv := grpc.NewServer()
-	pb.RegisterAlertServiceServer(srv, NewAlertServer(newFakeAlertRepository()))
-	served := make(chan error, 1)
-	go func() { served <- srv.Serve(lis) }()
-	t.Cleanup(func() {
-		srv.Stop()
-		if err := <-served; err != nil {
-			t.Errorf("Serve: %v", err)
-		}
-	})
-	conn, err := grpc.NewClient(lis.Addr().String(),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithMaxHeaderListSize(64<<10))
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := conn.Close(); err != nil {
-			t.Errorf("Close: %v", err)
-		}
-	})
+	client := registeredAlertClient(t, alertBackend{alert: newFakeAlertRepository()}, grpc.WithMaxHeaderListSize(64<<10))
 	req := createRequest(func(r *pb.CreateAlertRequest) { r.Threshold = strings.Repeat("7", 1<<20) })
 
-	_, err = pb.NewAlertServiceClient(conn).CreateAlert(t.Context(), req)
+	_, err := client.CreateAlert(t.Context(), req)
 
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("CreateAlert(1 MiB threshold) over the wire = %v, want InvalidArgument", status.Code(err))

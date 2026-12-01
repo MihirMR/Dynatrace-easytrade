@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Diagnostics;
 using System.Globalization;
 using EasyTrade.BrokerService.Entities.Alerts.Repository;
 using EasyTrade.BrokerService.Entities.Balances;
@@ -16,10 +17,12 @@ using EasyTrade.BrokerService.Helpers.Metrics;
 using EasyTrade.BrokerService.Test.Fakes;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-// System.Diagnostics.Metrics also declares an Instrument type, so only the factory and the
-// listener are imported.
+// System.Diagnostics.Metrics also declares an Instrument type, so only the types used are
+// imported, each by alias, its Instrument as MetricInstrument.
+using DoubleHistogram = System.Diagnostics.Metrics.Histogram<double>;
 using IMeterFactory = System.Diagnostics.Metrics.IMeterFactory;
 using MeterListener = System.Diagnostics.Metrics.MeterListener;
+using MetricInstrument = System.Diagnostics.Metrics.Instrument;
 
 namespace EasyTrade.BrokerService.Test.UnitTests
 {
@@ -102,13 +105,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             ZeroCostBasis,
             SellOutThenRebuy,
             SellBeforeAnyUnits,
+            SettledLongTradesOnly,
+            QuickAndSettledLongTrades,
         }
 
         public enum ServiceScenario
         {
             UnknownAccount,
             NoPositiveHoldingPricingUnreachable,
+            NegativeQuantityOnlyPricingUnreachable,
             ZeroQuantityHoldingExcluded,
+            NegativeQuantityHoldingExcluded,
             InstrumentWithoutCandle,
             PricingThrows,
             PricingEmptyWithHoldings,
@@ -283,6 +290,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData(CostBasisHistory.ZeroCostBasis)]
         [InlineData(CostBasisHistory.SellOutThenRebuy)]
         [InlineData(CostBasisHistory.SellBeforeAnyUnits)]
+        [InlineData(CostBasisHistory.SettledLongTradesOnly)]
+        [InlineData(CostBasisHistory.QuickAndSettledLongTrades)]
         public void CalculateCostBasis_Trades_ShouldMatchRule(CostBasisHistory history)
         {
             // Arrange
@@ -521,7 +530,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [Theory]
         [InlineData(ServiceScenario.UnknownAccount)]
         [InlineData(ServiceScenario.NoPositiveHoldingPricingUnreachable)]
+        [InlineData(ServiceScenario.NegativeQuantityOnlyPricingUnreachable)]
         [InlineData(ServiceScenario.ZeroQuantityHoldingExcluded)]
+        [InlineData(ServiceScenario.NegativeQuantityHoldingExcluded)]
         [InlineData(ServiceScenario.InstrumentWithoutCandle)]
         [InlineData(ServiceScenario.PricingThrows)]
         [InlineData(ServiceScenario.PricingEmptyWithHoldings)]
@@ -532,13 +543,14 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         {
             // Arrange
             ServiceCase serviceCase = BuildServiceCase(scenario);
-            PortfolioInsightsService service = BuildService(
+            PositionsMocks mocks = StrictReadsOverFakes(
                 serviceCase.Balances,
                 Catalog(),
                 serviceCase.Holdings,
                 serviceCase.Trades,
-                serviceCase.Pricing.Object
+                serviceCase.Pricing
             );
+            PortfolioInsightsService service = BuildLoggedService(mocks);
             PortfolioInsightsDTO? insights = null;
 
             // Act
@@ -571,6 +583,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 connector => connector.GetLatestPrices(),
                 Times.Exactly(serviceCase.PriceCalls)
             );
+            serviceCase.Pricing.VerifyNoOtherCalls();
+            VerifyDbReads(mocks, serviceCase.DbReads);
         }
 
         [Fact]
@@ -583,20 +597,30 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             _ = await service.GetInsightsAsync(AccountId);
 
-            // Assert: one untagged measurement on the published meter, in seconds, and the same
-            // duration the insights line logs in whole milliseconds.
+            // Assert: one measurement of a Histogram<double> on the published meter, in seconds,
+            // with no tag on the measurement, the instrument or the meter, and the same duration
+            // the insights line logs in whole milliseconds.
             RecordedMeasurement measurement = Assert.Single(capture.Measurements);
             LogEntry? computed = _logger!.Entries.FirstOrDefault(logged =>
                 logged.GetField("{OriginalFormat}") is string format
                 && format.StartsWith(InsightsLogPrefix, StringComparison.Ordinal)
             );
             Assert.Equal(
-                (MeterName, CalculationDurationName, SecondsUnit, 0, true, true),
+                (
+                    MeterName,
+                    CalculationDurationName,
+                    SecondsUnit,
+                    typeof(DoubleHistogram),
+                    0,
+                    true,
+                    true
+                ),
                 (
                     measurement.Meter,
                     measurement.Name,
                     measurement.Unit,
-                    measurement.Tags.Length,
+                    measurement.InstrumentType,
+                    measurement.Tags.Length + measurement.DeclaredTags.Length,
                     measurement.Value > 0,
                     computed?.GetField("durationMs") is long durationMs
                         && Math.Abs(durationMs - (measurement.Value * 1000)) < 1
@@ -604,11 +628,29 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
-        [Fact]
-        public async Task GetInsights_Computed_ShouldLogNamedFields()
+        // The trace id is that of the ambient Activity, as a request to the endpoint carries it:
+        // one parented to a known W3C traceparent, or none, which leaves the field present with
+        // a null value that the formatter renders as "(null)". Activity.Current is async-local,
+        // so the Activity started here is seen by this case's request only.
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task GetInsights_Computed_ShouldLogNamedFields(bool ambientActivity)
         {
             // Arrange
+            const string requestTraceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+            const string callerSpanId = "00f067aa0ba902b7";
             PortfolioInsightsService service = BuildComputedService();
+            using Activity? request = ambientActivity
+                ? new Activity("PortfolioInsightsRequest")
+                    .SetIdFormat(ActivityIdFormat.W3C)
+                    .SetParentId(
+                        ActivityTraceId.CreateFromString(requestTraceId),
+                        ActivitySpanId.CreateFromString(callerSpanId)
+                    )
+                    .Start()
+                : null;
+            string? expectedTraceId = ambientActivity ? requestTraceId : null;
 
             // Act
             PortfolioInsightsDTO insights = await service.GetInsightsAsync(AccountId);
@@ -620,24 +662,32 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     logged.GetField("{OriginalFormat}") is string format
                     && format.StartsWith(InsightsLogPrefix, StringComparison.Ordinal)
             );
-            // Without an ambient Activity, traceId may be null, so only its presence is asserted.
-            (object?, object?, object?, object?, bool, bool) expected = (
+            (LogLevel, object?, object?, object?, object?, bool, bool, string?, bool) expected = (
+                LogLevel.Information,
                 AccountId,
                 2,
                 insights.TotalValue,
                 insights.RiskLevel,
                 true,
+                true,
+                expectedTraceId,
                 true
             );
             Assert.Equal(
                 expected,
                 (
+                    entry.Level,
                     entry.GetField("accountId"),
                     entry.GetField("holdingCount"),
                     entry.GetField("totalValue"),
                     entry.GetField("riskLevel"),
                     entry.GetField("durationMs") is long durationMs && durationMs >= 0,
-                    entry.HasField("traceId")
+                    entry.HasField("traceId"),
+                    entry.GetField("traceId")?.ToString(),
+                    entry.Message.EndsWith(
+                        $"trace [{expectedTraceId ?? "(null)"}]",
+                        StringComparison.Ordinal
+                    )
                 )
             );
         }
@@ -836,6 +886,87 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     capture.Measurements.Count
                 )
             );
+        }
+
+        // An account with holdings has its names, trades and latest prices read together: the
+        // three replies are held, and all three reads are under way while none has answered, so
+        // a load that awaits one read before starting the next never starts the others and fails
+        // the bounded wait. The clock never moves, so no call budget expires while they are held.
+        // Low cost 2 * 20 = 40 and is worth 2 * 30 = 60; mid is an opening lot worth 4 * 10 = 40.
+        [Fact]
+        public async Task GetInsights_PopulatedAccount_ShouldStartNamesTradesAndPricesTogether()
+        {
+            // Arrange
+            PositionsMocks mocks = StrictPositionsMocks();
+            mocks
+                .Balance.Setup(repository => repository.GetBalanceOfAccountAsync(AccountId))
+                .Returns(Task.FromResult<Balance?>(FundedAccount()[0]));
+            mocks
+                .Instruments.Setup(repository =>
+                    repository.GetOwnedInstrumentsOfAccountAsync(AccountId)
+                )
+                .Returns(
+                    Task.FromResult(
+                        new List<OwnedInstrument>
+                        {
+                            Holding(LowInstrumentId, 2),
+                            Holding(MidInstrumentId, 4),
+                        }
+                    )
+                );
+            HeldRead<List<Instrument>> names = new();
+            HeldRead<List<Trade>> trades = new();
+            HeldRead<IEnumerable<Price>> prices = new();
+            mocks
+                .Instruments.Setup(repository => repository.GetAllInstrumentsAsync())
+                .Returns(() => names.Start());
+            mocks
+                .Trades.Setup(repository =>
+                    repository.GetAccountTradesAsync(AccountId, false, false)
+                )
+                .Returns(() => trades.Start());
+            mocks
+                .Prices.Setup(connector => connector.GetLatestPrices())
+                .Returns(() => prices.Start());
+            PortfolioInsightsService service = BuildPositionsService(
+                mocks,
+                new ManualTimeProvider()
+            );
+            Task<PortfolioInsightsDTO> request = service.GetInsightsAsync(AccountId);
+
+            // Act
+            Task allStarted = Task.WhenAll(names.Started, trades.Started, prices.Started);
+            Exception? startError = await Record.ExceptionAsync(
+                () => allStarted.WaitAsync(WaitBound)
+            );
+            bool pendingWhileHeld = !request.IsCompleted;
+            names.Answer(Catalog().ToList());
+            trades.Answer([QuickTrade(LowInstrumentId, "buy", 2, 20, Time)]);
+            prices.Answer([Candle(LowInstrumentId, 30), Candle(MidInstrumentId, 10)]);
+            PortfolioInsightsDTO insights = await request.WaitAsync(WaitBound);
+
+            // Assert
+            Assert.Equal(
+                (true, true, 100m, 80m, 20m, 25m, PortfolioInsightsCalculator.RiskHigh),
+                (
+                    startError is null,
+                    pendingWhileHeld,
+                    insights.TotalValue,
+                    insights.TotalInvested,
+                    insights.UnrealizedPnl,
+                    insights.UnrealizedPnlPercent,
+                    insights.RiskLevel
+                )
+            );
+            Assert.Equal(
+                [(LowInstrumentId, LowName, 60m, 60m), (MidInstrumentId, MidName, 40m, 40m)],
+                insights.Allocations.Select(allocation =>
+                    (allocation.InstrumentId, allocation.Name, allocation.Value, allocation.Percent)
+                )
+            );
+            mocks.Prices.Verify(connector => connector.GetLatestPrices(), Times.Once());
+            mocks.Prices.VerifyNoOtherCalls();
+            VerifyDbReads(mocks, (1, 1, 1, 1));
         }
 
         // The evaluator's positions load is not bounded by the alert call budget, because an
@@ -1205,6 +1336,144 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         ],
                         (40, 40, 60, 20, 50)
                     );
+                case CostBasisHistory.SettledLongTradesOnly:
+                    // Settled long rows read TransactionHappened false and count by status; the
+                    // open, expired and failed rows between them count for nothing. Opening lot
+                    // max(0, 8 - 9 + 5) = 4 costs 4 * 80 = 320; the long buy of 6 at 50 makes 620
+                    // for 10; the long sale of 5 removes 5 * 62, leaving 310 for 5; the long buy
+                    // of 3 at 30 makes 400 for 8. Worth 8 * 80 = 640.
+                    return new CostBasisCase(
+                        8,
+                        80,
+                        [
+                            LongTrade("longbuy", 6, 50, Time, true, false, SettledLongBuyStatus),
+                            LongTrade(
+                                "longbuy",
+                                11,
+                                70,
+                                Time.AddMinutes(1),
+                                false,
+                                false,
+                                "LongBuy registered."
+                            ),
+                            LongTrade(
+                                "longbuy",
+                                9,
+                                35,
+                                Time.AddMinutes(2),
+                                true,
+                                true,
+                                "Time is up: trade failed"
+                            ),
+                            LongTrade(
+                                "longsell",
+                                5,
+                                95,
+                                Time.AddMinutes(3),
+                                true,
+                                false,
+                                SettledLongSellStatus
+                            ),
+                            LongTrade(
+                                "longsell",
+                                12,
+                                90,
+                                Time.AddMinutes(4),
+                                true,
+                                true,
+                                "Not enough stocks to sell! Trade failed!"
+                            ),
+                            LongTrade(
+                                "longbuy",
+                                7,
+                                20,
+                                Time.AddMinutes(5),
+                                true,
+                                true,
+                                "Not enough money to buy stocks! Trade failed!"
+                            ),
+                            LongTrade(
+                                "longbuy",
+                                3,
+                                30,
+                                Time.AddMinutes(6),
+                                true,
+                                false,
+                                SettledLongBuyStatus
+                            ),
+                        ],
+                        (400, 400, 640, 240, 60)
+                    );
+                case CostBasisHistory.QuickAndSettledLongTrades:
+                    // Quick rows count by TransactionHappened and long rows by status, replayed
+                    // together in open-time order; the open, expired and failed long rows count
+                    // for nothing. Opening lot max(0, 12 - 19 + 10) = 3 costs 3 * 50 = 150; the
+                    // buy of 7 at 30 makes 360 for 10; the long buy of 10 at 72 makes 1,080 for
+                    // 20; the long sale of 4 and the sale of 6 each remove units at 54, leaving
+                    // 540 for 10; the long buy of 2 at 42.5 makes 625 for 12. Worth 12 * 50 = 600.
+                    return new CostBasisCase(
+                        12,
+                        50,
+                        [
+                            QuickTrade(LowInstrumentId, "buy", 7, 30, Time),
+                            LongTrade(
+                                "longbuy",
+                                10,
+                                72,
+                                Time.AddMinutes(1),
+                                true,
+                                false,
+                                SettledLongBuyStatus
+                            ),
+                            LongTrade(
+                                "longbuy",
+                                9,
+                                25,
+                                Time.AddMinutes(2),
+                                false,
+                                true,
+                                "LongBuy registered."
+                            ),
+                            LongTrade(
+                                "longsell",
+                                4,
+                                90,
+                                Time.AddMinutes(3),
+                                true,
+                                false,
+                                SettledLongSellStatus
+                            ),
+                            LongTrade(
+                                "longsell",
+                                8,
+                                95,
+                                Time.AddMinutes(4),
+                                true,
+                                true,
+                                "Time is up: trade failed"
+                            ),
+                            QuickTrade(LowInstrumentId, "sell", 6, 58, Time.AddMinutes(5)),
+                            LongTrade(
+                                "longbuy",
+                                5,
+                                20,
+                                Time.AddMinutes(6),
+                                true,
+                                false,
+                                "Not enough money to buy stocks! Trade failed!"
+                            ),
+                            LongTrade(
+                                "longbuy",
+                                2,
+                                42.5M,
+                                Time.AddMinutes(7),
+                                true,
+                                false,
+                                SettledLongBuyStatus
+                            ),
+                        ],
+                        (625, 625, 600, -25, -4)
+                    );
                 default:
                     throw new ArgumentOutOfRangeException(nameof(history), history, null);
             }
@@ -1215,7 +1484,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             switch (scenario)
             {
                 case ServiceScenario.UnknownAccount:
-                    // No balance row: the account check fails before any other read.
+                    // No balance row: the account check fails before any other read, although the
+                    // account has a holding.
                     return new ServiceCase(
                         [],
                         [Holding(LowInstrumentId, 2)],
@@ -1230,6 +1500,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [],
+                        (1, 0, 0, 0),
                         0
                     );
                 case ServiceScenario.NoPositiveHoldingPricingUnreachable:
@@ -1241,6 +1512,19 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         UnreachablePricing(),
                         new ServiceOutcome(null, 0, 0, null, null, 0),
                         [],
+                        (1, 1, 0, 0),
+                        0
+                    );
+                case ServiceScenario.NegativeQuantityOnlyPricingUnreachable:
+                    // A negative quantity is no holding either, though its instrument has trades.
+                    return new ServiceCase(
+                        FundedAccount(),
+                        [Holding(LowInstrumentId, -3)],
+                        [QuickTrade(LowInstrumentId, "buy", 2, 8, Time)],
+                        UnreachablePricing(),
+                        new ServiceOutcome(null, 0, 0, null, null, 0),
+                        [],
+                        (1, 1, 0, 0),
                         0
                     );
                 case ServiceScenario.ZeroQuantityHoldingExcluded:
@@ -1260,6 +1544,27 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [(LowInstrumentId, LowName, 50, 100)],
+                        (1, 1, 1, 1),
+                        1
+                    );
+                case ServiceScenario.NegativeQuantityHoldingExcluded:
+                    // Low is as above; the negative-quantity high row is no holding although it
+                    // has a price, and as one it would add a value of -3 * 20 = -60.
+                    return new ServiceCase(
+                        FundedAccount(),
+                        [Holding(HighInstrumentId, -3), Holding(LowInstrumentId, 5)],
+                        [QuickTrade(LowInstrumentId, "buy", 5, 8, Time)],
+                        PricingFrom(Candle(LowInstrumentId, 10), Candle(HighInstrumentId, 20)),
+                        new ServiceOutcome(
+                            null,
+                            50,
+                            40,
+                            LowInstrumentId,
+                            PortfolioInsightsCalculator.RiskHigh,
+                            0
+                        ),
+                        [(LowInstrumentId, LowName, 50, 100)],
+                        (1, 1, 1, 1),
                         1
                     );
                 case ServiceScenario.InstrumentWithoutCandle:
@@ -1282,6 +1587,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             1
                         ),
                         [(LowInstrumentId, LowName, 20, 100), (MidInstrumentId, MidName, 0, 0)],
+                        (1, 1, 1, 1),
                         1
                     );
                 case ServiceScenario.PricingThrows:
@@ -1299,6 +1605,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [],
+                        (1, 1, 1, 1),
                         1
                     );
                 case ServiceScenario.PricingEmptyWithHoldings:
@@ -1317,6 +1624,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [],
+                        (1, 1, 1, 1),
                         1
                     );
                 case ServiceScenario.PricingListFailsWhileRead:
@@ -1343,6 +1651,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [],
+                        (1, 1, 1, 1),
                         1
                     );
                 }
@@ -1366,6 +1675,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [],
+                        (1, 1, 1, 1),
                         1
                     );
                 }
@@ -1386,6 +1696,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             0
                         ),
                         [(LowInstrumentId, LowName, 0, 0), (MidInstrumentId, MidName, -15, 100)],
+                        (1, 1, 1, 1),
                         1
                     );
                 default:
@@ -1517,6 +1828,33 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 true,
                 true,
                 "Instant " + direction + " done."
+            );
+        }
+
+        // A long trade of the low instrument as storage returns it. Settlement, expiry and failure
+        // all close the row, and TransactionHappened is never persisted, so a stored long row
+        // reads it false; a case sets it true only to show that the flag is ignored.
+        private static Trade LongTrade(
+            string direction,
+            decimal quantity,
+            decimal entryPrice,
+            DateTimeOffset opened,
+            bool tradeClosed,
+            bool transactionHappened,
+            string status
+        )
+        {
+            return new Trade(
+                AccountId,
+                LowInstrumentId,
+                direction,
+                quantity,
+                entryPrice,
+                opened,
+                opened.AddHours(1),
+                tradeClosed,
+                transactionHappened,
+                status
             );
         }
 
@@ -1717,6 +2055,95 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
+        // As BuildService, over the given collaborators; the logger it records to is _logger.
+        private PortfolioInsightsService BuildLoggedService(PositionsMocks mocks)
+        {
+            _logger = new RecordingLogger<PortfolioInsightsService>();
+            return new PortfolioInsightsService(
+                mocks.Balance.Object,
+                mocks.Instruments.Object,
+                mocks.Trades.Object,
+                mocks.Prices.Object,
+                new PortfolioInsightsMetrics(_services.GetRequiredService<IMeterFactory>()),
+                TimeProvider.System,
+                _logger
+            );
+        }
+
+        // Strict mocks answering every insights read from the existing fakes, so the fakes decide
+        // the rows for whatever arguments the service passes while the mocks record each read.
+        // Any other call throws and is recorded all the same.
+        private static PositionsMocks StrictReadsOverFakes(
+            Balance[] balances,
+            Instrument[] instruments,
+            OwnedInstrument[] owned,
+            Trade[] trades,
+            Mock<IPriceServiceConnector> pricing
+        )
+        {
+            FakeBalanceRepository balanceFake = new([.. balances], []);
+            FakeInstrumentRepository instrumentFake = new([.. instruments], [.. owned]);
+            FakeTradeRepository tradeFake = new([.. trades]);
+            PositionsMocks mocks = StrictPositionsMocks() with { Prices = pricing };
+            mocks
+                .Balance.Setup(repository => repository.GetBalanceOfAccountAsync(It.IsAny<Guid>()))
+                .Returns((Guid accountId) => balanceFake.GetBalanceOfAccountAsync(accountId));
+            mocks
+                .Instruments.Setup(repository =>
+                    repository.GetOwnedInstrumentsOfAccountAsync(It.IsAny<Guid>())
+                )
+                .Returns(
+                    (Guid accountId) => instrumentFake.GetOwnedInstrumentsOfAccountAsync(accountId)
+                );
+            mocks
+                .Instruments.Setup(repository => repository.GetAllInstrumentsAsync())
+                .Returns(() => instrumentFake.GetAllInstrumentsAsync());
+            mocks
+                .Trades.Setup(repository =>
+                    repository.GetAccountTradesAsync(
+                        It.IsAny<Guid>(),
+                        It.IsAny<bool>(),
+                        It.IsAny<bool>()
+                    )
+                )
+                .Returns(
+                    (Guid accountId, bool onlyOpen, bool onlyLong) =>
+                        tradeFake.GetAccountTradesAsync(accountId, onlyOpen, onlyLong)
+                );
+            return mocks;
+        }
+
+        // Each db-adapter read is a call to another service, so, like a price fetch, its count is
+        // a side effect the load order fixes rather than an internal call (tests.md): the account
+        // check alone for an unknown account, the holdings as well for an account without a
+        // positive holding, and names and trades as well otherwise, each with the request's
+        // arguments, and nothing else on any repository.
+        private static void VerifyDbReads(
+            PositionsMocks mocks,
+            (int Balance, int Holdings, int Names, int Trades) expected
+        )
+        {
+            mocks.Balance.Verify(
+                repository => repository.GetBalanceOfAccountAsync(AccountId),
+                Times.Exactly(expected.Balance)
+            );
+            mocks.Instruments.Verify(
+                repository => repository.GetOwnedInstrumentsOfAccountAsync(AccountId),
+                Times.Exactly(expected.Holdings)
+            );
+            mocks.Instruments.Verify(
+                repository => repository.GetAllInstrumentsAsync(),
+                Times.Exactly(expected.Names)
+            );
+            mocks.Trades.Verify(
+                repository => repository.GetAccountTradesAsync(AccountId, false, false),
+                Times.Exactly(expected.Trades)
+            );
+            mocks.Balance.VerifyNoOtherCalls();
+            mocks.Instruments.VerifyNoOtherCalls();
+            mocks.Trades.VerifyNoOtherCalls();
+        }
+
         private sealed record EdgeCase(
             OwnedInstrument[] Holdings,
             Price[] Candles,
@@ -1742,7 +2169,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             ) Expected
         );
 
-        // Allocations are expected in result order; PriceCalls counts latest-price fetches.
+        // Allocations are expected in result order. DbReads counts the db-adapter reads of the
+        // account's balance, its holdings, the instrument names and its trades; PriceCalls counts
+        // latest-price fetches.
         private sealed record ServiceCase(
             Balance[] Balances,
             OwnedInstrument[] Holdings,
@@ -1750,6 +2179,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Mock<IPriceServiceConnector> Pricing,
             ServiceOutcome Expected,
             (Guid InstrumentId, string Name, decimal Value, decimal Percent)[] Allocations,
+            (int Balance, int Holdings, int Names, int Trades) DbReads,
             int PriceCalls
         );
 
@@ -1764,12 +2194,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             int MissingPriceWarnings
         );
 
+        // InstrumentType is the instrument's concrete type, which tells a histogram from a gauge
+        // or counter of the same name and value type. Tags are those passed with the
+        // measurement; DeclaredTags are those the instrument and its meter were created with.
         private sealed record RecordedMeasurement(
             string Meter,
             string Name,
             string? Unit,
+            Type InstrumentType,
             double Value,
-            KeyValuePair<string, object?>[] Tags
+            KeyValuePair<string, object?>[] Tags,
+            KeyValuePair<string, object?>[] DeclaredTags
         );
 
         // The figures expected per position, in holding order; the name is not compared.
@@ -1815,12 +2250,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     }
                 };
                 _listener.SetMeasurementEventCallback<double>(
-                    (instrument, value, tags, _) =>
-                        Add(instrument.Meter.Name, instrument.Name, instrument.Unit, value, tags)
+                    (instrument, value, tags, _) => Add(instrument, value, tags)
                 );
                 _listener.SetMeasurementEventCallback<long>(
-                    (instrument, value, tags, _) =>
-                        Add(instrument.Meter.Name, instrument.Name, instrument.Unit, value, tags)
+                    (instrument, value, tags, _) => Add(instrument, value, tags)
                 );
                 _listener.Start();
             }
@@ -1842,14 +2275,20 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
 
             private void Add(
-                string meter,
-                string name,
-                string? unit,
+                MetricInstrument instrument,
                 double value,
                 ReadOnlySpan<KeyValuePair<string, object?>> tags
             )
             {
-                RecordedMeasurement measurement = new(meter, name, unit, value, tags.ToArray());
+                RecordedMeasurement measurement = new(
+                    instrument.Meter.Name,
+                    instrument.Name,
+                    instrument.Unit,
+                    instrument.GetType(),
+                    value,
+                    tags.ToArray(),
+                    [.. instrument.Tags ?? [], .. instrument.Meter.Tags ?? []]
+                );
                 lock (_gate)
                 {
                     _measurements.Add(measurement);
@@ -1868,6 +2307,32 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             IEnumerator IEnumerable.GetEnumerator()
             {
                 return GetEnumerator();
+            }
+        }
+
+        // A read whose reply is held until the test answers it, noting when the service starts
+        // it. Continuations run asynchronously, so neither signal runs the service's code inline
+        // on the thread that sets it.
+        private sealed class HeldRead<T>
+        {
+            private readonly TaskCompletionSource _started = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            private readonly TaskCompletionSource<T> _reply = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+
+            public Task Started => _started.Task;
+
+            public Task<T> Start()
+            {
+                _started.TrySetResult();
+                return _reply.Task;
+            }
+
+            public void Answer(T rows)
+            {
+                _reply.SetResult(rows);
             }
         }
     }
