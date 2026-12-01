@@ -1,6 +1,8 @@
 using EasyTrade.BrokerService.Entities.Alerts;
 using EasyTrade.BrokerService.Entities.Alerts.Repository;
+using EasyTrade.BrokerService.Entities.Alerts.Service;
 using EasyTrade.BrokerService.ExceptionHandling.Exceptions;
+using Grpc.Core;
 
 namespace EasyTrade.BrokerService.Test.Fakes
 {
@@ -44,7 +46,10 @@ namespace EasyTrade.BrokerService.Test.Fakes
     /// <summary>
     /// In-memory alert store with db-adapter's <c>Alerts</c> semantics. <see cref="TriggerAsync"/>
     /// is the single conditional write, applied atomically under the lock, so each arming
-    /// (id, revision) triggers at most once however many evaluators race. Every row change is
+    /// (id, revision) triggers at most once however many evaluators race. <see cref="CreateAsync"/>
+    /// enforces db-adapter's alert budget atomically, counting seeded rows and rows in every state,
+    /// and refuses as the real repository does, with a <see cref="DbException"/> around the
+    /// ResourceExhausted <see cref="RpcException"/>. Every row change is
     /// atomic and every result is an immutable snapshot. Hooks run outside the lock, so a test
     /// can hold callers at a barrier without blocking the store. Safe for concurrent callers.
     /// </summary>
@@ -313,6 +318,18 @@ namespace EasyTrade.BrokerService.Test.Fakes
                 cancellationToken,
                 () =>
                 {
+                    // db-adapter's create transaction: the account's alerts and then the store's,
+                    // in every state, are counted against the budget before the insert, all under
+                    // the one lock, so concurrent creates never pass it.
+                    int accountAlerts = _alerts.Values.Count(row => row.AccountId == accountId);
+                    if (accountAlerts >= AlertService.MaxAlertsPerAccount)
+                    {
+                        throw BudgetRefusal(AlertService.AccountBudgetReachedDetail);
+                    }
+                    if (_alerts.Count >= AlertService.MaxStoredAlerts)
+                    {
+                        throw BudgetRefusal(AlertService.StoreBudgetReachedDetail);
+                    }
                     Alert alert = new(
                         Guid.NewGuid(),
                         accountId,
@@ -554,6 +571,17 @@ namespace EasyTrade.BrokerService.Test.Fakes
         private static DbException CancelledCallFailure(OperationCanceledException cancellation)
         {
             return new DbException("Db Adapter call error: cancelled", cancellation);
+        }
+
+        // The failure the real repository reports for db-adapter's budget refusal of a create:
+        // GrpcHelper wraps the ResourceExhausted RpcException, naming the calling method.
+        private static DbException BudgetRefusal(string detail)
+        {
+            RpcException refusal = new(new Status(StatusCode.ResourceExhausted, detail));
+            return new DbException(
+                $"Db Adapter call error in \"{nameof(CreateAsync)}\" method: {refusal.Message}",
+                refusal
+            );
         }
 
         private static Alert[] Ordered(IEnumerable<Alert> rows, bool byTriggeredAt)

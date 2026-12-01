@@ -93,9 +93,30 @@ type TradeRepository interface {
 // names no row, as its foreign keys report it
 var ErrAlertReferenceNotFound = errors.New("account or instrument not found")
 
+// ErrAccountAlertBudgetReached is Create's refusal of an alert for an account that already holds
+// MaxAlertsPerAccount alerts
+var ErrAccountAlertBudgetReached = errors.New("account alert budget reached")
+
+// ErrAlertStoreBudgetReached is Create's refusal of an alert while the store already holds
+// MaxStoredAlerts alerts
+var ErrAlertStoreBudgetReached = errors.New("alert store budget reached")
+
+// The alert budget. ListAlerts answers in one unary reply, the evaluator's armed read across all
+// accounts included, and its caller keeps gRPC's default 4 MiB receive limit. A maximal AlertMessage
+// is about 231 bytes on the wire, so MaxStoredAlerts alerts take at most about 2.3 MB, about 55% of
+// that limit. Alerts count in every state, because a re-arm can arm any stored alert
+const (
+	MaxAlertsPerAccount = 100
+	MaxStoredAlerts     = 10000
+)
+
 type AlertRepository interface {
 	// Create inserts an armed alert: enabled, arming revision 1, not acknowledged, no trigger. It
-	// returns ErrAlertReferenceNotFound when the account or instrument id names no row
+	// returns ErrAlertReferenceNotFound when the account or instrument id names no row. Creates run
+	// one at a time, each counting before it inserts in one transaction, so concurrent creates never
+	// pass the budget: it returns ErrAccountAlertBudgetReached when the account already holds
+	// MaxAlertsPerAccount alerts and ErrAlertStoreBudgetReached when the store already holds
+	// MaxStoredAlerts, checked in that order, and inserts nothing then
 	Create(ctx context.Context, req *pb.CreateAlertRequest) (*pb.AlertMessage, error)
 	// List returns all accounts' alerts when req.AccountId is empty; ArmedOnly, TriggeredOnly
 	// and UnacknowledgedOnly combine with AND

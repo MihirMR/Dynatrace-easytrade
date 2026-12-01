@@ -1317,6 +1317,88 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Empty(host.Alerts.All());
         }
 
+        // One account holds its budget of 100 alerts. Its create reaches the repository, whose
+        // insert is refused as db-adapter refuses it, and answers with the ErrorResponse naming
+        // the limit; its list still answers with all 100; a second account creates and lists as
+        // usual.
+        [Fact]
+        public async Task CreateAlert_AccountAtBudget_ShouldRefuseOnlyThatAccount()
+        {
+            // Arrange
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            host.Flag.SetEnabled(true);
+            AccountFixture full = SeedAccount(host, HeldQuantity);
+            AccountFixture other = SeedAccount(host, HeldQuantity);
+            Alert[] fullAlerts =
+            [
+                .. Enumerable
+                    .Range(0, AlertService.MaxAlertsPerAccount)
+                    .Select(index =>
+                        ArmedAlert(full.AccountId, full.InstrumentId, CreatedTime.AddSeconds(index))
+                    ),
+            ];
+            foreach (Alert alert in fullAlerts)
+            {
+                host.Alerts.Seed(alert);
+            }
+
+            // Act
+            using HttpResponseMessage refused = await SendToEndpointAsync(
+                host,
+                AlertEndpoint.Create,
+                full.AccountId,
+                full.InstrumentId,
+                Guid.NewGuid()
+            );
+            using HttpResponseMessage created = await SendToEndpointAsync(
+                host,
+                AlertEndpoint.Create,
+                other.AccountId,
+                other.InstrumentId,
+                Guid.NewGuid()
+            );
+            using HttpResponseMessage otherListed = await SendToEndpointAsync(
+                host,
+                AlertEndpoint.List,
+                other.AccountId,
+                other.InstrumentId,
+                Guid.NewGuid()
+            );
+            using HttpResponseMessage fullListed = await SendToEndpointAsync(
+                host,
+                AlertEndpoint.List,
+                full.AccountId,
+                full.InstrumentId,
+                Guid.NewGuid()
+            );
+
+            // Assert: the refusal, the other account's alert and list, then the full list,
+            // newest first.
+            await BrokerTestHost.AssertErrorResponseAsync(refused, HttpStatusCode.BadRequest);
+            Assert.Equal(
+                $"Account {full.AccountId} already has the maximum of 100 alerts",
+                (await BrokerTestHost.ReadJsonAsync(refused)).GetProperty("message").GetString()
+            );
+            await AssertStatusAsync(created, HttpStatusCode.Created);
+            Guid createdId = (await BrokerTestHost.ReadJsonAsync(created))
+                .GetProperty("id")
+                .GetGuid();
+            Assert.Equal(
+                [createdId],
+                (await ReadResultsAsync(otherListed)).Select(alert =>
+                    alert.GetProperty("id").GetGuid()
+                )
+            );
+            Assert.Equal(
+                fullAlerts.OrderByDescending(alert => alert.CreatedAt).Select(alert => alert.Id),
+                (await ReadResultsAsync(fullListed)).Select(alert =>
+                    alert.GetProperty("id").GetGuid()
+                )
+            );
+            Assert.Equal(2, host.Alerts.CallCount(FakeAlertRepositoryMethod.Create));
+            Assert.Equal(AlertService.MaxAlertsPerAccount + 1, host.Alerts.All().Count);
+        }
+
         [Theory]
         [InlineData(AlertEndpoint.List)]
         [InlineData(AlertEndpoint.Notifications)]

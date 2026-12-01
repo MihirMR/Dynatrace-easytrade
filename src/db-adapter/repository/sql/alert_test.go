@@ -1517,6 +1517,296 @@ func TestAlertRepository_serverCreateUnknownReference_oneWarning(t *testing.T) {
 	}
 }
 
+// budgetAlertRepository is the production alert repository over the backend's connection with
+// maxPerAccount and maxStored in place of the default budget, so a test reaches a limit with a few
+// rows. Every create through it takes the same create lock as the backend's own repository
+func budgetAlertRepository(b *sqlBackend, maxPerAccount, maxStored int64) *AlertRepository {
+	repo := NewAlertRepository(b.gormDB).(*AlertRepository)
+	repo.maxPerAccount, repo.maxStored = maxPerAccount, maxStored
+	return repo
+}
+
+// budgetCreateRequest asks for an armed TARGET_PRICE ABOVE alert at the threshold domain maximum on
+// the account and the seeded instrument
+func budgetCreateRequest(accountID string) *pb.CreateAlertRequest {
+	return &pb.CreateAlertRequest{
+		AccountId:    accountID,
+		Type:         repository.AlertTypeTargetPrice,
+		InstrumentId: testInstrumentID,
+		Direction:    repository.AlertDirectionAbove,
+		Threshold:    thresholdDomainMax,
+	}
+}
+
+// countStoredAlerts counts with the statements Create counts with: the account's alerts or, for an
+// empty accountID, every alert in the store
+func countStoredAlerts(t *testing.T, b *sqlBackend, accountID string) int64 {
+	t.Helper()
+	query := b.gormDB.WithContext(context.Background()).Raw(alertCountSQL)
+	if accountID != "" {
+		query = b.gormDB.WithContext(context.Background()).Raw(alertCountByAccountSQL, accountID)
+	}
+	var n int64
+	if err := query.Scan(&n).Error; err != nil {
+		t.Fatalf("counting the alerts of account %q: %v", accountID, err)
+	}
+	return n
+}
+
+// assertOneCreatedRestRefused checks that exactly one of the concurrent creates inserted and that
+// every other one returned no alert and the refusal
+func assertOneCreatedRestRefused(t *testing.T, created []*pb.AlertMessage, errs []error, refusal error) {
+	t.Helper()
+	inserted := 0
+	for i := range created {
+		switch {
+		case errs[i] == nil && created[i] != nil:
+			inserted++
+		case errors.Is(errs[i], refusal) && created[i] == nil:
+		default:
+			t.Errorf("creator %d: Create = (%v, %v), want an alert or (nil, %v)", i, created[i], errs[i], refusal)
+		}
+	}
+	if inserted != 1 {
+		t.Errorf("%d creators inserted an alert, want exactly 1", inserted)
+	}
+}
+
+// holdAlertCreateLock takes Create's lock in a transaction of its own on another goroutine and returns
+// once the lock is held. release ends that transaction and reports its error; the test's cleanup
+// calls it too, so a test that stops early never leaves the lock held
+func holdAlertCreateLock(t *testing.T, b *sqlBackend) (release func()) {
+	t.Helper()
+	held := make(chan struct{})
+	done := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		result <- b.gormDB.WithContext(context.Background()).Transaction(func(tx *gorm.DB) error {
+			if err := lockAlertCreates(tx); err != nil {
+				return err
+			}
+			close(held)
+			<-done
+			return nil
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-result:
+		t.Fatalf("taking the create lock: %v", err)
+	}
+	var once sync.Once
+	release = func() {
+		once.Do(func() {
+			close(done)
+			if err := <-result; err != nil {
+				t.Errorf("ending the transaction that held the create lock: %v", err)
+			}
+		})
+	}
+	t.Cleanup(release)
+	return release
+}
+
+// An account at its budget is refused with ErrAccountAlertBudgetReached and gets no row, whatever state
+// its alerts are in, and through the AlertServer handler the refusal is ResourceExhausted with its
+// fixed message. Another account still creates
+func TestAlertRepository_createAccountAtBudget_refusedOtherAccountCreates(t *testing.T) {
+	b := alertTestBackend(t)
+	const limit = 3
+	repo := budgetAlertRepository(b, limit, repository.MaxStoredAlerts)
+	full := createDisposableAccount(t, b)
+	other := createDisposableAccount(t, b)
+	stored := make([]*pb.AlertMessage, limit)
+	for i := range limit {
+		stored[i] = createAccountTestAlert(t, repo, full.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+	}
+	// One triggered, one disabled and one armed alert: rows in every state count
+	mustTrigger(t, repo, stored[0].Id, 1, "5")
+	mustUpdateEnabled(t, repo, stored[1].Id, false)
+	ctx := context.Background()
+
+	refused, refusedErr := repo.Create(ctx, budgetCreateRequest(full.Id))
+	served, servedErr := server.NewAlertServer(repo).CreateAlert(ctx, budgetCreateRequest(full.Id))
+	created, createdErr := repo.Create(ctx, budgetCreateRequest(other.Id))
+
+	if refused != nil || !errors.Is(refusedErr, repository.ErrAccountAlertBudgetReached) {
+		t.Errorf("Create on the account at its budget = (%v, %v), want (nil, ErrAccountAlertBudgetReached)", refused, refusedErr)
+	}
+	if st := status.Convert(servedErr); served != nil || st.Code() != codes.ResourceExhausted || st.Message() != "account alert budget reached" {
+		t.Errorf("CreateAlert on the account at its budget = (%v, %v %q), want (nil, ResourceExhausted %q)", served, st.Code(), st.Message(), "account alert budget reached")
+	}
+	if got := countStoredAlerts(t, b, full.Id); got != limit {
+		t.Errorf("the account at its budget holds %d alerts, want %d", got, limit)
+	}
+	if createdErr != nil || created.GetAccountId() != other.Id {
+		t.Fatalf("Create on another account = (%v, %v), want its alert", created, createdErr)
+	}
+	if got := countStoredAlerts(t, b, other.Id); got != 1 {
+		t.Errorf("the other account holds %d alerts, want 1", got)
+	}
+}
+
+// A store at its budget refuses every account with ErrAlertStoreBudgetReached, through the AlertServer
+// handler as ResourceExhausted with its fixed message, and gets no row. An account at its own budget
+// as well is refused for the account, the limit Create checks first. The store limit is the rows
+// already stored plus one, so rows other tests left do not matter
+func TestAlertRepository_createStoreAtBudget_refused(t *testing.T) {
+	b := alertTestBackend(t)
+	first := createDisposableAccount(t, b)
+	second := createDisposableAccount(t, b)
+	total := countStoredAlerts(t, b, "")
+	repo := budgetAlertRepository(b, repository.MaxAlertsPerAccount, total+1)
+	createAccountTestAlert(t, repo, first.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+	ctx := context.Background()
+
+	otherAccount, otherErr := repo.Create(ctx, budgetCreateRequest(second.Id))
+	sameAccount, sameErr := repo.Create(ctx, budgetCreateRequest(first.Id))
+	served, servedErr := server.NewAlertServer(repo).CreateAlert(ctx, budgetCreateRequest(second.Id))
+	bothFull, bothErr := budgetAlertRepository(b, 1, total+1).Create(ctx, budgetCreateRequest(first.Id))
+
+	for _, tc := range []struct {
+		name  string
+		alert *pb.AlertMessage
+		err   error
+	}{{"another account", otherAccount, otherErr}, {"the account with the last alert", sameAccount, sameErr}} {
+		if tc.alert != nil || !errors.Is(tc.err, repository.ErrAlertStoreBudgetReached) {
+			t.Errorf("Create on %s at the store budget = (%v, %v), want (nil, ErrAlertStoreBudgetReached)", tc.name, tc.alert, tc.err)
+		}
+	}
+	if st := status.Convert(servedErr); served != nil || st.Code() != codes.ResourceExhausted || st.Message() != "alert store budget reached" {
+		t.Errorf("CreateAlert at the store budget = (%v, %v %q), want (nil, ResourceExhausted %q)", served, st.Code(), st.Message(), "alert store budget reached")
+	}
+	if bothFull != nil || !errors.Is(bothErr, repository.ErrAccountAlertBudgetReached) {
+		t.Errorf("Create with the account and the store at their budgets = (%v, %v), want (nil, ErrAccountAlertBudgetReached)", bothFull, bothErr)
+	}
+	if got := countStoredAlerts(t, b, ""); got != total+1 {
+		t.Errorf("the store holds %d alerts, want %d", got, total+1)
+	}
+	if got := countStoredAlerts(t, b, second.Id); got != 0 {
+		t.Errorf("the refused account holds %d alerts, want 0", got)
+	}
+}
+
+// Concurrent creates on an account one below its budget: exactly one inserts, every other one is
+// refused with ErrAccountAlertBudgetReached and the account ends at its limit
+func TestAlertRepository_createConcurrentAtAccountBudget_exactlyOne(t *testing.T) {
+	b := alertTestBackend(t)
+	const rounds, creators, limit = 5, 8, 3
+	repo := budgetAlertRepository(b, limit, repository.MaxStoredAlerts)
+
+	for round := range rounds {
+		t.Run(fmt.Sprintf("round%d", round+1), func(t *testing.T) {
+			account := createDisposableAccount(t, b)
+			for range limit - 1 {
+				createAccountTestAlert(t, repo, account.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+			}
+			created := make([]*pb.AlertMessage, creators)
+			errs := make([]error, creators)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range creators {
+				wg.Go(func() {
+					<-start
+					created[i], errs[i] = repo.Create(context.Background(), budgetCreateRequest(account.Id))
+				})
+			}
+
+			close(start)
+			wg.Wait()
+
+			assertOneCreatedRestRefused(t, created, errs, repository.ErrAccountAlertBudgetReached)
+			if got := countStoredAlerts(t, b, account.Id); got != limit {
+				t.Errorf("the account holds %d alerts, want its limit %d", got, limit)
+			}
+		})
+	}
+}
+
+// Concurrent creates, each on an account of its own, while the store is one below its budget: exactly
+// one inserts, every other one is refused with ErrAlertStoreBudgetReached and the store ends at its
+// limit. Each round sets the limit from the rows stored as it starts
+func TestAlertRepository_createConcurrentAtStoreBudget_exactlyOne(t *testing.T) {
+	b := alertTestBackend(t)
+	const rounds, creators = 5, 8
+	accounts := make([]*pb.AccountMessage, creators)
+	for i := range creators {
+		accounts[i] = createDisposableAccount(t, b)
+	}
+
+	for round := range rounds {
+		t.Run(fmt.Sprintf("round%d", round+1), func(t *testing.T) {
+			limit := countStoredAlerts(t, b, "") + 1
+			repo := budgetAlertRepository(b, repository.MaxAlertsPerAccount, limit)
+			created := make([]*pb.AlertMessage, creators)
+			errs := make([]error, creators)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range creators {
+				wg.Go(func() {
+					<-start
+					created[i], errs[i] = repo.Create(context.Background(), budgetCreateRequest(accounts[i].Id))
+				})
+			}
+
+			close(start)
+			wg.Wait()
+
+			for _, alert := range created {
+				if alert != nil {
+					deleteAlertAtCleanup(t, repo, alert.Id)
+				}
+			}
+			assertOneCreatedRestRefused(t, created, errs, repository.ErrAlertStoreBudgetReached)
+			if got := countStoredAlerts(t, b, ""); got != limit {
+				t.Errorf("the store holds %d alerts, want its limit %d", got, limit)
+			}
+		})
+	}
+}
+
+// While another transaction holds the create lock, a create waits and the caller's deadline ends the
+// wait with context.DeadlineExceeded and no row. Lists, updates, triggers, acknowledgements and
+// deletes take no lock and complete meanwhile; once the lock is released a create proceeds
+func TestAlertRepository_createWhileCreateLockHeld_waitsUntilDeadline(t *testing.T) {
+	b := alertTestBackend(t)
+	repo := b.Alert()
+	account := createDisposableAccount(t, b)
+	kept := createAccountTestAlert(t, repo, account.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+	deleted := createAccountTestAlert(t, repo, account.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+	release := holdAlertCreateLock(t, b)
+	others, cancelOthers := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelOthers()
+	const wait = 500 * time.Millisecond
+	// Taken before the deadline is set, so the deadline is at least wait after it
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
+	defer cancel()
+
+	waited, waitErr := repo.Create(ctx, budgetCreateRequest(account.Id))
+	elapsed := time.Since(began)
+	_, listErr := repo.List(others, &pb.ListAlertsRequest{AccountId: account.Id})
+	_, triggerErr := repo.Trigger(others, kept.Id, 1, "5")
+	_, acknowledgeErr := repo.Acknowledge(others, kept.Id)
+	_, updateErr := repo.UpdateEnabled(others, kept.Id, true)
+	_, deleteErr := repo.Delete(others, deleted.Id)
+	release()
+	after, afterErr := repo.Create(context.Background(), budgetCreateRequest(account.Id))
+
+	if waited != nil || !errors.Is(waitErr, context.DeadlineExceeded) || elapsed < wait {
+		t.Errorf("Create while the lock is held = (%v, %v) after %v, want (nil, context.DeadlineExceeded) after at least %v", waited, waitErr, elapsed, wait)
+	}
+	if err := errors.Join(listErr, triggerErr, acknowledgeErr, updateErr, deleteErr); err != nil {
+		t.Errorf("List, Trigger, Acknowledge, UpdateEnabled and Delete while the lock is held: %v, want no error", err)
+	}
+	if afterErr != nil || after.GetAccountId() != account.Id {
+		t.Fatalf("Create after the lock is released = (%v, %v), want its alert", after, afterErr)
+	}
+	if got := countStoredAlerts(t, b, account.Id); got != 2 {
+		t.Errorf("the account holds %d alerts, want 2: the kept one and the one created after the release", got)
+	}
+}
+
 // FK_Alerts_Accounts cascades: purging an account through AccountService's DeleteAccountsOlderThan,
 // the call the hourly purge of AGGREGATOR accounts makes, removes that account's alert and leaves
 // another account and its alert unchanged. Without the cascade the alert row refuses the purge with a
@@ -2744,6 +3034,8 @@ func TestSafeAlertError_errorKind_classifiedWithoutDetails(t *testing.T) {
 	}{
 		{"nil", nil, nil},
 		{"repositoryNotFound", fmt.Errorf("lookup: %w", repository.ErrNotFound), repository.ErrNotFound},
+		{"accountBudgetReached", fmt.Errorf("%s: %w", safeAlertSecret, repository.ErrAccountAlertBudgetReached), repository.ErrAccountAlertBudgetReached},
+		{"storeBudgetReached", fmt.Errorf("%s: %w", safeAlertSecret, repository.ErrAlertStoreBudgetReached), repository.ErrAlertStoreBudgetReached},
 		{"recordNotFound", fmt.Errorf("first: %w", gorm.ErrRecordNotFound), gorm.ErrRecordNotFound},
 		{"canceled", fmt.Errorf("%s: %w", safeAlertSecret, context.Canceled), context.Canceled},
 		{"deadlineExceeded", fmt.Errorf("%s: %w", safeAlertSecret, context.DeadlineExceeded), context.DeadlineExceeded},
@@ -2771,6 +3063,56 @@ func TestSafeAlertError_errorKind_classifiedWithoutDetails(t *testing.T) {
 				t.Errorf("safeAlertError(%v) = %#v, want %#v without %q", tc.err, got, tc.want, safeAlertSecret)
 			}
 		})
+	}
+}
+
+// sp_getapplock grants the lock only with a result row holding 0 or 1; every negative result and a
+// reply without the row is a storage failure naming the outcome
+func TestSQLServerAppLockError_reply_grantedOnlyForNonNegativeResult(t *testing.T) {
+	cases := []struct {
+		name     string
+		rows     int64
+		result   int
+		wantText string
+	}{
+		{"grantedAtOnce", 1, 0, ""},
+		{"grantedAfterWait", 1, 1, ""},
+		{"timeout", 1, -1, "alert storage failure: sp_getapplock result -1"},
+		{"cancelled", 1, -2, "alert storage failure: sp_getapplock result -2"},
+		{"deadlockVictim", 1, -3, "alert storage failure: sp_getapplock result -3"},
+		{"callError", 1, -999, "alert storage failure: sp_getapplock result -999"},
+		{"noResultRow", 0, 0, "alert storage failure: sp_getapplock gave no result"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := sqlServerAppLockError(tc.rows, tc.result)
+
+			var safe *alertStorageError
+			if (tc.wantText == "" && err != nil) || (tc.wantText != "" && (!errors.As(err, &safe) || err.Error() != tc.wantText)) {
+				t.Errorf("sqlServerAppLockError(%d, %d) = %v, want %q", tc.rows, tc.result, err, tc.wantText)
+			}
+		})
+	}
+}
+
+// namedDialector stands for a dialect other than the two backends'; lockAlertCreates calls only Name
+type namedDialector struct {
+	gorm.Dialector
+	name string
+}
+
+func (d namedDialector) Name() string { return d.name }
+
+// A dialect without a create lock refuses the create as a storage failure before any statement, so
+// no create runs unlocked
+func TestLockAlertCreates_otherDialect_refusedWithoutStatement(t *testing.T) {
+	db := &gorm.DB{Config: &gorm.Config{Dialector: namedDialector{name: "sqlite"}}}
+
+	err := lockAlertCreates(db)
+
+	var safe *alertStorageError
+	if !errors.As(err, &safe) || err.Error() != "alert storage failure: create lock unsupported on dialect sqlite" {
+		t.Errorf("lockAlertCreates on sqlite = %v, want the storage failure %q", err, "alert storage failure: create lock unsupported on dialect sqlite")
 	}
 }
 

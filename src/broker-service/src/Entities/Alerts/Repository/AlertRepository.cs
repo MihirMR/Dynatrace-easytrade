@@ -46,25 +46,45 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Repository
         /// evaluator, never a cancellation and never a missing alert. A write that db-adapter
         /// committed but answered too late stays committed and is not retried; for a trigger, its
         /// arming no longer matches the conditional write, so no second notification follows.
+        /// For the calls bounded by <see cref="BoundExistingReadAsync{T}"/> and
+        /// <see cref="WithinCallTimeoutAsync{T}"/>, which take no deadline or token, the budget
+        /// ends the wait, not the call. Each of those calls holds a slot of an
+        /// <see cref="ExistingCallSlots"/> pool until it actually completes, so a stalled
+        /// dependency leaves at most <see cref="ExistingCallSlots.MaxOutstandingCalls"/> of them
+        /// running per pool, however many requests give up on it.
         /// </remarks>
         public static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(10);
 
+        // The reason a bounded read names when its caller's token was cancelled.
+        private const string CallerCancelledReason = "the caller cancelled before a reply";
+
         /// <summary>
-        /// Awaits <paramref name="call"/>, a db-adapter read made through an existing repository,
-        /// for at most <see cref="CallTimeout"/> on <paramref name="timeProvider"/>'s clock, and
-        /// stops waiting as soon as <paramref name="cancellationToken"/> is cancelled.
+        /// Admits a db-adapter read through an existing repository to a slot of
+        /// <paramref name="slots"/>, starts it, and awaits it for at most
+        /// <see cref="CallTimeout"/> on <paramref name="timeProvider"/>'s clock, stopping as soon
+        /// as <paramref name="cancellationToken"/> is cancelled.
         /// </summary>
         /// <remarks>
         /// The bound gives up the wait, not the call: the existing call sets no deadline and
-        /// takes no token, so it runs on until db-adapter answers or its connection fails. Its
-        /// result is discarded and its eventual fault is observed, so it never surfaces as an
-        /// unobserved task exception.
+        /// takes no token, so it runs on until db-adapter answers or its connection fails. It
+        /// keeps its slot until then, so at most
+        /// <see cref="ExistingCallSlots.MaxOutstandingCalls"/> reads of one pool are outstanding
+        /// however many waits were given up, and a read beyond them fails at once without being
+        /// started. Its result is discarded and its eventual fault is observed, so it never
+        /// surfaces as an unobserved task exception.
         /// </remarks>
-        /// <param name="call">The read in flight.</param>
+        /// <param name="start">
+        /// Starts the read, for example <c>() =&gt; repository.GetBalanceOfAccountAsync(id)</c>.
+        /// It is invoked at most once, and only once the arguments are valid, the token is not
+        /// cancelled and a slot is free.
+        /// </param>
         /// <param name="operation">
         /// The repository method's name, for example
         /// <c>nameof(IBalanceRepository.GetBalanceOfAccountAsync)</c>. It must be an
         /// identifier, so the exception filter logs it as the failed db-adapter call.
+        /// </param>
+        /// <param name="slots">
+        /// The pool the read is admitted to, <see cref="ExistingCallLimits.DbAdapterReads"/>.
         /// </param>
         /// <param name="timeProvider">The clock that times the bound.</param>
         /// <param name="cancellationToken">
@@ -73,75 +93,119 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Repository
         /// <returns>The read's own result.</returns>
         /// <exception cref="DbException">
         /// The read did not answer within <see cref="CallTimeout"/>, with the
-        /// <see cref="TimeoutException"/> as its inner exception, or
-        /// <paramref name="cancellationToken"/> was cancelled first, with the
-        /// <see cref="OperationCanceledException"/> as its inner exception. Its message starts
-        /// with <c>Db Adapter call error in "operation" method: </c>, as <c>GrpcHelper</c>'s
-        /// does, so it answers 503 like any failed db-adapter call. Any exception the read
-        /// throws itself, a <c>DbException</c> from <c>GrpcHelper</c> included, propagates
-        /// unchanged.
+        /// <see cref="TimeoutException"/> as its inner exception; or
+        /// <paramref name="cancellationToken"/> was cancelled before the read was started or
+        /// answered, with an <see cref="OperationCanceledException"/> as its inner exception; or
+        /// every slot of <paramref name="slots"/> was held, so the read was not started, with no
+        /// inner exception. Its message starts with
+        /// <c>Db Adapter call error in "operation" method: </c>, as <c>GrpcHelper</c>'s does, so
+        /// it answers 503 like any failed db-adapter call. Any exception the read throws itself,
+        /// a <c>DbException</c> from <c>GrpcHelper</c> included, propagates unchanged.
+        /// </exception>
+        /// <exception cref="InvalidOperationException">
+        /// <paramref name="start"/> returned no task.
         /// </exception>
         public static async Task<T> BoundExistingReadAsync<T>(
-            Task<T> call,
+            Func<Task<T>> start,
             string operation,
+            ExistingCallSlots slots,
             TimeProvider timeProvider,
             CancellationToken cancellationToken = default
         )
         {
-            ArgumentNullException.ThrowIfNull(call);
+            ArgumentNullException.ThrowIfNull(start);
             ArgumentException.ThrowIfNullOrWhiteSpace(operation);
+            ArgumentNullException.ThrowIfNull(slots);
             ArgumentNullException.ThrowIfNull(timeProvider);
 
+            string prefix = $"Db Adapter call error in \"{operation}\" method: ";
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw new DbException(
+                    prefix + CallerCancelledReason,
+                    new OperationCanceledException(cancellationToken)
+                );
+            }
+            if (!slots.TryEnter())
+            {
+                throw new DbException(
+                    $"{prefix}{ExistingCallSlots.MaxOutstandingCalls} calls already outstanding"
+                );
+            }
+
+            Task<T> call = StartAdmitted(start, slots);
             try
             {
                 return await call.WaitAsync(CallTimeout, timeProvider, cancellationToken);
             }
             catch (Exception exception) when (WaitGaveUp(call, exception, cancellationToken))
             {
-                ObserveAbandoned(call);
                 string seconds = CallTimeout.TotalSeconds.ToString(CultureInfo.InvariantCulture);
                 string reason =
                     exception is TimeoutException
                         ? $"no reply within {seconds} s"
-                        : "the caller cancelled before a reply";
-                throw new DbException(
-                    $"Db Adapter call error in \"{operation}\" method: {reason}",
-                    exception
-                );
+                        : CallerCancelledReason;
+                throw new DbException(prefix + reason, exception);
             }
         }
 
         /// <summary>
-        /// Awaits <paramref name="call"/> for at most <see cref="CallTimeout"/> on
-        /// <paramref name="timeProvider"/>'s clock, for a caller that maps the expiry to an error
-        /// of its own, such as the insights latest-price fetch. Like
-        /// <see cref="BoundExistingReadAsync{T}"/>, it gives up the wait, not the call, and
-        /// observes the abandoned call's eventual fault.
+        /// Admits a call to a slot of <paramref name="slots"/>, starts it, and awaits it for at
+        /// most <see cref="CallTimeout"/> on <paramref name="timeProvider"/>'s clock, stopping as
+        /// soon as <paramref name="cancellationToken"/> is cancelled, for a caller that maps the
+        /// failure to an error of its own, such as the insights latest-price fetch. Like
+        /// <see cref="BoundExistingReadAsync{T}"/>, it gives up the wait, not the call, keeps the
+        /// call's slot until the call completes, and observes an abandoned call's eventual fault.
         /// </summary>
-        /// <param name="call">The call in flight.</param>
+        /// <param name="start">
+        /// Starts the call. It is invoked at most once, and only once the arguments are valid,
+        /// the token is not cancelled and a slot is free.
+        /// </param>
+        /// <param name="slots">
+        /// The pool the call is admitted to, such as
+        /// <see cref="ExistingCallLimits.PriceFetches"/>.
+        /// </param>
         /// <param name="timeProvider">The clock that times the bound.</param>
+        /// <param name="cancellationToken">
+        /// The caller's token, such as a request's abort token.
+        /// </param>
         /// <returns>The call's own result.</returns>
         /// <exception cref="TimeoutException">
-        /// The call did not answer within <see cref="CallTimeout"/>. Any exception the call
+        /// The call did not answer within <see cref="CallTimeout"/>, or every slot of
+        /// <paramref name="slots"/> was held, so the call was not started. Any exception the call
         /// throws itself propagates unchanged.
         /// </exception>
+        /// <exception cref="OperationCanceledException">
+        /// <paramref name="cancellationToken"/> was cancelled before the call was started or
+        /// answered.
+        /// </exception>
+        /// <exception cref="InvalidOperationException">
+        /// <paramref name="start"/> returned no task.
+        /// </exception>
         public static async Task<T> WithinCallTimeoutAsync<T>(
-            Task<T> call,
-            TimeProvider timeProvider
+            Func<Task<T>> start,
+            ExistingCallSlots slots,
+            TimeProvider timeProvider,
+            CancellationToken cancellationToken = default
         )
         {
-            ArgumentNullException.ThrowIfNull(call);
+            ArgumentNullException.ThrowIfNull(start);
+            ArgumentNullException.ThrowIfNull(slots);
             ArgumentNullException.ThrowIfNull(timeProvider);
 
-            try
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!slots.TryEnter())
             {
-                return await call.WaitAsync(CallTimeout, timeProvider);
+                throw new TimeoutException(
+                    $"The call was not started: {ExistingCallSlots.MaxOutstandingCalls} calls "
+                        + "already outstanding"
+                );
             }
-            catch (Exception exception) when (WaitGaveUp(call, exception, CancellationToken.None))
-            {
-                ObserveAbandoned(call);
-                throw;
-            }
+
+            // Every exception, the bound's expiry and the caller's cancellation included,
+            // propagates as thrown; the slot's continuation observes an abandoned call's fault.
+            return await StartAdmitted(start, slots)
+                .WaitAsync(CallTimeout, timeProvider, cancellationToken);
         }
 
         public async Task<Alert> CreateAsync(
@@ -327,16 +391,116 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Repository
             };
         }
 
-        // The abandoned call ends later; reading its fault then marks it observed.
-        private static void ObserveAbandoned(Task call)
+        // Starts a call that holds a slot of slots and hands the slot back when the call
+        // completes, in whatever state, and never when a wait gives up on it. Reading the
+        // completed call's fault marks it observed, so a call whose wait was given up never
+        // surfaces as an unobserved task exception. A start that throws, or returns no task,
+        // started nothing, so its slot is handed back at once.
+        private static Task<T> StartAdmitted<T>(Func<Task<T>> start, ExistingCallSlots slots)
         {
+            Task<T>? call;
+            try
+            {
+                call = start();
+            }
+            catch (Exception)
+            {
+                slots.Exit();
+                throw;
+            }
+            if (call is null)
+            {
+                slots.Exit();
+                throw new InvalidOperationException("The call's start returned no task.");
+            }
+
             _ = call.ContinueWith(
-                static abandoned => _ = abandoned.Exception,
+                static (ended, state) =>
+                {
+                    _ = ended.Exception;
+                    ((ExistingCallSlots)state!).Exit();
+                },
+                slots,
                 CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted
-                    | TaskContinuationOptions.ExecuteSynchronously,
+                TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default
             );
+            return call;
         }
+    }
+
+    /// <summary>
+    /// One pool of slots for the calls the Portfolio Insights REST paths start through
+    /// <see cref="AlertRepository.BoundExistingReadAsync{T}"/> and
+    /// <see cref="AlertRepository.WithinCallTimeoutAsync{T}"/> that have not completed yet.
+    /// </summary>
+    /// <remarks>
+    /// Those calls go through existing data access that takes no token and sets no deadline,
+    /// so a request that gives up on one leaves it running. The pool bounds the outstanding
+    /// work the feature's REST paths can leave behind on a stalled dependency: a call takes a
+    /// slot before it is started and gives it back only when it completes, in whatever state,
+    /// and a call that finds every slot held fails at once without being started.
+    /// </remarks>
+    public sealed class ExistingCallSlots
+    {
+        /// <summary>
+        /// The most calls of one pool that may be outstanding at a time.
+        /// </summary>
+        public const int MaxOutstandingCalls = 64;
+
+        private int _outstanding;
+
+        /// <summary>
+        /// The calls admitted to this pool that have not completed yet.
+        /// </summary>
+        public int Outstanding => Volatile.Read(ref _outstanding);
+
+        // Takes a slot unless all are held. A compare-and-swap, so a concurrent caller is never
+        // refused while a slot is free.
+        internal bool TryEnter()
+        {
+            int current = Volatile.Read(ref _outstanding);
+            while (current < MaxOutstandingCalls)
+            {
+                int seen = Interlocked.CompareExchange(ref _outstanding, current + 1, current);
+                if (seen == current)
+                {
+                    return true;
+                }
+                current = seen;
+            }
+            return false;
+        }
+
+        // Gives back the slot a successful TryEnter took, exactly once.
+        internal void Exit()
+        {
+            _ = Interlocked.Decrement(ref _outstanding);
+        }
+    }
+
+    /// <summary>
+    /// The process-wide limits on the outstanding work the Portfolio Insights REST paths can
+    /// leave behind through existing data access that takes no token and sets no deadline.
+    /// Registered as a singleton.
+    /// </summary>
+    /// <remarks>
+    /// Each dependency has a pool of its own, so a held pricing service cannot refuse
+    /// db-adapter reads, and a held db-adapter cannot refuse latest-price fetches. The alert
+    /// evaluator takes no slot: its worker limit bounds its own outstanding reads.
+    /// </remarks>
+    public sealed class ExistingCallLimits
+    {
+        /// <summary>
+        /// The reads through the existing db-adapter repositories that the insights endpoint
+        /// and the alert endpoints' checks make.
+        /// </summary>
+        public ExistingCallSlots DbAdapterReads { get; } = new();
+
+        /// <summary>
+        /// The latest-price fetches through the existing pricing connector that the insights
+        /// endpoint makes.
+        /// </summary>
+        public ExistingCallSlots PriceFetches { get; } = new();
     }
 }

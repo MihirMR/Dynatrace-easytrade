@@ -41,8 +41,9 @@ func NewAlertServer(repo repository.AlertRepository) *AlertServer {
 // CreateAlert validates the request and inserts the alert armed: enabled, arming revision 1, not
 // acknowledged and with no trigger. A non-UUID account or instrument id, a type or direction other
 // than its exact constants, a threshold that fails thresholdPattern or a TARGET_PRICE threshold that
-// is not positive is InvalidArgument; an account or instrument id that names no row is NotFound. The
-// repository binds the parsed account and instrument ids, so the request passes on as sent
+// is not positive is InvalidArgument; an account or instrument id that names no row is NotFound; and
+// a create the alert budget refuses is ResourceExhausted. The repository binds the parsed account and
+// instrument ids, so the request passes on as sent
 func (s *AlertServer) CreateAlert(ctx context.Context, req *pb.CreateAlertRequest) (*pb.AlertMessage, error) {
 	if _, err := alertUUID("account_id", req.AccountId); err != nil {
 		return nil, err
@@ -178,7 +179,8 @@ func alertReply[M any](msg M, err error) (M, error) {
 // errors to codes with fixed messages, so no storage detail reaches the caller. The repository has
 // already reduced a storage failure to its safe classification, which is logged here once. An
 // unknown account or instrument is only mapped: the repository's statement log already records the
-// refused INSERT as a warning, and that is its only log line
+// refused INSERT as a warning, and that is its only log line. A create the alert budget refuses is
+// the caller's outcome, not a storage failure, so it is only mapped to ResourceExhausted
 func alertStatus(err error) error {
 	if err == nil {
 		return nil
@@ -191,6 +193,10 @@ func alertStatus(err error) error {
 		return errNotFound()
 	case errors.Is(err, repository.ErrAlertReferenceNotFound):
 		return status.Error(codes.NotFound, "account or instrument not found")
+	case errors.Is(err, repository.ErrAccountAlertBudgetReached):
+		return status.Error(codes.ResourceExhausted, "account alert budget reached")
+	case errors.Is(err, repository.ErrAlertStoreBudgetReached):
+		return status.Error(codes.ResourceExhausted, "alert store budget reached")
 	case errors.Is(err, context.Canceled):
 		return status.Error(codes.Canceled, context.Canceled.Error())
 	case errors.Is(err, context.DeadlineExceeded):

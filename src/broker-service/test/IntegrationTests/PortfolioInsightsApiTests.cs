@@ -485,6 +485,70 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             );
         }
 
+        // The insights action passes the request's abort token on: a client that gives up while
+        // a paused db-adapter holds the account check aborts the request, and its token ends the
+        // read's wait as a cancellation, although the clock never moves, so the call budget is
+        // not what ended it. The held read keeps its slot until it ends, and no later read starts.
+        [Fact]
+        public async Task GetInsights_ClientAborts_ShouldEndHeldReadWaitThroughRequestToken()
+        {
+            // Arrange
+            GrpcStatusHandler dbAdapter = new();
+            dbAdapter.Hold();
+            using FixedChannelDbAdapterConnector connector = new(dbAdapter);
+            ManualTimeProvider time = new();
+            ExistingCallLimits limits = new();
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
+                options.ConfigureServices = services =>
+                {
+                    services.AddSingleton<IDbAdapterConnector>(connector);
+                    services.AddTransient<IBalanceRepository, BalanceRepository>();
+                    services.AddTransient<IInstrumentRepository, InstrumentRepository>();
+                    services.AddTransient<ITradeRepository, TradeRepository>();
+                    services.AddSingleton<TimeProvider>(time);
+                    services.AddSingleton(limits);
+                }
+            );
+            host.Flag.SetEnabled(true);
+            using CancellationTokenSource client = new();
+            Task<HttpResponseMessage> responseTask = host.Client.GetAsync(
+                $"{InsightsPath}{Guid.NewGuid()}",
+                client.Token
+            );
+            await dbAdapter.CallReceived.WaitAsync(HeldCallWait);
+            int outstandingWhileHeld = limits.DbAdapterReads.Outstanding;
+
+            // Act
+            await client.CancelAsync();
+            Exception? clientError = await Record.ExceptionAsync(
+                () => responseTask.WaitAsync(HeldCallWait)
+            );
+            LogEntry handled = await host.Logs.WaitForMessageStartingWithAsync(
+                "Exception handled with status [",
+                HeldCallWait
+            );
+
+            // Assert: the account check was the only db-adapter call, and it is still held.
+            Assert.IsAssignableFrom<OperationCanceledException>(clientError);
+            Assert.Equal(
+                (
+                    "Exception handled with status [503]: (DbException: db-adapter call "
+                        + "[GetBalanceOfAccountAsync] failed with cause [TaskCanceledException])",
+                    BalanceReadPath,
+                    1,
+                    1,
+                    0
+                ),
+                (
+                    handled.Message,
+                    string.Join(", ", dbAdapter.RequestPaths),
+                    outstandingWhileHeld,
+                    limits.DbAdapterReads.Outstanding,
+                    limits.PriceFetches.Outstanding
+                )
+            );
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

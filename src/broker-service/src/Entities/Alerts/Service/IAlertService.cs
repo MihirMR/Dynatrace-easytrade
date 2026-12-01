@@ -10,32 +10,46 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
     /// <see cref="ExceptionHandling.Exceptions.DbException"/> (503) from every member, except a
     /// create that db-adapter rejects as NotFound because a reference was removed between the
     /// checks and the insert: <see cref="CreateAlertAsync"/> answers it with a 404
-    /// <see cref="ExceptionHandling.Exceptions.BalanceNotFoundException"/> naming both ids.
+    /// <see cref="ExceptionHandling.Exceptions.BalanceNotFoundException"/> naming both ids; and
+    /// a create that db-adapter refuses as ResourceExhausted with one of the alert budget's two
+    /// details, which <see cref="CreateAlertAsync"/> answers with a 400
+    /// <see cref="ExceptionHandling.Exceptions.InvalidAlertException"/>.
     /// Every member takes the request's abort token as <c>cancellationToken</c> and passes it to
     /// every <see cref="Repository.IAlertRepository"/> call it makes, so a caller that disconnects
     /// cancels the alert call in flight. The account, instrument and holding checks read through
     /// existing repositories that take no token, so each check is awaited for at most
     /// <see cref="Repository.AlertRepository.CallTimeout"/> and abandoned as soon as the token
-    /// cancels. Cancellation and a check left unanswered, like every failed db-adapter call,
-    /// surface as that <c>DbException</c>.
+    /// cancels. An abandoned check keeps its <see cref="Repository.ExistingCallLimits"/> slot
+    /// until it completes, and a check that finds every db-adapter read slot held is not
+    /// started. Cancellation, a check left unanswered and a check refused for a full pool, like
+    /// every failed db-adapter call, surface as that <c>DbException</c>.
     /// </summary>
     public interface IAlertService
     {
         /// <summary>
         /// Serves <c>POST /v1/alerts</c>. Checks run in order and the first failure answers:
         /// required fields, exact type and direction names and the threshold domain (a
-        /// <c>TARGET_PRICE</c> threshold must be positive); the account; the instrument; and,
-        /// for <c>PROFIT_LOSS</c>, a holding of the instrument with a positive quantity. When
-        /// db-adapter rejects the create as NotFound, a reference was removed between these
-        /// checks and the insert; db-adapter does not say which one, so the 404 names both ids
-        /// and nothing is read again.
+        /// <c>TARGET_PRICE</c> threshold must be positive); the account; the instrument; for
+        /// <c>PROFIT_LOSS</c>, a holding of the instrument with a positive quantity; and last the
+        /// alert budget: the account may hold at most
+        /// <see cref="AlertService.MaxAlertsPerAccount"/> alerts and the store at most
+        /// <see cref="AlertService.MaxStoredAlerts"/>, counted in every state. db-adapter
+        /// enforces the budget atomically at the insert: creates run one at a time, each counting
+        /// the account's and the store's alerts before it inserts in one transaction, so
+        /// concurrent creates never pass it, and the create path reads no alert. A refusal
+        /// carries the detail <see cref="AlertService.AccountBudgetReachedDetail"/> or
+        /// <see cref="AlertService.StoreBudgetReachedDetail"/>; any other ResourceExhausted stays
+        /// the <c>DbException</c> (503). When db-adapter rejects the create as NotFound, a
+        /// reference was removed between these checks and the insert; db-adapter does not say
+        /// which one, so the 404 names both ids and nothing is read again.
         /// </summary>
         /// <returns>
         /// The created alert: enabled, arming revision 1, no trigger data and not acknowledged.
         /// </returns>
         /// <exception cref="ExceptionHandling.Exceptions.InvalidAlertException">
-        /// 400: a field is missing or invalid, or a <c>PROFIT_LOSS</c> alert names an instrument
-        /// the account does not hold.
+        /// 400: a field is missing or invalid, a <c>PROFIT_LOSS</c> alert names an instrument the
+        /// account does not hold, or db-adapter refused the insert because the account or the
+        /// store already holds its maximum of alerts.
         /// </exception>
         /// <exception cref="ExceptionHandling.Exceptions.BalanceNotFoundException">
         /// 404: the account is unknown, or a reference was removed between the checks and the

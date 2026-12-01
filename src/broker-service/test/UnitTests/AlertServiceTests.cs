@@ -150,12 +150,14 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             ProfitLossBelowNegativeHeld,
         }
 
-        // Every rejecting branch of CreateAlertAsync, the threshold domain included, plus three
-        // order rows: a field error answers before the account check, the account check before
-        // the instrument check, and the instrument check before the holding check.
+        // Every rejecting branch of CreateAlertAsync, the threshold domain included, plus four
+        // order rows: a missing accountId answers before a missing instrumentId, a field error
+        // before the account check, the account check before the instrument check, and the
+        // instrument check before the holding check.
         public enum CreateCase
         {
             MissingAccountId,
+            MissingAccountAndInstrumentId,
             MissingInstrumentId,
             LowercaseType,
             LowercaseDirection,
@@ -171,6 +173,23 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             UnknownAccountAndInstrument,
             UnknownInstrument,
             ProfitLossUnknownInstrument,
+        }
+
+        // The alert budget a create meets: room left, the request's account at its budget, or
+        // the store at its budget.
+        public enum BudgetState
+        {
+            Open,
+            AccountFull,
+            StoreFull,
+        }
+
+        // The state of every alert seeded to fill a budget.
+        public enum StoredState
+        {
+            Armed,
+            Disabled,
+            Triggered,
         }
 
         public enum UpdateCase
@@ -262,32 +281,357 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Equal(expected, Assert.Single(_alertRepository!.All()));
         }
 
+        // Every rejecting case under every budget state.
+        public static TheoryData<CreateCase, BudgetState> InvalidCreateRows
+        {
+            get
+            {
+                TheoryData<CreateCase, BudgetState> rows = new();
+                foreach (CreateCase createCase in Enum.GetValues<CreateCase>())
+                {
+                    foreach (BudgetState budget in Enum.GetValues<BudgetState>())
+                    {
+                        rows.Add(createCase, budget);
+                    }
+                }
+                return rows;
+            }
+        }
+
+        // The budget is the last rule: with room left, or with the request's account or the
+        // whole store at its budget, the case's own rule answers with its own message, and no
+        // create, where db-adapter applies the budget, and no list is attempted.
         [Theory]
-        [InlineData(CreateCase.MissingAccountId, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.MissingInstrumentId, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.LowercaseType, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.LowercaseDirection, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.MissingThreshold, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.ThresholdTooManyIntegerDigits, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.ThresholdTooManyFractionalDigits, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.TargetPriceZeroThreshold, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.TargetPriceNegativeThreshold, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.ProfitLossUnheldInstrument, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.ProfitLossZeroQuantityInstrument, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.MissingThresholdUnknownAccount, typeof(InvalidAlertException))]
-        [InlineData(CreateCase.UnknownAccount, typeof(BalanceNotFoundException))]
-        [InlineData(CreateCase.UnknownAccountAndInstrument, typeof(BalanceNotFoundException))]
-        [InlineData(CreateCase.UnknownInstrument, typeof(InstrumentNotFoundException))]
-        [InlineData(CreateCase.ProfitLossUnknownInstrument, typeof(InstrumentNotFoundException))]
-        public async Task CreateAlert_Invalid_ShouldThrow(CreateCase createCase, Type expected)
+        [MemberData(nameof(InvalidCreateRows))]
+        public async Task CreateAlert_Invalid_ShouldThrow(CreateCase createCase, BudgetState budget)
         {
             // Arrange
             CreateAlertDTO request = InvalidRequest(createCase);
-            AlertService service = BuildFixtureService([]);
+            Alert[] seeded = BudgetAlerts(
+                budget,
+                request.AccountId ?? AccountId,
+                StoredState.Armed
+            );
+            AlertService service = BuildFixtureService(seeded);
+            (Type Type, string Message) expected = ExpectedRejection(createCase);
 
-            // Act & Assert: the first failing check answers and nothing is written.
-            await Assert.ThrowsAsync(expected, () => service.CreateAlertAsync(request));
-            Assert.Empty(_alertRepository!.All());
+            // Act
+            Exception error = await Assert.ThrowsAsync(
+                expected.Type,
+                () => service.CreateAlertAsync(request)
+            );
+
+            // Assert: the first failing check answers, its message is the response body, and
+            // nothing is written.
+            Assert.Equal(expected.Message, error.Message);
+            Assert.Equal(
+                (seeded.Length, 0, 0),
+                (
+                    _alertRepository!.All().Count,
+                    _alertRepository.CallCount(FakeAlertRepositoryMethod.Create),
+                    _alertRepository.ListCallCount
+                )
+            );
+        }
+
+        // A budget at its limit, filled with alerts all in one state, since every state counts.
+        // The create reaches the repository, whose insert db-adapter refuses as ResourceExhausted
+        // and the fake as the real wrapper reports it; no list is read. A full account is
+        // refused while another account still creates; a full store refuses every account. A
+        // refusal names its limit, writes nothing and logs nothing.
+        [Theory]
+        [InlineData(BudgetState.AccountFull, StoredState.Armed)]
+        [InlineData(BudgetState.AccountFull, StoredState.Disabled)]
+        [InlineData(BudgetState.AccountFull, StoredState.Triggered)]
+        [InlineData(BudgetState.StoreFull, StoredState.Armed)]
+        [InlineData(BudgetState.StoreFull, StoredState.Disabled)]
+        [InlineData(BudgetState.StoreFull, StoredState.Triggered)]
+        public async Task CreateAlert_BudgetReached_ShouldRefuseWithoutWrite(
+            BudgetState budget,
+            StoredState state
+        )
+        {
+            // Arrange: a second known account, holding no alert, creates after the first.
+            Alert[] seeded = BudgetAlerts(budget, AccountId, state);
+            AlertService service = BuildFixtureService(seeded);
+            _balanceRepository!.AddBalance(new Balance(OtherAccountId, 1000));
+            CreateAlertDTO otherRequest = Request("TARGET_PRICE", UnheldInstrumentId, "ABOVE", 10m);
+            otherRequest.AccountId = OtherAccountId;
+            const string storeMessage = "The alert store already holds the maximum of 10000 alerts";
+            (string FullMessage, string? OtherMessage) expected = budget switch
+            {
+                BudgetState.AccountFull => (
+                    $"Account {AccountId} already has the maximum of 100 alerts",
+                    null
+                ),
+                BudgetState.StoreFull => (storeMessage, storeMessage),
+                _ => throw new ArgumentOutOfRangeException(nameof(budget), budget, null),
+            };
+
+            // Act
+            Exception? fullError = await Record.ExceptionAsync(
+                () =>
+                    service.CreateAlertAsync(
+                        Request("TARGET_PRICE", HeldInstrumentId, "ABOVE", 10m)
+                    )
+            );
+            AlertDTO? otherCreated = null;
+            Exception? otherError = await Record.ExceptionAsync(
+                async () => otherCreated = await service.CreateAlertAsync(otherRequest)
+            );
+
+            // Assert: the refusals, then the reads, the writes, the stored rows and the log.
+            Assert.Equal(
+                (typeof(InvalidAlertException), expected.FullMessage),
+                (fullError?.GetType(), fullError?.Message)
+            );
+            if (expected.OtherMessage is null)
+            {
+                Assert.Null(otherError);
+                Assert.Equal(OtherAccountId, otherCreated?.AccountId);
+            }
+            else
+            {
+                Assert.Equal(
+                    (typeof(InvalidAlertException), expected.OtherMessage),
+                    (otherError?.GetType(), otherError?.Message)
+                );
+            }
+            Assert.Empty(_alertRepository!.ListCalls);
+            IReadOnlyList<Alert> stored = _alertRepository.All();
+            Assert.Equal(
+                (
+                    2,
+                    seeded.Length + (otherCreated is null ? 0 : 1),
+                    seeded.Count(alert => alert.AccountId == AccountId)
+                ),
+                (
+                    _alertRepository.CallCount(FakeAlertRepositoryMethod.Create),
+                    stored.Count,
+                    stored.Count(alert => alert.AccountId == AccountId)
+                )
+            );
+            object?[] auditedIds = otherCreated is null ? [] : [otherCreated.Id];
+            Assert.Equal(auditedIds, _logger!.Entries.Select(entry => entry.GetField("alertId")));
+        }
+
+        // One alert short of a budget, a create is accepted and fills it; the next create of the
+        // same account reaches the repository and is refused with that budget's message. Neither
+        // create reads a list.
+        [Theory]
+        [InlineData(BudgetState.AccountFull)]
+        [InlineData(BudgetState.StoreFull)]
+        public async Task CreateAlert_OneBelowBudget_ShouldCreateThenRefuse(BudgetState budget)
+        {
+            // Arrange
+            Alert[] seeded = BudgetAlerts(budget, AccountId, StoredState.Armed, shortBy: 1);
+            AlertService service = BuildFixtureService(seeded);
+            CreateAlertDTO request = Request("TARGET_PRICE", HeldInstrumentId, "ABOVE", 10m);
+            string expectedMessage = budget switch
+            {
+                BudgetState.AccountFull =>
+                    $"Account {AccountId} already has the maximum of 100 alerts",
+                BudgetState.StoreFull =>
+                    "The alert store already holds the maximum of 10000 alerts",
+                _ => throw new ArgumentOutOfRangeException(nameof(budget), budget, null),
+            };
+
+            // Act
+            AlertDTO created = await service.CreateAlertAsync(request);
+            InvalidAlertException refused = await Assert.ThrowsAsync<InvalidAlertException>(
+                () => service.CreateAlertAsync(request)
+            );
+
+            // Assert
+            Assert.Equal(
+                (true, expectedMessage, seeded.Length + 1, 2, 0),
+                (
+                    _alertRepository!.Get(created.Id) is not null,
+                    refused.Message,
+                    _alertRepository.All().Count,
+                    _alertRepository.CallCount(FakeAlertRepositoryMethod.Create),
+                    _alertRepository.ListCallCount
+                )
+            );
+        }
+
+        // Only db-adapter's ResourceExhausted with one of the budget's two exact details is a
+        // budget refusal. gRPC also answers ResourceExhausted for transport limits, and a budget
+        // detail under another status is no refusal either: each stays that very DbException
+        // (503), with no list read, no row written and nothing logged.
+        [Theory]
+        [InlineData(
+            StatusCode.ResourceExhausted,
+            "Received message larger than max (4194305 vs. 4194304)"
+        )]
+        [InlineData(StatusCode.ResourceExhausted, "Account alert budget reached")]
+        [InlineData(StatusCode.ResourceExhausted, "alert store budget reached ")]
+        [InlineData(StatusCode.ResourceExhausted, "")]
+        [InlineData(StatusCode.Unavailable, "account alert budget reached")]
+        [InlineData(StatusCode.Internal, "alert store budget reached")]
+        public async Task CreateAlert_CreateFailsWithoutBudgetRefusal_ShouldPropagateDbException(
+            StatusCode rpcStatus,
+            string detail
+        )
+        {
+            // Arrange
+            AlertService service = BuildFixtureService([ArmedAlert]);
+            DbException failure = CreateFailure(rpcStatus, detail);
+            _alertRepository!.ThrowOnNext(FakeAlertRepositoryMethod.Create, failure);
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(
+                () =>
+                    service.CreateAlertAsync(
+                        Request("TARGET_PRICE", HeldInstrumentId, "ABOVE", 10m)
+                    )
+            );
+
+            // Assert
+            Assert.Same(failure, error);
+            Assert.Equal(
+                (1, 0, 0),
+                (
+                    _alertRepository.CallCount(FakeAlertRepositoryMethod.Create),
+                    _alertRepository.ListCallCount,
+                    _logger!.Entries.Count
+                )
+            );
+            Assert.Equal(ArmedAlert, Assert.Single(_alertRepository.All()));
+        }
+
+        // db-adapter's ResourceExhausted reply through the real repository and gRPC client: the
+        // status detail arrives as db-adapter sends it, so each of the budget's two details is
+        // the 400 naming its limit, and a transport limit's detail stays the DbException (503)
+        // around the reply. One create call is made and nothing is logged.
+        [Theory]
+        [InlineData(AlertService.AccountBudgetReachedDetail, BudgetState.AccountFull)]
+        [InlineData(AlertService.StoreBudgetReachedDetail, BudgetState.StoreFull)]
+        [InlineData("Received message larger than max (4194305 vs. 4194304)", BudgetState.Open)]
+        public async Task CreateAlert_ResourceExhaustedThroughRealRepository_ShouldMapByDetail(
+            string detail,
+            BudgetState refused
+        )
+        {
+            // Arrange
+            GrpcStatusHandler handler = new();
+            handler.ReplyWithStatus(StatusCode.ResourceExhausted, detail);
+            using FixedChannelDbAdapterConnector connector = new(handler);
+            AlertService service = BuildFixtureService([], _ => new AlertRepository(connector));
+            (Type Type, string? Message) expected = refused switch
+            {
+                BudgetState.AccountFull => (
+                    typeof(InvalidAlertException),
+                    $"Account {AccountId} already has the maximum of 100 alerts"
+                ),
+                BudgetState.StoreFull => (
+                    typeof(InvalidAlertException),
+                    "The alert store already holds the maximum of 10000 alerts"
+                ),
+                _ => (typeof(DbException), null),
+            };
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(
+                () =>
+                    service.CreateAlertAsync(
+                        Request("TARGET_PRICE", HeldInstrumentId, "ABOVE", 10m)
+                    )
+            );
+
+            // Assert: a refusal carries its own message; a DbException wraps the reply itself.
+            Assert.Equal(
+                expected,
+                (error?.GetType(), expected.Message is null ? null : error?.Message)
+            );
+            if (expected.Message is null)
+            {
+                RpcException reply = Assert.IsType<RpcException>(error?.InnerException);
+                Assert.Equal(
+                    (StatusCode.ResourceExhausted, detail),
+                    (reply.StatusCode, reply.Status.Detail)
+                );
+            }
+            Assert.Equal((1, 0), (handler.CallCount, _logger!.Entries.Count));
+        }
+
+        // Concurrent creates of one account three alerts short of its budget: the repository
+        // applies the budget atomically at the insert, so exactly three are created, every other
+        // one is refused with the account's message, and the account ends at its budget. No
+        // create reads a list.
+        [Fact]
+        public async Task CreateAlert_ConcurrentNearAccountBudget_ShouldCreateExactlyBudget()
+        {
+            // Arrange: every create starts at once, released by one gate.
+            const int room = 3;
+            const int creators = 16;
+            Alert[] seeded = BudgetAlerts(
+                BudgetState.AccountFull,
+                AccountId,
+                StoredState.Armed,
+                shortBy: room
+            );
+            AlertService service = BuildFixtureService(seeded);
+            TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task<Exception?>[] creates =
+            [
+                .. Enumerable
+                    .Range(0, creators)
+                    .Select(_ =>
+                        Task.Run<Exception?>(async () =>
+                        {
+                            await gate.Task;
+                            return await Record.ExceptionAsync(
+                                () =>
+                                    service.CreateAlertAsync(
+                                        Request("TARGET_PRICE", HeldInstrumentId, "ABOVE", 10m)
+                                    )
+                            );
+                        })
+                    ),
+            ];
+
+            // Act
+            gate.SetResult();
+            Exception?[] errors = await Task.WhenAll(creates).WaitAsync(WaitBound);
+
+            // Assert: every refusal is the account's 400, and the alerts the successful creates
+            // stored and audited are the account's only new rows.
+            Exception[] refusals = [.. errors.OfType<Exception>()];
+            Assert.All(
+                refusals,
+                refusal =>
+                    Assert.Equal(
+                        (
+                            typeof(InvalidAlertException),
+                            $"Account {AccountId} already has the maximum of 100 alerts"
+                        ),
+                        (refusal.GetType(), refusal.Message)
+                    )
+            );
+            Guid[] added =
+            [
+                .. _alertRepository!
+                    .All()
+                    .Where(alert => alert.AccountId == AccountId)
+                    .Select(alert => alert.Id)
+                    .Except(seeded.Select(alert => alert.Id))
+                    .Order(),
+            ];
+            Assert.Equal(
+                (room, creators - room, AlertService.MaxAlertsPerAccount, creators, 0),
+                (
+                    added.Length,
+                    refusals.Length,
+                    _alertRepository.All().Count(alert => alert.AccountId == AccountId),
+                    _alertRepository.CallCount(FakeAlertRepositoryMethod.Create),
+                    _alertRepository.ListCallCount
+                )
+            );
+            Assert.Equal(
+                added,
+                _logger!.Entries.Select(entry => (Guid)entry.GetField("alertId")!).Order()
+            );
         }
 
         [Fact]
@@ -349,6 +693,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 alerts,
                 balances.Object,
                 instruments.Object,
+                new ExistingCallLimits(),
                 TimeProvider.System,
                 logger
             );
@@ -835,9 +1180,11 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             AcknowledgeAlert,
         }
 
-        // Each member passes its caller's token to the alert repository. The token is cancelled
-        // before the call, so the first alert repository call fails as a cancelled gRPC call does,
-        // before it decides anything.
+        // Each member passes its caller's token on. The token is cancelled before the call, so
+        // the first call that sees it fails before it decides anything: the account check of a
+        // member that makes one, an existing-repository read that is then never started, so no
+        // alert repository call follows; otherwise the first alert repository call, which fails
+        // as a cancelled gRPC call does.
         [Theory]
         [InlineData(TokenCase.CreateAlert)]
         [InlineData(TokenCase.GetAlerts)]
@@ -855,7 +1202,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             using CancellationTokenSource caller = new();
             caller.Cancel();
             CancellationToken token = caller.Token;
-            (Func<Task> Act, FakeAlertRepositoryMethod FirstCall) testCase = tokenCase switch
+            (Func<Task> Act, FakeAlertRepositoryMethod? FirstCall) testCase = tokenCase switch
             {
                 TokenCase.CreateAlert => (
                     () =>
@@ -863,15 +1210,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                             Request("TARGET_PRICE", HeldInstrumentId, "ABOVE", 10m),
                             token
                         ),
-                    FakeAlertRepositoryMethod.Create
+                    null
                 ),
-                TokenCase.GetAlerts => (
-                    () => service.GetAlertsAsync(AccountId, token),
-                    FakeAlertRepositoryMethod.List
-                ),
+                TokenCase.GetAlerts => (() => service.GetAlertsAsync(AccountId, token), null),
                 TokenCase.GetNotifications => (
                     () => service.GetNotificationsAsync(AccountId, false, token),
-                    FakeAlertRepositoryMethod.List
+                    null
                 ),
                 TokenCase.UpdateEnabled => (
                     () =>
@@ -898,19 +1242,30 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 () => testCase.Act().WaitAsync(TimeSpan.FromSeconds(5))
             );
 
-            // Assert: the failure carries this very token, the call that saw it was the first
-            // alert repository call and the only one, no row changed and no audit line followed.
+            // Assert: the failure carries this very token and names the call that saw it, which
+            // was the only alert repository call, if any; no row changed and no audit line
+            // followed.
             OperationCanceledException cancellation = Assert.IsType<OperationCanceledException>(
                 error.InnerException
             );
             Assert.Equal(token, cancellation.CancellationToken);
-            Assert.Equal(1, _alertRepository!.CallCount(testCase.FirstCall));
+            if (testCase.FirstCall is null)
+            {
+                Assert.Equal(
+                    "Db Adapter call error in \"GetBalanceOfAccountAsync\" method: "
+                        + "the caller cancelled before a reply",
+                    error.Message
+                );
+            }
             Assert.All(
-                Enum.GetValues<FakeAlertRepositoryMethod>()
-                    .Where(other => other != testCase.FirstCall),
-                method => Assert.Equal(0, _alertRepository.CallCount(method))
+                Enum.GetValues<FakeAlertRepositoryMethod>(),
+                method =>
+                    Assert.Equal(
+                        method == testCase.FirstCall ? 1 : 0,
+                        _alertRepository!.CallCount(method)
+                    )
             );
-            Assert.Equal(UnacknowledgedNotification, Assert.Single(_alertRepository.All()));
+            Assert.Equal(UnacknowledgedNotification, Assert.Single(_alertRepository!.All()));
             Assert.Empty(_logger!.Entries);
         }
 
@@ -1188,6 +1543,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 alertRepository.Object,
                 new FakeBalanceRepository([new Balance(AccountId, 1000)], []),
                 new FakeInstrumentRepository(),
+                new ExistingCallLimits(),
                 TimeProvider.System,
                 new RecordingLogger<AlertService>()
             );
@@ -1479,6 +1835,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 _alertRepository,
                 balances.Object,
                 instruments.Object,
+                new ExistingCallLimits(),
                 time,
                 _logger
             );
@@ -1528,6 +1885,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             {
                 case CreateCase.MissingAccountId:
                     request.AccountId = null;
+                    break;
+                case CreateCase.MissingAccountAndInstrumentId:
+                    request.AccountId = null;
+                    request.InstrumentId = null;
                     break;
                 case CreateCase.MissingInstrumentId:
                     request.InstrumentId = null;
@@ -1583,6 +1944,115 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     throw new ArgumentOutOfRangeException(nameof(createCase), createCase, null);
             }
             return request;
+        }
+
+        // The exception the first failing check of the case throws, and its message, which the
+        // error mapping returns as the 400 or 404 body.
+        private static (Type Type, string Message) ExpectedRejection(CreateCase createCase)
+        {
+            return createCase switch
+            {
+                CreateCase.MissingAccountId or CreateCase.MissingAccountAndInstrumentId => (
+                    typeof(InvalidAlertException),
+                    "Field accountId is required"
+                ),
+                CreateCase.MissingInstrumentId => (
+                    typeof(InvalidAlertException),
+                    "Field instrumentId is required"
+                ),
+                CreateCase.LowercaseType => (
+                    typeof(InvalidAlertException),
+                    "Field type must be TARGET_PRICE or PROFIT_LOSS"
+                ),
+                CreateCase.LowercaseDirection => (
+                    typeof(InvalidAlertException),
+                    "Field direction must be ABOVE or BELOW"
+                ),
+                CreateCase.MissingThreshold or CreateCase.MissingThresholdUnknownAccount => (
+                    typeof(InvalidAlertException),
+                    "Field threshold is required"
+                ),
+                CreateCase.ThresholdTooManyIntegerDigits
+                or CreateCase.ThresholdTooManyFractionalDigits => (
+                    typeof(InvalidAlertException),
+                    "Field threshold must have at most 10 integer and 8 fractional digits"
+                ),
+                CreateCase.TargetPriceZeroThreshold or CreateCase.TargetPriceNegativeThreshold => (
+                    typeof(InvalidAlertException),
+                    "Field threshold must be greater than 0 for TARGET_PRICE alerts"
+                ),
+                CreateCase.ProfitLossUnheldInstrument
+                or CreateCase.ProfitLossZeroQuantityInstrument => (
+                    typeof(InvalidAlertException),
+                    "PROFIT_LOSS alerts require a holding of the instrument"
+                ),
+                CreateCase.UnknownAccount or CreateCase.UnknownAccountAndInstrument => (
+                    typeof(BalanceNotFoundException),
+                    $"Balance for account {UnknownAccountId} not found"
+                ),
+                CreateCase.UnknownInstrument or CreateCase.ProfitLossUnknownInstrument => (
+                    typeof(InstrumentNotFoundException),
+                    $"Instrument with id {UnknownInstrumentId} doesn't exist"
+                ),
+                _ => throw new ArgumentOutOfRangeException(nameof(createCase), createCase, null),
+            };
+        }
+
+        // The alerts that bring a budget to its limit less shortBy, every one in the given state.
+        // An account budget is filled with alerts of accountId; the store budget with alerts of
+        // other accounts, MaxAlertsPerAccount at most each, so no requesting account holds any.
+        private static Alert[] BudgetAlerts(
+            BudgetState budget,
+            Guid accountId,
+            StoredState state,
+            int shortBy = 0
+        )
+        {
+            return budget switch
+            {
+                BudgetState.Open => [],
+                BudgetState.AccountFull =>
+                [
+                    .. Enumerable
+                        .Range(0, AlertService.MaxAlertsPerAccount - shortBy)
+                        .Select(_ => StoredAlert(accountId, state)),
+                ],
+                BudgetState.StoreFull =>
+                [
+                    .. Enumerable
+                        .Range(0, AlertService.MaxStoredAlerts - shortBy)
+                        .Select(index => StoredAlert(StoreAccountId(index), state)),
+                ],
+                _ => throw new ArgumentOutOfRangeException(nameof(budget), budget, null),
+            };
+        }
+
+        // The account the store fill puts its alert of this index under.
+        private static Guid StoreAccountId(int index)
+        {
+            return new Guid(
+                FormattableString.Invariant(
+                    $"a3000000-0000-4000-8000-{index / AlertService.MaxAlertsPerAccount:D12}"
+                )
+            );
+        }
+
+        // A stored alert of the account under a fresh id: armed, disabled before any trigger, or
+        // enabled with its arming triggered.
+        private static Alert StoredAlert(Guid accountId, StoredState state)
+        {
+            Alert armed = ArmedAlert with { Id = Guid.NewGuid(), AccountId = accountId };
+            return state switch
+            {
+                StoredState.Armed => armed,
+                StoredState.Disabled => armed with { Enabled = false },
+                StoredState.Triggered => armed with
+                {
+                    TriggeredAt = TriggerTime,
+                    TriggerValue = 12.5m,
+                },
+                _ => throw new ArgumentOutOfRangeException(nameof(state), state, null),
+            };
         }
 
         // AlertDTO has reference equality, so its fields are compared, as one value, with the
@@ -1746,6 +2216,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 wrap is null ? _alertRepository : wrap(_alertRepository),
                 _balanceRepository,
                 _instrumentRepository,
+                new ExistingCallLimits(),
                 TimeProvider.System,
                 _logger
             );

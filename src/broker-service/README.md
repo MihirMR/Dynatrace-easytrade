@@ -80,12 +80,17 @@ cycle.
 Besides the errors listed, every endpoint can answer `403` (flag off) and `503` (db-adapter
 failure). A db-adapter call that gets no reply within 10 s, the alert call budget
 `AlertRepository.CallTimeout`, is such a failure, so a hung db-adapter answers 503 once that
-budget has passed rather than holding the request.
+budget has passed rather than holding the request. The reads these endpoints make through the
+existing repositories, and the insights latest-price fetch, take no deadline or token of their
+own, so the budget and a disconnecting caller end the wait, not the call. At most 64 such
+db-adapter reads and 64 such latest-price fetches may be outstanding at a time, each limit
+shared by the whole process. A call beyond that answers 503 at once without being started, and
+a slot frees only when its call completes.
 
 | Method and path | Request | Success | Errors |
 | --- | --- | --- | --- |
 | `GET /v1/portfolio/insights/{accountId}` | none | 200 insights body | 404 unknown account; 503 pricing unavailable |
-| `POST /v1/alerts` | `{accountId, type, instrumentId, direction, threshold}` | 201 alert: `enabled: true`, `armingRevision: 1`, `triggeredAt` and `triggerValue` null, `acknowledged: false`; no `Location` header | 400 binding (malformed JSON; quoted, exponent or out-of-domain `threshold`; a repeated member name; a body over 16384 bytes); 400 missing field, inexact `type` or `direction`, `TARGET_PRICE` threshold ≤ 0, or `PROFIT_LOSS` for an instrument the account does not hold with quantity > 0; 404 unknown account or instrument |
+| `POST /v1/alerts` | `{accountId, type, instrumentId, direction, threshold}` | 201 alert: `enabled: true`, `armingRevision: 1`, `triggeredAt` and `triggerValue` null, `acknowledged: false`; no `Location` header | 400 binding (malformed JSON; quoted, exponent or out-of-domain `threshold`; a repeated member name; a body over 16384 bytes); 400 missing field, inexact `type` or `direction`, `TARGET_PRICE` threshold ≤ 0, or `PROFIT_LOSS` for an instrument the account does not hold with quantity > 0; 400 when the account already holds 100 alerts or the store 10,000, in any state, which db-adapter checks atomically with the insert (see [Alert budget](#alert-budget)); 404 unknown account or instrument |
 | `GET /v1/alerts?accountId=` | none | 200 `{"results": [...]}`, `createdAt` descending, then `id` descending; `{"results": []}` when none | 400 missing or non-GUID `accountId`; 404 unknown account |
 | `PATCH /v1/alerts/{id}` | `{"enabled": bool}` | 200 with the alert exactly as this request wrote it: db-adapter reads it back inside the update's transaction while the row lock is held, so a racing PATCH, trigger or delete waits for the commit, and the reply never shows another PATCH's revision or a later trigger. `true` re-arms whatever the previous state: `enabled: true`, `triggeredAt` and `triggerValue` null, `acknowledged: false`, and `armingRevision + 1`. `false` sets only `enabled: false` and keeps trigger data, so a disabled triggered alert stays in the notification list | 400 binding (malformed JSON; non-boolean `enabled`; a repeated member name; a body over 16384 bytes); 400 missing or null `enabled`; 404 unknown alert |
 | `DELETE /v1/alerts/{id}` | none | 204; removes the alert and its notification | 404 unknown alert |
@@ -105,7 +110,7 @@ budget has passed rather than holding the request.
   message nor its stack reaches the client, the Development image's developer exception page
   included. The broker's other endpoints leave such an exception to the host's error handling.
 - `POST /v1/alerts` checks run in this order, and the first failure answers: gate, binding,
-  fields, account, instrument, holding.
+  fields, account, instrument, holding, alert budget.
 - "Unknown account" means the account has no balance row.
 - Enum values are exact and case-sensitive: `TARGET_PRICE`, `PROFIT_LOSS`, `ABOVE`, `BELOW`,
   `LOW`, `MEDIUM`, `HIGH`. JSON is camelCase, and decimals are JSON numbers.
@@ -358,6 +363,27 @@ the host, and exits 0 only when every check passes.
 3. The concurrency bound of 8 is not changed, and no caching or schema work is added.
 4. If the limit is still missed, record the measured value from the `REPORT` block, its
    database type and its cause in this section, and in the run report, as a known limit.
+
+#### Alert budget
+
+db-adapter answers every alert list, the evaluator's armed read across all accounts included,
+in one gRPC reply, and the broker's db-adapter channel keeps the default 4 MiB receive limit.
+So `POST /v1/alerts` answers 400 once the account holds 100 alerts or the store holds 10,000
+(db-adapter's `repository.MaxAlertsPerAccount` and `repository.MaxStoredAlerts`, which
+`AlertService.MaxAlertsPerAccount` and `AlertService.MaxStoredAlerts` mirror for the message).
+Alerts count in every state, because a re-arm can arm any stored alert. A maximal alert is
+about 231 bytes on the wire, so 10,000 take at most about 2.3 MB, roughly 55% of the limit.
+
+db-adapter enforces the budget atomically inside the create's transaction: it takes a lock
+that serializes creates (`sp_getapplock` on SQL Server, `pg_advisory_xact_lock` on
+PostgreSQL), counts the account's alerts and then all alerts, and inserts only when both are
+below their limits. Concurrent creates therefore cannot pass the budget, and no create reads
+alert bodies. Updates, triggers, deletes and lists take no such lock. A refusal is gRPC
+`ResourceExhausted` with the detail `account alert budget reached` or
+`alert store budget reached`, which the broker answers with the 400; any other
+`ResourceExhausted`, such as a transport limit, stays a 503. The budget is still the last rule,
+checked at the insert after the holding check. `perf.sh` needs 40 alerts per account and 1,000
+in total, and deletes them on exit.
 
 ## Problem patterns
 

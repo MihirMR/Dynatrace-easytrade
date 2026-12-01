@@ -18,18 +18,59 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
     /// and the insert, with a 404 <see cref="BalanceNotFoundException"/> naming both the account
     /// and the instrument. Each audit line is written only after its db-adapter call has returned
     /// successfully, so a failed write logs none. The checks read through existing repositories
-    /// that set no deadline and take no token, so each is awaited within
+    /// that set no deadline and take no token, so each is admitted to a db-adapter read slot of
+    /// <see cref="ExistingCallLimits"/> before it starts and awaited within
     /// <see cref="AlertRepository.CallTimeout"/> on the injected <see cref="TimeProvider"/>'s
-    /// clock and only until the request's token is cancelled.
+    /// clock and only until the request's token is cancelled. db-adapter enforces the alert
+    /// budget inside the create's transaction and refuses a create past it as ResourceExhausted,
+    /// which this class answers with a 400 <see cref="InvalidAlertException"/>; the create path
+    /// makes no list call.
     /// </summary>
     public class AlertService(
         IAlertRepository alertRepository,
         IBalanceRepository balanceRepository,
         IInstrumentRepository instrumentRepository,
+        ExistingCallLimits callLimits,
         TimeProvider timeProvider,
         ILogger<AlertService> logger
     ) : IAlertService
     {
+        /// <summary>
+        /// The most alerts one account may hold, as db-adapter's repository
+        /// <c>MaxAlertsPerAccount</c> sets it; this copy only words the 400 and sizes the test
+        /// fake. Every stored alert counts, armed, triggered or disabled, because
+        /// <c>PATCH {"enabled": true}</c> can arm any of them again. The cap keeps one account's
+        /// list reply near 23 KB and lets no single account use up <see cref="MaxStoredAlerts"/>.
+        /// <c>perf.sh</c> needs 40 alerts on each account it measures, and the loadgen visit holds
+        /// one alert at a time and deletes it again.
+        /// </summary>
+        public const int MaxAlertsPerAccount = 100;
+
+        /// <summary>
+        /// The most alerts the store may hold across all accounts, as db-adapter's repository
+        /// <c>MaxStoredAlerts</c> sets it; this copy only words the 400 and sizes the test fake.
+        /// Alerts count in every state for the same reason as <see cref="MaxAlertsPerAccount"/>.
+        /// db-adapter answers every list in one unary reply on the shared channel, whose receive
+        /// limit is the gRPC default of 4 MiB (4,194,304 bytes). A maximal alert takes about 231
+        /// bytes on the wire, so 10,000 alerts take at most about 2.3 MB, roughly 55% of that
+        /// limit: the evaluator's armed read across all accounts always fits, even when every
+        /// stored alert is armed. <c>perf.sh</c> needs 1,000 alerts in total and deletes them
+        /// afterwards.
+        /// </summary>
+        public const int MaxStoredAlerts = 10_000;
+
+        /// <summary>
+        /// The status detail of db-adapter's ResourceExhausted reply to a create for an account
+        /// that already holds <see cref="MaxAlertsPerAccount"/> alerts.
+        /// </summary>
+        public const string AccountBudgetReachedDetail = "account alert budget reached";
+
+        /// <summary>
+        /// The status detail of db-adapter's ResourceExhausted reply to a create while the store
+        /// already holds <see cref="MaxStoredAlerts"/> alerts.
+        /// </summary>
+        public const string StoreBudgetReachedDetail = "alert store budget reached";
+
         private const string CreatedTemplate =
             "Alert [{alertId}] created for account [{accountId}] type [{type}] "
             + "instrument [{instrumentId}] direction [{direction}] threshold [{threshold}]";
@@ -99,7 +140,7 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
 
             _ =
                 await BoundedReadAsync(
-                    instrumentRepository.GetInstrumentAsync(instrumentId),
+                    () => instrumentRepository.GetInstrumentAsync(instrumentId),
                     nameof(IInstrumentRepository.GetInstrumentAsync),
                     cancellationToken
                 ) ?? throw new InstrumentNotFoundException(instrumentId);
@@ -134,6 +175,21 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
                 throw new BalanceNotFoundException(
                     $"Account {accountId} or instrument {instrumentId} not found"
                 );
+            }
+            catch (DbException exception)
+                when (exception.InnerException
+                        is RpcException { StatusCode: StatusCode.ResourceExhausted } refusal
+                    && refusal.Status.Detail
+                        is AccountBudgetReachedDetail
+                            or StoreBudgetReachedDetail
+                )
+            {
+                // The budget is the last rule, so every earlier rule keeps its own answer:
+                // db-adapter counts and inserts in one transaction that serializes creates, and
+                // refuses the insert with one of these two details. gRPC also answers
+                // ResourceExhausted for transport limits, so any other detail stays the
+                // DbException thrown (503). A refusal writes no audit line.
+                throw BudgetRefusal(refusal.Status.Detail, accountId);
             }
 
             if (logger.IsEnabled(LogLevel.Information))
@@ -301,7 +357,7 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
         {
             _ =
                 await BoundedReadAsync(
-                    balanceRepository.GetBalanceOfAccountAsync(accountId),
+                    () => balanceRepository.GetBalanceOfAccountAsync(accountId),
                     nameof(IBalanceRepository.GetBalanceOfAccountAsync),
                     cancellationToken
                 ) ?? throw new BalanceNotFoundException(accountId);
@@ -314,7 +370,7 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
         )
         {
             List<OwnedInstrument> owned = await BoundedReadAsync(
-                instrumentRepository.GetOwnedInstrumentsOfAccountAsync(accountId),
+                () => instrumentRepository.GetOwnedInstrumentsOfAccountAsync(accountId),
                 nameof(IInstrumentRepository.GetOwnedInstrumentsOfAccountAsync),
                 cancellationToken
             );
@@ -329,6 +385,18 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
             }
         }
 
+        // The 400 for db-adapter's budget refusal of a create, worded by the refusal's detail.
+        private static InvalidAlertException BudgetRefusal(string detail, Guid accountId)
+        {
+            return detail == AccountBudgetReachedDetail
+                ? new InvalidAlertException(
+                    $"Account {accountId} already has the maximum of {MaxAlertsPerAccount} alerts"
+                )
+                : new InvalidAlertException(
+                    $"The alert store already holds the maximum of {MaxStoredAlerts} alerts"
+                );
+        }
+
         private async Task<Alert> GetAlertOrThrowAsync(Guid id, CancellationToken cancellationToken)
         {
             return await alertRepository.GetAlertAsync(id, cancellationToken)
@@ -336,17 +404,18 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
         }
 
         // A check's read through an existing repository, which sets no gRPC deadline and takes no
-        // token: no reply within the call budget, or a cancelled request, fails it with a
-        // DbException (503) before any alert call is made.
+        // token, admitted to a db-adapter read slot: no reply within the call budget, a cancelled
+        // request, or a full pool fails it with a DbException (503) before any alert call is made.
         private Task<T> BoundedReadAsync<T>(
-            Task<T> call,
+            Func<Task<T>> start,
             string operation,
             CancellationToken cancellationToken
         )
         {
             return AlertRepository.BoundExistingReadAsync(
-                call,
+                start,
                 operation,
+                callLimits.DbAdapterReads,
                 timeProvider,
                 cancellationToken
             );

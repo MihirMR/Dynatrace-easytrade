@@ -15,6 +15,10 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
         /// its executed trades and a single latest-price fetch.
         /// </summary>
         /// <param name="accountId">The account whose holdings are valued.</param>
+        /// <param name="cancellationToken">
+        /// The request's abort token. Its cancellation ends the wait on the calls in flight and
+        /// starts no further call.
+        /// </param>
         /// <returns>
         /// The insights. An account without a positive holding gets zero totals, no
         /// allocations and a null largest position and risk level, and no price is fetched.
@@ -22,13 +26,19 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
         /// <remarks>
         /// Throws <c>BalanceNotFoundException</c> for an unknown account (404),
         /// <c>PricingUnavailableException</c> when the price fetch fails, returns no candle
-        /// while the account holds instruments, or does not answer within
-        /// <c>AlertRepository.CallTimeout</c> (503), and <c>DbException</c> when a db-adapter
-        /// call fails or does not answer within <c>AlertRepository.CallTimeout</c> (503). The
-        /// existing data access takes no token, so each call is bounded by that time alone; a
-        /// call that misses it is no longer awaited and its result is discarded.
+        /// while the account holds instruments, does not answer within
+        /// <c>AlertRepository.CallTimeout</c>, is given up on by the token, or finds every
+        /// price fetch slot held (503), and <c>DbException</c> when a db-adapter call fails,
+        /// does not answer within <c>AlertRepository.CallTimeout</c>, is given up on by the
+        /// token, or finds every db-adapter read slot held (503). The existing data access
+        /// takes no token, so a call given up on is no longer awaited and its result is
+        /// discarded, but it keeps its <c>ExistingCallLimits</c> slot until it completes, and a
+        /// call that finds every slot of its pool held is not started.
         /// </remarks>
-        Task<PortfolioInsightsDTO> GetInsightsAsync(Guid accountId);
+        Task<PortfolioInsightsDTO> GetInsightsAsync(
+            Guid accountId,
+            CancellationToken cancellationToken = default
+        );
 
         /// <summary>
         /// Values the positive-quantity holdings of one account at prices the caller has

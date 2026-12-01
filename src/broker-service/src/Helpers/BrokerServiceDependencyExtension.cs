@@ -104,6 +104,9 @@ public static class BrokerServiceDependencyExtension
             .AddSingleton<MatcherPolicy, PortfolioInsightsFeatureMatcherPolicy>()
             .AddSingleton<IPortfolioInsightsFeature, PortfolioInsightsFeature>()
             .AddSingleton<PortfolioInsightsMetrics>()
+            // One process-wide cap on the existing-repository reads and price fetches the
+            // feature's REST paths leave outstanding.
+            .AddSingleton<ExistingCallLimits>()
             .AddHostedService<AlertEvaluationSchedulerService>();
         // The portfolio insights flag read never follows a redirect, so a redirect answer stays a
         // non-200 and the feature stays disabled; every other client keeps the host defaults.

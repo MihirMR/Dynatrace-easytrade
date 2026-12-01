@@ -107,6 +107,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             SellBeforeAnyUnits,
             SettledLongTradesOnly,
             QuickAndSettledLongTrades,
+            NonDivisibleCostHeldWhole,
+            NonDivisibleCostSoldOutThenRebuy,
         }
 
         public enum ServiceScenario
@@ -150,6 +152,35 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Instruments,
             Trades,
             Prices,
+        }
+
+        // The stalled dependency whose calls an insights request starts and never sees answered.
+        public enum HeldDependency
+        {
+            DbAdapter,
+            Pricing,
+        }
+
+        // How the wait of an insights request on a held call is given up.
+        public enum RequestGiveUp
+        {
+            Timeout,
+            Cancellation,
+        }
+
+        // When an insights request's token is cancelled.
+        public enum RequestCancellation
+        {
+            BeforeRequest,
+            WhileBalanceHeld,
+            WhileHoldingsHeld,
+        }
+
+        // The successful insights result of a request whose duration a test controls.
+        public enum TimedResult
+        {
+            Computed,
+            Empty,
         }
 
         public void Dispose()
@@ -292,6 +323,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData(CostBasisHistory.SellBeforeAnyUnits)]
         [InlineData(CostBasisHistory.SettledLongTradesOnly)]
         [InlineData(CostBasisHistory.QuickAndSettledLongTrades)]
+        [InlineData(CostBasisHistory.NonDivisibleCostHeldWhole)]
+        [InlineData(CostBasisHistory.NonDivisibleCostSoldOutThenRebuy)]
         public void CalculateCostBasis_Trades_ShouldMatchRule(CostBasisHistory history)
         {
             // Arrange
@@ -527,6 +560,102 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Equal(2500, costBasis);
         }
 
+        // Without the guard, LINQ would reject the null under its own parameter name, "source".
+        [Fact]
+        public void SelectHoldings_NullOwned_ShouldThrowArgumentNullException()
+        {
+            // Act and Assert
+            Assert.Throws<ArgumentNullException>(
+                "owned",
+                () => PortfolioInsightsCalculator.SelectHoldings(null!)
+            );
+        }
+
+        // Without the guard, reading the direction would throw a NullReferenceException.
+        [Fact]
+        public void IsExecuted_NullTrade_ShouldThrowArgumentNullException()
+        {
+            // Act and Assert
+            Assert.Throws<ArgumentNullException>(
+                "trade",
+                () => PortfolioInsightsCalculator.IsExecuted(null!)
+            );
+        }
+
+        // Without the guard, LINQ would reject the null under its own parameter name, "source".
+        [Fact]
+        public void CalculateCostBasis_NullTrades_ShouldThrowArgumentNullException()
+        {
+            // Act and Assert
+            Assert.Throws<ArgumentNullException>(
+                "instrumentTrades",
+                () => PortfolioInsightsCalculator.CalculateCostBasis(1, 10, null!)
+            );
+        }
+
+        // Each row nulls one argument and passes a priced, traded positive holding in the others,
+        // so without its guard the call gets past holding selection and fails another way:
+        // SelectHoldings or LINQ naming its own parameter, or a NullReferenceException.
+        [Theory]
+        [InlineData("holdings")]
+        [InlineData("names")]
+        [InlineData("trades")]
+        [InlineData("selectedPrices")]
+        public void BuildPositions_NullArgument_ShouldThrowNamingIt(string nullArgument)
+        {
+            // Arrange
+            OwnedInstrument[] holdings = [Holding(LowInstrumentId, 2)];
+            Trade[] trades = [QuickTrade(LowInstrumentId, "buy", 2, 10, Time)];
+            IReadOnlyDictionary<Guid, Price> prices = LatestPriceSelector.Select(
+                [Candle(LowInstrumentId, 12)]
+            );
+
+            // Act and Assert
+            Assert.Throws<ArgumentNullException>(
+                nullArgument,
+                () =>
+                    PortfolioInsightsCalculator.BuildPositions(
+                        nullArgument == "holdings" ? null! : holdings,
+                        nullArgument == "names" ? null! : NoNames,
+                        nullArgument == "trades" ? null! : trades,
+                        nullArgument == "selectedPrices" ? null! : prices
+                    )
+            );
+        }
+
+        // Without the guard, LINQ would reject the null under its own parameter name, "source".
+        [Fact]
+        public void Calculate_NullPositions_ShouldThrowArgumentNullException()
+        {
+            // Act and Assert
+            Assert.Throws<ArgumentNullException>(
+                "positions",
+                () => PortfolioInsightsCalculator.Calculate(null!)
+            );
+        }
+
+        [Fact]
+        public void BuildPositions_InstrumentWithoutName_ShouldLeaveNameEmpty()
+        {
+            // Arrange
+            // Only the mid instrument is named, so the low holding's name is unknown.
+            Dictionary<Guid, string> names = new() { [MidInstrumentId] = MidName };
+            IReadOnlyDictionary<Guid, Price> prices = LatestPriceSelector.Select(
+                [Candle(LowInstrumentId, 10), Candle(MidInstrumentId, 20)]
+            );
+
+            // Act
+            IReadOnlyList<HoldingPosition> positions = PortfolioInsightsCalculator.BuildPositions(
+                [Holding(LowInstrumentId, 2), Holding(MidInstrumentId, 3)],
+                names,
+                [],
+                prices
+            );
+
+            // Assert
+            Assert.Equal([string.Empty, MidName], positions.Select(position => position.Name));
+        }
+
         [Theory]
         [InlineData(ServiceScenario.UnknownAccount)]
         [InlineData(ServiceScenario.NoPositiveHoldingPricingUnreachable)]
@@ -692,6 +821,89 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
+        // The balance read, the request's first data call, is held while the clock moves on by
+        // 1234 ms and a fraction, well within the call budget, then answered. The insights line
+        // carries the result's figures and that span in whole milliseconds, truncated, and the
+        // calculation duration records the same span. The computed account's value differs from
+        // its invested total: low cost 2 * 20 = 40 and is worth 2 * 30 = 60, and mid is an
+        // opening lot worth 4 * 10 = 40. The empty account holds a zero quantity only.
+        [Theory]
+        [InlineData(TimedResult.Computed)]
+        [InlineData(TimedResult.Empty)]
+        public async Task GetInsights_ClockAdvancedWhileBalanceHeld_ShouldLogAndRecordElapsedTime(
+            TimedResult result
+        )
+        {
+            // Arrange
+            TimeSpan heldFor = TimeSpan.FromMilliseconds(1234) + TimeSpan.FromTicks(9999);
+            bool computed = result == TimedResult.Computed;
+            OwnedInstrument[] holdings = computed
+                ? [Holding(LowInstrumentId, 2), Holding(MidInstrumentId, 4)]
+                : [Holding(LowInstrumentId, 0)];
+            (int HoldingCount, decimal Value, decimal Invested, string? RiskLevel) expected =
+                computed
+                    ? (2, 100m, 80m, PortfolioInsightsCalculator.RiskHigh)
+                    : (0, 0m, 0m, (string?)null);
+            ManualTimeProvider time = new();
+            HeldRead<Balance?> balance = new();
+            PositionsMocks mocks = StrictReadsOverFakes(
+                FundedAccount(),
+                Catalog(),
+                holdings,
+                [QuickTrade(LowInstrumentId, "buy", 2, 20, Time)],
+                PricingFrom(Candle(LowInstrumentId, 30), Candle(MidInstrumentId, 10))
+            );
+            mocks
+                .Balance.Setup(repository => repository.GetBalanceOfAccountAsync(AccountId))
+                .Returns(() => balance.Start());
+            PortfolioInsightsService service = BuildLoggedService(mocks, time);
+            using MetricCapture capture = new(_services.GetRequiredService<IMeterFactory>());
+            Task<PortfolioInsightsDTO> request = service.GetInsightsAsync(AccountId);
+
+            // Act
+            await balance.Started.WaitAsync(WaitBound);
+            time.Advance(heldFor);
+            balance.Answer(FundedAccount()[0]);
+            PortfolioInsightsDTO insights = await request.WaitAsync(WaitBound);
+
+            // Assert
+            LogEntry entry = Assert.Single(
+                _logger!.Entries,
+                logged =>
+                    logged.GetField("{OriginalFormat}") is string format
+                    && format.StartsWith(InsightsLogPrefix, StringComparison.Ordinal)
+            );
+            RecordedMeasurement measurement = Assert.Single(capture.Measurements);
+            Assert.Equal(
+                (expected.Value, expected.Invested, expected.RiskLevel),
+                (insights.TotalValue, insights.TotalInvested, insights.RiskLevel)
+            );
+            string value = expected.Value.ToString(CultureInfo.InvariantCulture);
+            (object?, object?, object?, object?, object?, string, double) expectedLine = (
+                AccountId,
+                expected.HoldingCount,
+                expected.Value,
+                expected.RiskLevel,
+                1234L,
+                $"{InsightsLogPrefix} [{AccountId}] holdings [{expected.HoldingCount}] "
+                    + $"value [{value}] risk [{expected.RiskLevel ?? "(null)"}] "
+                    + "duration [1234] ms trace [(null)]",
+                heldFor.TotalSeconds
+            );
+            Assert.Equal(
+                expectedLine,
+                (
+                    entry.GetField("accountId"),
+                    entry.GetField("holdingCount"),
+                    entry.GetField("totalValue"),
+                    entry.GetField("riskLevel"),
+                    entry.GetField("durationMs"),
+                    entry.Message,
+                    measurement.Value
+                )
+            );
+        }
+
         [Theory]
         [InlineData(PositionsScenario.AllHoldingsPriced)]
         [InlineData(PositionsScenario.OneHoldingUnpriced)]
@@ -795,6 +1007,27 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
+        // The positions path reads no instrument names, so each position carries the empty name
+        // of an unknown instrument.
+        [Fact]
+        public async Task GetHoldingPositions_PricedHoldings_ShouldLeaveNamesEmpty()
+        {
+            // Arrange
+            PositionsCase positionsCase = BuildPositionsCase(PositionsScenario.AllHoldingsPriced);
+            PortfolioInsightsService service = BuildPositionsService(
+                StubPositionsReads(positionsCase)
+            );
+
+            // Act
+            IReadOnlyList<HoldingPosition> positions = await service.GetHoldingPositionsAsync(
+                AccountId,
+                positionsCase.Prices
+            );
+
+            // Assert
+            Assert.Equal([string.Empty, string.Empty], positions.Select(position => position.Name));
+        }
+
         // One db-adapter read of the insights path never answers, as on a db-adapter that accepted
         // the call and stopped, while every other read answers: the request stays pending until
         // the alert call budget has passed, then fails as a db-adapter failure naming that read
@@ -886,6 +1119,256 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     capture.Measurements.Count
                 )
             );
+        }
+
+        // A paused db-adapter, or a pricing service that accepted the fetch and stopped, holds
+        // every call it gets. Round after round of insights requests is given up, by the call
+        // budget or by the caller, yet each held call keeps its slot: the first round starts one
+        // held call per request, up to the cap, and every later request fails at once as the
+        // same 503 failure without starting another, so the stalled dependency never has more
+        // than the cap of calls outstanding. Once the held calls answer, no slot is held.
+        [Theory]
+        [InlineData(HeldDependency.DbAdapter, RequestGiveUp.Timeout)]
+        [InlineData(HeldDependency.DbAdapter, RequestGiveUp.Cancellation)]
+        [InlineData(HeldDependency.Pricing, RequestGiveUp.Timeout)]
+        [InlineData(HeldDependency.Pricing, RequestGiveUp.Cancellation)]
+        public async Task GetInsights_HeldDependencyRequestsGivenUp_ShouldStartNoCallBeyondCap(
+            HeldDependency held,
+            RequestGiveUp giveUp
+        )
+        {
+            // Arrange
+            const int Rounds = 3;
+            const int Cap = ExistingCallSlots.MaxOutstandingCalls;
+            const string BalancePrefix =
+                "Db Adapter call error in \"GetBalanceOfAccountAsync\" method: ";
+            ManualTimeProvider time = new();
+            ExistingCallLimits limits = new();
+            HeldCalls<Balance?> balances = new();
+            HeldCalls<IEnumerable<Price>> prices = new();
+            bool dbAdapterHeld = held == HeldDependency.DbAdapter;
+            PositionsMocks mocks = InsightsReadsWithOneUnanswered(
+                dbAdapterHeld ? UnansweredRead.Balance : UnansweredRead.Prices
+            );
+            if (dbAdapterHeld)
+            {
+                mocks
+                    .Balance.Setup(repository => repository.GetBalanceOfAccountAsync(AccountId))
+                    .Returns(() => balances.Start());
+            }
+            else
+            {
+                mocks
+                    .Prices.Setup(connector => connector.GetLatestPrices())
+                    .Returns(() => prices.Start());
+            }
+            PortfolioInsightsService service = BuildPositionsService(mocks, time, limits);
+            List<(CancellationToken Token, bool Pending, Exception? Error)> givenUp = [];
+            List<(bool FailedAtOnce, Exception? Error)> refused = [];
+
+            // Act
+            for (int round = 0; round < Rounds; round++)
+            {
+                using CancellationTokenSource caller = new();
+                List<Task<PortfolioInsightsDTO>> requests = [];
+                for (int request = 0; request < Cap; request++)
+                {
+                    requests.Add(service.GetInsightsAsync(AccountId, caller.Token));
+                }
+                List<bool> completed = [.. requests.Select(request => request.IsCompleted)];
+                if (giveUp == RequestGiveUp.Timeout)
+                {
+                    time.Advance(AlertRepository.CallTimeout);
+                }
+                else
+                {
+                    await caller.CancelAsync();
+                }
+                for (int request = 0; request < requests.Count; request++)
+                {
+                    Exception? error = await Record.ExceptionAsync(
+                        () => requests[request].WaitAsync(WaitBound)
+                    );
+                    if (round == 0)
+                    {
+                        givenUp.Add((caller.Token, !completed[request], error));
+                    }
+                    else
+                    {
+                        refused.Add((completed[request], error));
+                    }
+                }
+            }
+            (int, int) started = (balances.Started, prices.Started);
+            (int, int) outstandingWhileHeld = (
+                limits.DbAdapterReads.Outstanding,
+                limits.PriceFetches.Outstanding
+            );
+            balances.AnswerAll(FundedAccount()[0]);
+            prices.AnswerAll([]);
+
+            // Assert: only the first round's calls started, and each kept its slot while held.
+            (Type, string) failure = dbAdapterHeld
+                ? (
+                    typeof(DbException),
+                    BalancePrefix
+                        + (
+                            giveUp == RequestGiveUp.Timeout
+                                ? "no reply within 10 s"
+                                : "the caller cancelled before a reply"
+                        )
+                )
+                : (typeof(PricingUnavailableException), "Latest prices are unavailable");
+            (int, int) heldCalls = dbAdapterHeld ? (Cap, 0) : (0, Cap);
+            Assert.Equal(
+                (heldCalls, heldCalls, (0, 0), Cap, (Rounds - 1) * Cap),
+                (
+                    started,
+                    outstandingWhileHeld,
+                    (limits.DbAdapterReads.Outstanding, limits.PriceFetches.Outstanding),
+                    givenUp.Count,
+                    refused.Count
+                )
+            );
+            Assert.All(
+                givenUp,
+                request =>
+                {
+                    Assert.Equal(
+                        (true, failure.Item1, failure.Item2),
+                        (request.Pending, request.Error?.GetType(), request.Error?.Message)
+                    );
+                    if (giveUp == RequestGiveUp.Timeout)
+                    {
+                        Assert.IsType<TimeoutException>(request.Error!.InnerException);
+                    }
+                    else
+                    {
+                        OperationCanceledException cancelled =
+                            Assert.IsAssignableFrom<OperationCanceledException>(
+                                request.Error!.InnerException
+                            );
+                        Assert.Equal(request.Token, cancelled.CancellationToken);
+                    }
+                }
+            );
+            // A refused read is the db-adapter failure of a read that never started; a refused
+            // price fetch is unavailable pricing, as an expired fetch is.
+            (Type, string, Type?, string?) refusal = dbAdapterHeld
+                ? (typeof(DbException), BalancePrefix + "64 calls already outstanding", null, null)
+                : (
+                    typeof(PricingUnavailableException),
+                    "Latest prices are unavailable",
+                    typeof(TimeoutException),
+                    "The call was not started: 64 calls already outstanding"
+                );
+            Assert.All(
+                refused,
+                request =>
+                    Assert.Equal(
+                        (true, refusal),
+                        (
+                            request.FailedAtOnce,
+                            (
+                                request.Error?.GetType(),
+                                request.Error?.Message,
+                                request.Error?.InnerException?.GetType(),
+                                request.Error?.InnerException?.Message
+                            )
+                        )
+                    )
+            );
+            int requestsReachingPrices = dbAdapterHeld ? 0 : Rounds * Cap;
+            VerifyDbReads(
+                mocks,
+                (
+                    dbAdapterHeld ? Cap : Rounds * Cap,
+                    requestsReachingPrices,
+                    requestsReachingPrices,
+                    requestsReachingPrices
+                )
+            );
+            mocks.Prices.Verify(
+                connector => connector.GetLatestPrices(),
+                Times.Exactly(dbAdapterHeld ? 0 : Cap)
+            );
+        }
+
+        // The request's token reaches its reads: cancelling it ends the request at once with
+        // the DbException (503) of the read it was waiting on, although the clock never moves,
+        // so the call budget is not what ended it, and no later read starts. A token cancelled
+        // before the request starts no read at all. A held read keeps its slot.
+        [Theory]
+        [InlineData(
+            RequestCancellation.BeforeRequest,
+            nameof(IBalanceRepository.GetBalanceOfAccountAsync),
+            0,
+            0
+        )]
+        [InlineData(
+            RequestCancellation.WhileBalanceHeld,
+            nameof(IBalanceRepository.GetBalanceOfAccountAsync),
+            1,
+            0
+        )]
+        [InlineData(
+            RequestCancellation.WhileHoldingsHeld,
+            nameof(IInstrumentRepository.GetOwnedInstrumentsOfAccountAsync),
+            1,
+            1
+        )]
+        public async Task GetInsights_RequestCancelled_ShouldFailNamingReadAndStartNoLaterRead(
+            RequestCancellation cancellation,
+            string operation,
+            int balanceReads,
+            int holdingsReads
+        )
+        {
+            // Arrange
+            ManualTimeProvider time = new();
+            ExistingCallLimits limits = new();
+            PositionsMocks mocks = InsightsReadsWithOneUnanswered(
+                cancellation == RequestCancellation.WhileHoldingsHeld
+                    ? UnansweredRead.Holdings
+                    : UnansweredRead.Balance
+            );
+            PortfolioInsightsService service = BuildPositionsService(mocks, time, limits);
+            using CancellationTokenSource caller = new();
+            if (cancellation == RequestCancellation.BeforeRequest)
+            {
+                await caller.CancelAsync();
+            }
+
+            // Act
+            Task<PortfolioInsightsDTO> request = service.GetInsightsAsync(AccountId, caller.Token);
+            bool pendingBeforeCancel = !request.IsCompleted;
+            await caller.CancelAsync();
+            Exception? error = await Record.ExceptionAsync(() => request.WaitAsync(WaitBound));
+
+            // Assert
+            DbException failure = Assert.IsType<DbException>(error);
+            OperationCanceledException cancelled =
+                Assert.IsAssignableFrom<OperationCanceledException>(failure.InnerException);
+            int heldReads = cancellation == RequestCancellation.BeforeRequest ? 0 : 1;
+            Assert.Equal(
+                (
+                    heldReads == 1,
+                    $"Db Adapter call error in \"{operation}\" method: "
+                        + "the caller cancelled before a reply",
+                    caller.Token,
+                    heldReads,
+                    0
+                ),
+                (
+                    pendingBeforeCancel,
+                    failure.Message,
+                    cancelled.CancellationToken,
+                    limits.DbAdapterReads.Outstanding,
+                    limits.PriceFetches.Outstanding
+                )
+            );
+            VerifyDbReads(mocks, (balanceReads, holdingsReads, 0, 0));
+            mocks.Prices.Verify(connector => connector.GetLatestPrices(), Times.Never());
         }
 
         // Without arguments PricingUnavailableException leaves its message to the runtime, which
@@ -1495,6 +1978,35 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         ],
                         (625, 625, 600, -25, -4)
                     );
+                case CostBasisHistory.NonDivisibleCostHeldWhole:
+                    // The trades explain all 3 units: 1 * 1 + 2 * 2 = 5 for 3. In decimal,
+                    // 5 / 3 * 3 is 5.0000000000000000000000000001, so only taking the replayed
+                    // cost as it is when every replayed unit is held keeps it 5. Worth 3 * 2 = 6.
+                    return new CostBasisCase(
+                        3,
+                        2,
+                        [
+                            QuickTrade(LowInstrumentId, "buy", 1, 1, Time),
+                            QuickTrade(LowInstrumentId, "buy", 2, 2, Time.AddMinutes(1)),
+                        ],
+                        (5, 5, 6, 1, 20)
+                    );
+                case CostBasisHistory.NonDivisibleCostSoldOutThenRebuy:
+                    // 5 for 3 units as above. Selling all 3 zeroes the cost directly; removing
+                    // 5 / 3 * 3 instead would leave -0.0000000000000000000000000001, which the
+                    // rebuy would carry. The rebuy of 2 at 3 makes 6 for the 2 units, which the
+                    // trades explain. Worth 2 * 4.5 = 9.
+                    return new CostBasisCase(
+                        2,
+                        4.5M,
+                        [
+                            QuickTrade(LowInstrumentId, "buy", 1, 1, Time),
+                            QuickTrade(LowInstrumentId, "buy", 2, 2, Time.AddMinutes(1)),
+                            QuickTrade(LowInstrumentId, "sell", 3, 2, Time.AddMinutes(2)),
+                            QuickTrade(LowInstrumentId, "buy", 2, 3, Time.AddMinutes(3)),
+                        ],
+                        (6, 6, 9, 3, 50)
+                    );
                 default:
                     throw new ArgumentOutOfRangeException(nameof(history), history, null);
             }
@@ -1740,6 +2252,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 new FakeTradeRepository([.. trades]),
                 prices,
                 new PortfolioInsightsMetrics(_services.GetRequiredService<IMeterFactory>()),
+                new ExistingCallLimits(),
                 TimeProvider.System,
                 _logger
             );
@@ -2059,10 +2572,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
         }
 
-        // The clock defaults to the system's, for tests in which no bound expires.
+        // The clock defaults to the system's, for tests in which no bound expires, and the call
+        // limits to fresh ones, so no slot another test holds is ever seen.
         private PortfolioInsightsService BuildPositionsService(
             PositionsMocks mocks,
-            TimeProvider? timeProvider = null
+            TimeProvider? timeProvider = null,
+            ExistingCallLimits? callLimits = null
         )
         {
             return new PortfolioInsightsService(
@@ -2071,13 +2586,18 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 mocks.Trades.Object,
                 mocks.Prices.Object,
                 new PortfolioInsightsMetrics(_services.GetRequiredService<IMeterFactory>()),
+                callLimits ?? new ExistingCallLimits(),
                 timeProvider ?? TimeProvider.System,
                 new RecordingLogger<PortfolioInsightsService>()
             );
         }
 
-        // As BuildService, over the given collaborators; the logger it records to is _logger.
-        private PortfolioInsightsService BuildLoggedService(PositionsMocks mocks)
+        // As BuildService, over the given collaborators; the logger it records to is _logger. The
+        // clock defaults to the system's, for tests that do not control the request's duration.
+        private PortfolioInsightsService BuildLoggedService(
+            PositionsMocks mocks,
+            TimeProvider? timeProvider = null
+        )
         {
             _logger = new RecordingLogger<PortfolioInsightsService>();
             return new PortfolioInsightsService(
@@ -2086,7 +2606,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 mocks.Trades.Object,
                 mocks.Prices.Object,
                 new PortfolioInsightsMetrics(_services.GetRequiredService<IMeterFactory>()),
-                TimeProvider.System,
+                new ExistingCallLimits(),
+                timeProvider ?? TimeProvider.System,
                 _logger
             );
         }
@@ -2354,6 +2875,48 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             public void Answer(T rows)
             {
                 _reply.SetResult(rows);
+            }
+        }
+
+        // Calls whose replies are held until the test answers them all, counting every start.
+        // Their continuations run inline, so each call's slot is free once AnswerAll returns.
+        private sealed class HeldCalls<T>
+        {
+            private readonly Lock _gate = new();
+            private readonly List<TaskCompletionSource<T>> _calls = [];
+
+            public int Started
+            {
+                get
+                {
+                    lock (_gate)
+                    {
+                        return _calls.Count;
+                    }
+                }
+            }
+
+            public Task<T> Start()
+            {
+                TaskCompletionSource<T> call = new();
+                lock (_gate)
+                {
+                    _calls.Add(call);
+                }
+                return call.Task;
+            }
+
+            public void AnswerAll(T rows)
+            {
+                List<TaskCompletionSource<T>> calls;
+                lock (_gate)
+                {
+                    calls = [.. _calls];
+                }
+                foreach (TaskCompletionSource<T> call in calls)
+                {
+                    _ = call.TrySetResult(rows);
+                }
             }
         }
     }

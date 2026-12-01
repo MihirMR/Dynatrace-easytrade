@@ -16,11 +16,14 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
     /// <summary>
     /// Loads an account's holdings, trades and latest prices through the existing data access and
     /// leaves every valuation rule to <see cref="PortfolioInsightsCalculator"/> and
-    /// <see cref="LatestPriceSelector"/>. The existing data access sets no deadline, so
-    /// <see cref="GetInsightsAsync"/> awaits each of its calls within
+    /// <see cref="LatestPriceSelector"/>. The existing data access sets no deadline and takes no
+    /// token, so <see cref="GetInsightsAsync"/> admits each of its calls to a slot of
+    /// <see cref="ExistingCallLimits"/> before starting it and awaits it within
     /// <see cref="AlertRepository.CallTimeout"/> on the injected <see cref="TimeProvider"/>'s
-    /// clock, while <see cref="GetHoldingPositionsAsync"/> awaits its reads to the end. It holds
-    /// no state, so the alert evaluator may call it from parallel tasks.
+    /// clock and only until the request's token is cancelled, while
+    /// <see cref="GetHoldingPositionsAsync"/> awaits its reads to the end. The same clock times
+    /// each insights result for the calculation duration metric and the insights log line. It
+    /// holds no state, so the alert evaluator may call it from parallel tasks.
     /// </summary>
     public class PortfolioInsightsService(
         IBalanceRepository balanceRepository,
@@ -28,6 +31,7 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
         ITradeRepository tradeRepository,
         IPriceServiceConnector priceServiceConnector,
         PortfolioInsightsMetrics metrics,
+        ExistingCallLimits callLimits,
         TimeProvider timeProvider,
         ILogger<PortfolioInsightsService> logger
     ) : IPortfolioInsightsService
@@ -38,38 +42,45 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
             new Dictionary<Guid, string>();
 
         /// <inheritdoc />
-        public async Task<PortfolioInsightsDTO> GetInsightsAsync(Guid accountId)
+        public async Task<PortfolioInsightsDTO> GetInsightsAsync(
+            Guid accountId,
+            CancellationToken cancellationToken = default
+        )
         {
-            Stopwatch stopwatch = Stopwatch.StartNew();
+            long startedAt = timeProvider.GetTimestamp();
 
             _ =
                 await BoundedReadAsync(
-                    balanceRepository.GetBalanceOfAccountAsync(accountId),
-                    nameof(IBalanceRepository.GetBalanceOfAccountAsync)
+                    () => balanceRepository.GetBalanceOfAccountAsync(accountId),
+                    nameof(IBalanceRepository.GetBalanceOfAccountAsync),
+                    cancellationToken
                 ) ?? throw new BalanceNotFoundException(accountId);
 
             IReadOnlyList<OwnedInstrument> holdings = PortfolioInsightsCalculator.SelectHoldings(
                 await BoundedReadAsync(
-                    instrumentRepository.GetOwnedInstrumentsOfAccountAsync(accountId),
-                    nameof(IInstrumentRepository.GetOwnedInstrumentsOfAccountAsync)
+                    () => instrumentRepository.GetOwnedInstrumentsOfAccountAsync(accountId),
+                    nameof(IInstrumentRepository.GetOwnedInstrumentsOfAccountAsync),
+                    cancellationToken
                 )
             );
             if (holdings.Count == 0)
             {
                 // Names, trades and prices are not read, so an unreachable pricing service cannot
                 // turn the empty result of an account without holdings into a 503.
-                return Complete(accountId, PortfolioInsightsCalculator.Empty(), 0, stopwatch);
+                return Complete(accountId, PortfolioInsightsCalculator.Empty(), 0, startedAt);
             }
 
             Task<List<Instrument>> instrumentsTask = BoundedReadAsync(
-                instrumentRepository.GetAllInstrumentsAsync(),
-                nameof(IInstrumentRepository.GetAllInstrumentsAsync)
+                () => instrumentRepository.GetAllInstrumentsAsync(),
+                nameof(IInstrumentRepository.GetAllInstrumentsAsync),
+                cancellationToken
             );
             Task<List<Trade>> tradesTask = BoundedReadAsync(
-                tradeRepository.GetAccountTradesAsync(accountId, false, false),
-                nameof(ITradeRepository.GetAccountTradesAsync)
+                () => tradeRepository.GetAccountTradesAsync(accountId, false, false),
+                nameof(ITradeRepository.GetAccountTradesAsync),
+                cancellationToken
             );
-            Task<List<Price>> pricesTask = FetchLatestPricesAsync();
+            Task<List<Price>> pricesTask = FetchLatestPricesAsync(cancellationToken);
             await Task.WhenAll(instrumentsTask, tradesTask, pricesTask);
 
             // The connector answers a non-200 from pricing with an empty list.
@@ -102,7 +113,7 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
             }
 
             PortfolioInsightsDTO dto = PortfolioInsightsCalculator.Calculate(positions);
-            return Complete(accountId, dto, positions.Count, stopwatch);
+            return Complete(accountId, dto, positions.Count, startedAt);
         }
 
         /// <inheritdoc />
@@ -113,10 +124,12 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
         {
             ArgumentNullException.ThrowIfNull(selectedPrices);
 
-            // Not bounded by the call budget: these reads take no token, so a wait abandoned at
-            // the budget would leave them running while the evaluator's workers start the next
-            // accounts, and its concurrency limit would no longer bound db-adapter load. The
-            // cycle checks its token once the reads return.
+            // Neither bounded by the call budget nor admitted to ExistingCallLimits: these reads
+            // take no token, so a wait abandoned at the budget would leave them running while the
+            // evaluator's workers start the next accounts, and its concurrency limit would no
+            // longer bound db-adapter load. Awaited to the end, they are bounded by that limit
+            // instead, and a burst of REST requests that holds every slot never fails a cycle.
+            // The cycle checks its token once the reads return.
             Task<List<OwnedInstrument>> holdingsTask =
                 instrumentRepository.GetOwnedInstrumentsOfAccountAsync(accountId);
             Task<List<Trade>> tradesTask = tradeRepository.GetAccountTradesAsync(
@@ -134,20 +147,32 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
             );
         }
 
-        // A db-adapter read through the existing repositories, which set no gRPC deadline, bounded
-        // so a db-adapter that never answers fails it with a DbException (503).
-        private Task<T> BoundedReadAsync<T>(Task<T> call, string operation)
+        // A db-adapter read through the existing repositories, which set no gRPC deadline and take
+        // no token, admitted to a db-adapter read slot and bounded, so a db-adapter that never
+        // answers, a cancelled request or a full pool fails it with a DbException (503).
+        private Task<T> BoundedReadAsync<T>(
+            Func<Task<T>> start,
+            string operation,
+            CancellationToken cancellationToken
+        )
         {
-            return AlertRepository.BoundExistingReadAsync(call, operation, timeProvider);
+            return AlertRepository.BoundExistingReadAsync(
+                start,
+                operation,
+                callLimits.DbAdapterReads,
+                timeProvider,
+                cancellationToken
+            );
         }
 
         // Materialised inside the try, so a lazily evaluated sequence that fails while being
         // enumerated is reported as unavailable pricing too. The existing connector waits for
-        // HttpClient's 100 s default, so a fetch with no reply within the call budget is
-        // unavailable pricing as well. A malformed response can deserialize to a null candle
-        // despite the annotation; it is rejected after the try, so the error is not wrapped twice
-        // and never reaches the selector.
-        private async Task<List<Price>> FetchLatestPricesAsync()
+        // HttpClient's 100 s default and takes no token, so a fetch with no reply within the call
+        // budget, one the request's cancellation gave up, or one refused because every price
+        // fetch slot is held is unavailable pricing as well. A malformed response can deserialize
+        // to a null candle despite the annotation; it is rejected after the try, so the error is
+        // not wrapped twice and never reaches the selector.
+        private async Task<List<Price>> FetchLatestPricesAsync(CancellationToken cancellationToken)
         {
             List<Price> prices;
             try
@@ -155,8 +180,10 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
                 prices =
                 [
                     .. await AlertRepository.WithinCallTimeoutAsync(
-                        priceServiceConnector.GetLatestPrices(),
-                        timeProvider
+                        () => priceServiceConnector.GetLatestPrices(),
+                        callLimits.PriceFetches,
+                        timeProvider,
+                        cancellationToken
                     ),
                 ];
             }
@@ -172,18 +199,22 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
             return prices;
         }
 
+        // Times the request from startedAt, taken before its first data call, on the injected
+        // clock that also runs its call budgets; TimeProvider.System's timestamp is Stopwatch's.
         private PortfolioInsightsDTO Complete(
             Guid accountId,
             PortfolioInsightsDTO dto,
             int holdingCount,
-            Stopwatch stopwatch
+            long startedAt
         )
         {
-            stopwatch.Stop();
-            metrics.RecordCalculationDuration(stopwatch.Elapsed);
+            TimeSpan elapsed = timeProvider.GetElapsedTime(startedAt);
+            metrics.RecordCalculationDuration(elapsed);
 
             // The guard avoids boxing the arguments when Information is off (CA1873). The
-            // template is binding: tests read its fields and the stack scripts grep its text.
+            // template is binding: tests read its fields and the stack scripts grep its text,
+            // which renders durationMs in whole milliseconds, truncated as
+            // Stopwatch.ElapsedMilliseconds truncates.
             if (logger.IsEnabled(LogLevel.Information))
             {
                 logger.LogInformation(
@@ -194,7 +225,7 @@ namespace EasyTrade.BrokerService.Entities.Portfolio.Service
                     holdingCount,
                     dto.TotalValue,
                     dto.RiskLevel,
-                    stopwatch.ElapsedMilliseconds,
+                    elapsed.Ticks / TimeSpan.TicksPerMillisecond,
                     Activity.Current?.TraceId.ToString()
                 );
             }

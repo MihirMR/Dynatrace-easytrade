@@ -106,6 +106,7 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             IPortfolioInsightsFeature feature =
                 services.GetRequiredService<IPortfolioInsightsFeature>();
             PortfolioInsightsMetrics? metrics = services.GetService<PortfolioInsightsMetrics>();
+            ExistingCallLimits? callLimits = services.GetService<ExistingCallLimits>();
             PortfolioInsightsFeatureGate? gate =
                 services.GetService<PortfolioInsightsFeatureGate>();
             FeatureProvider? featureProvider = services.GetService<FeatureProvider>();
@@ -129,10 +130,15 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.IsType<PortfolioInsightsFeature>(feature);
             Assert.NotNull(gate);
             Assert.NotNull(metrics);
+            Assert.NotNull(callLimits);
 
-            // Singletons are shared across scopes; the gate is created per resolution.
+            // Singletons are shared across scopes; the gate is created per resolution. The call
+            // limits must be one instance, or each scope's requests would get pools of their own
+            // and the cap would bound nothing.
             Assert.Same(feature, otherServices.GetService<IPortfolioInsightsFeature>());
             Assert.Same(metrics, otherServices.GetService<PortfolioInsightsMetrics>());
+            Assert.Same(callLimits, otherServices.GetService<ExistingCallLimits>());
+            Assert.Same(callLimits, root.GetService<ExistingCallLimits>());
             Assert.NotSame(gate, services.GetService<PortfolioInsightsFeatureGate>());
 
             // Routing takes the gate's decision through one shared matcher policy.

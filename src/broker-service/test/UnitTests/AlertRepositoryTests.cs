@@ -130,24 +130,70 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             FaultsWhileWaiting,
         }
 
+        // A failure the call throws itself that only the bound's classification tells apart
+        // from the bound giving up the wait.
+        public enum OwnFailure
+        {
+            CancelledOnOtherToken,
+            CancelledWithoutToken,
+            DbFailure,
+        }
+
         public enum InvalidArgument
         {
-            BoundExistingReadNullCall,
+            BoundExistingReadNullStart,
             BoundExistingReadBlankOperation,
+            BoundExistingReadNullSlots,
             BoundExistingReadNullTimeProvider,
-            WithinCallTimeoutNullCall,
+            WithinCallTimeoutNullStart,
+            WithinCallTimeoutNullSlots,
             WithinCallTimeoutNullTimeProvider,
+        }
+
+        // How a bound gives up the wait of a call that is still held.
+        public enum GiveUp
+        {
+            Timeout,
+            Cancellation,
+        }
+
+        // How a held call ends.
+        public enum CallEnd
+        {
+            Answered,
+            Faulted,
+            Cancelled,
+        }
+
+        // How a call's start fails before it hands the bound a task.
+        public enum StartFailure
+        {
+            Throws,
+            ReturnsNull,
+        }
+
+        public enum Pool
+        {
+            DbAdapterReads,
+            PriceFetches,
         }
 
         // A Type as the expected outcome means the call must throw that exception, wrapping the
         // RpcException of the status; any other value is the result the call must return. The
         // create NotFound row is the contract the alert service translates to a reference 404.
+        // The list and trigger NotFound rows hold that, as for create, a NotFound is a failed
+        // call: a null list or a false trigger in its place would pass the failure off as a result.
+        // The create ResourceExhausted row is the alert budget's refusal, which the alert service
+        // translates to a 400 by its detail.
         [Theory]
         [InlineData(RepositoryCall.Get, StatusCode.NotFound, null)]
         [InlineData(RepositoryCall.UpdateEnabled, StatusCode.NotFound, null)]
         [InlineData(RepositoryCall.Delete, StatusCode.NotFound, false)]
         [InlineData(RepositoryCall.Acknowledge, StatusCode.NotFound, false)]
         [InlineData(RepositoryCall.Create, StatusCode.NotFound, typeof(DbException))]
+        [InlineData(RepositoryCall.List, StatusCode.NotFound, typeof(DbException))]
+        [InlineData(RepositoryCall.Trigger, StatusCode.NotFound, typeof(DbException))]
+        [InlineData(RepositoryCall.Create, StatusCode.ResourceExhausted, typeof(DbException))]
         [InlineData(RepositoryCall.Create, StatusCode.Unavailable, typeof(DbException))]
         [InlineData(RepositoryCall.List, StatusCode.Unavailable, typeof(DbException))]
         [InlineData(RepositoryCall.Get, StatusCode.Unavailable, typeof(DbException))]
@@ -608,6 +654,65 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Same(own, error);
         }
 
+        // Only a cancellation of the caller's own token is the caller giving up: a cancellation
+        // the call throws on another token, even while the caller's token is cancelled too, one
+        // it throws on no token while the caller has none, and a DbException it throws are the
+        // call's own failures, so each reaches the caller as the very instance thrown, and the
+        // ended call frees its slot.
+        [Theory]
+        [InlineData(BoundedMethod.BoundExistingRead, OwnFailure.CancelledOnOtherToken)]
+        [InlineData(BoundedMethod.BoundExistingRead, OwnFailure.CancelledWithoutToken)]
+        [InlineData(BoundedMethod.BoundExistingRead, OwnFailure.DbFailure)]
+        [InlineData(BoundedMethod.WithinCallTimeout, OwnFailure.CancelledOnOtherToken)]
+        [InlineData(BoundedMethod.WithinCallTimeout, OwnFailure.CancelledWithoutToken)]
+        [InlineData(BoundedMethod.WithinCallTimeout, OwnFailure.DbFailure)]
+        public async Task CallTimeoutBound_CallThrowsOwnFailure_ShouldPropagateItUnchanged(
+            BoundedMethod method,
+            OwnFailure ownFailure
+        )
+        {
+            // Arrange
+            ManualTimeProvider time = new();
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
+            using CancellationTokenSource caller = new();
+            using CancellationTokenSource other = new();
+            await other.CancelAsync();
+            Exception own = ownFailure switch
+            {
+                OwnFailure.CancelledOnOtherToken => new OperationCanceledException(other.Token),
+                OwnFailure.CancelledWithoutToken => new OperationCanceledException(),
+                OwnFailure.DbFailure => new DbException("The call's own db-adapter failure."),
+                _ => throw new ArgumentOutOfRangeException(nameof(ownFailure), ownFailure, null),
+            };
+            // The caller's token: cancelled while the call fails on another token, so only the
+            // token tells the two apart; none at all for a cancellation without a token, so the
+            // tokens compare equal and only the caller's cancellation tells them apart.
+            CancellationToken callerToken =
+                ownFailure == OwnFailure.CancelledWithoutToken ? default : caller.Token;
+            int started = 0;
+            Func<Task<int>> start = () =>
+            {
+                started++;
+                if (ownFailure == OwnFailure.CancelledOnOtherToken)
+                {
+                    caller.Cancel();
+                }
+                return Task.FromException<int>(own);
+            };
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(
+                () => Bound(method, start, slots, time, callerToken).WaitAsync(TestBound)
+            );
+
+            // Assert
+            Assert.Same(own, error);
+            Assert.Equal(
+                (1, 0, ownFailure == OwnFailure.CancelledOnOtherToken),
+                (started, slots.Outstanding, caller.IsCancellationRequested)
+            );
+        }
+
         // The bound gives up the wait, not the call: it ends with its own expiry, and when the
         // call fails after the budget has passed, that failure is observed, so it never reaches
         // TaskScheduler.UnobservedTaskException. A control proves the silence means something:
@@ -689,32 +794,81 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
+        // Every argument is checked before anything starts: the call is never started and no
+        // slot is taken. WaitAsync names its clock timeProvider too, so only the start count
+        // tells a guard in the bound from WaitAsync's own check after the call was started.
         [Theory]
-        [InlineData(InvalidArgument.BoundExistingReadNullCall, "call")]
-        [InlineData(InvalidArgument.BoundExistingReadBlankOperation, "operation")]
-        [InlineData(InvalidArgument.BoundExistingReadNullTimeProvider, "timeProvider")]
-        [InlineData(InvalidArgument.WithinCallTimeoutNullCall, "call")]
-        [InlineData(InvalidArgument.WithinCallTimeoutNullTimeProvider, "timeProvider")]
-        public async Task CallTimeoutBound_InvalidArgument_ShouldThrowNamingIt(
+        [InlineData(
+            InvalidArgument.BoundExistingReadNullStart,
+            typeof(ArgumentNullException),
+            "start"
+        )]
+        [InlineData(
+            InvalidArgument.BoundExistingReadBlankOperation,
+            typeof(ArgumentException),
+            "operation"
+        )]
+        [InlineData(
+            InvalidArgument.BoundExistingReadNullSlots,
+            typeof(ArgumentNullException),
+            "slots"
+        )]
+        [InlineData(
+            InvalidArgument.BoundExistingReadNullTimeProvider,
+            typeof(ArgumentNullException),
+            "timeProvider"
+        )]
+        [InlineData(
+            InvalidArgument.WithinCallTimeoutNullStart,
+            typeof(ArgumentNullException),
+            "start"
+        )]
+        [InlineData(
+            InvalidArgument.WithinCallTimeoutNullSlots,
+            typeof(ArgumentNullException),
+            "slots"
+        )]
+        [InlineData(
+            InvalidArgument.WithinCallTimeoutNullTimeProvider,
+            typeof(ArgumentNullException),
+            "timeProvider"
+        )]
+        public async Task CallTimeoutBound_InvalidArgument_ShouldThrowNamingItBeforeStart(
             InvalidArgument invalidArgument,
+            Type exceptionType,
             string parameterName
         )
         {
             // Arrange
-            Task<int> call = Task.FromResult(1);
+            int started = 0;
+            Func<Task<int>> start = () =>
+            {
+                started++;
+                return Task.FromResult(1);
+            };
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
             ManualTimeProvider time = new();
             Func<Task> act = invalidArgument switch
             {
-                InvalidArgument.BoundExistingReadNullCall => () =>
-                    AlertRepository.BoundExistingReadAsync<int>(null!, BoundedOperation, time),
+                InvalidArgument.BoundExistingReadNullStart => () =>
+                    AlertRepository.BoundExistingReadAsync<int>(
+                        null!,
+                        BoundedOperation,
+                        slots,
+                        time
+                    ),
                 InvalidArgument.BoundExistingReadBlankOperation => () =>
-                    AlertRepository.BoundExistingReadAsync(call, " ", time),
+                    AlertRepository.BoundExistingReadAsync(start, " ", slots, time),
+                InvalidArgument.BoundExistingReadNullSlots => () =>
+                    AlertRepository.BoundExistingReadAsync(start, BoundedOperation, null!, time),
                 InvalidArgument.BoundExistingReadNullTimeProvider => () =>
-                    AlertRepository.BoundExistingReadAsync(call, BoundedOperation, null!),
-                InvalidArgument.WithinCallTimeoutNullCall => () =>
-                    AlertRepository.WithinCallTimeoutAsync<int>(null!, time),
+                    AlertRepository.BoundExistingReadAsync(start, BoundedOperation, slots, null!),
+                InvalidArgument.WithinCallTimeoutNullStart => () =>
+                    AlertRepository.WithinCallTimeoutAsync<int>(null!, slots, time),
+                InvalidArgument.WithinCallTimeoutNullSlots => () =>
+                    AlertRepository.WithinCallTimeoutAsync(start, null!, time),
                 InvalidArgument.WithinCallTimeoutNullTimeProvider => () =>
-                    AlertRepository.WithinCallTimeoutAsync(call, null!),
+                    AlertRepository.WithinCallTimeoutAsync(start, slots, null!),
                 _ => throw new ArgumentOutOfRangeException(
                     nameof(invalidArgument),
                     invalidArgument,
@@ -726,7 +880,329 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             ArgumentException thrown = await Assert.ThrowsAnyAsync<ArgumentException>(act);
 
             // Assert
-            Assert.Equal(parameterName, thrown.ParamName);
+            Assert.Equal(
+                (exceptionType, parameterName, 0, 0),
+                (thrown.GetType(), thrown.ParamName, started, slots.Outstanding)
+            );
+        }
+
+        // The bound gives up the wait, not the call, so a call whose wait was given up keeps its
+        // slot until it ends. Round after round of attempts, each given up by the budget or by
+        // the caller, starts no call beyond the pool's cap however long the held calls stall:
+        // the first round takes every slot, and every later attempt fails at once, unstarted.
+        [Theory]
+        [InlineData(BoundedMethod.BoundExistingRead, GiveUp.Timeout)]
+        [InlineData(BoundedMethod.BoundExistingRead, GiveUp.Cancellation)]
+        [InlineData(BoundedMethod.WithinCallTimeout, GiveUp.Timeout)]
+        [InlineData(BoundedMethod.WithinCallTimeout, GiveUp.Cancellation)]
+        public async Task CallTimeoutBound_HeldCallsGivenUpRepeatedly_ShouldStartNoCallBeyondCap(
+            BoundedMethod method,
+            GiveUp giveUp
+        )
+        {
+            // Arrange
+            const int Rounds = 3;
+            ManualTimeProvider time = new();
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
+            HeldCalls held = new();
+            List<(CancellationToken Token, Exception? Error)> givenUp = [];
+            List<(bool FailedAtOnce, Exception? Error)> refused = [];
+
+            // Act
+            for (int round = 0; round < Rounds; round++)
+            {
+                using CancellationTokenSource caller = new();
+                List<Task<int>> attempts = [];
+                for (int attempt = 0; attempt < ExistingCallSlots.MaxOutstandingCalls; attempt++)
+                {
+                    attempts.Add(Bound(method, held.Start, slots, time, caller.Token));
+                }
+                List<bool> failedAtOnce = [.. attempts.Select(attempt => attempt.IsCompleted)];
+                if (giveUp == GiveUp.Timeout)
+                {
+                    time.Advance(AlertRepository.CallTimeout);
+                }
+                else
+                {
+                    await caller.CancelAsync();
+                }
+                for (int attempt = 0; attempt < attempts.Count; attempt++)
+                {
+                    Exception? error = await Record.ExceptionAsync(
+                        () => attempts[attempt].WaitAsync(TestBound)
+                    );
+                    if (round == 0)
+                    {
+                        givenUp.Add((caller.Token, error));
+                    }
+                    else
+                    {
+                        refused.Add((failedAtOnce[attempt], error));
+                    }
+                }
+            }
+            int startedWhileHeld = held.Started;
+            int outstandingWhileHeld = slots.Outstanding;
+            held.AnswerAll();
+            int outstandingOnceAnswered = slots.Outstanding;
+            int afterwards = await Bound(method, () => Task.FromResult(7), slots, time, default)
+                .WaitAsync(TestBound);
+
+            // Assert: every given-up call still held its slot, and none was started beyond the
+            // cap; once they ended, every slot was free and the next call started and answered.
+            Assert.Equal(
+                (64, 64, 64, 0, 7, 0),
+                (
+                    ExistingCallSlots.MaxOutstandingCalls,
+                    startedWhileHeld,
+                    outstandingWhileHeld,
+                    outstandingOnceAnswered,
+                    afterwards,
+                    slots.Outstanding
+                )
+            );
+            Assert.Equal(ExistingCallSlots.MaxOutstandingCalls, givenUp.Count);
+            Assert.All(givenUp, wait => AssertGaveUp(method, giveUp, wait.Token, wait.Error));
+            Assert.Equal((Rounds - 1) * ExistingCallSlots.MaxOutstandingCalls, refused.Count);
+            Assert.All(
+                refused,
+                attempt =>
+                {
+                    Assert.True(attempt.FailedAtOnce, "A refused call waited before it failed.");
+                    AssertRefused(method, attempt.Error);
+                }
+            );
+        }
+
+        // A slot frees when its call ends, in whichever state, and only that slot: it admits
+        // exactly one further call, the attempt after that is refused, and the ended call's
+        // outcome reaches its own caller unchanged. Once every call has ended no slot is held.
+        [Theory]
+        [InlineData(BoundedMethod.BoundExistingRead, CallEnd.Answered)]
+        [InlineData(BoundedMethod.BoundExistingRead, CallEnd.Faulted)]
+        [InlineData(BoundedMethod.BoundExistingRead, CallEnd.Cancelled)]
+        [InlineData(BoundedMethod.WithinCallTimeout, CallEnd.Answered)]
+        [InlineData(BoundedMethod.WithinCallTimeout, CallEnd.Faulted)]
+        [InlineData(BoundedMethod.WithinCallTimeout, CallEnd.Cancelled)]
+        public async Task CallTimeoutBound_HeldCallEnds_ShouldFreeExactlyOneSlot(
+            BoundedMethod method,
+            CallEnd end
+        )
+        {
+            // Arrange
+            ManualTimeProvider time = new();
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
+            HeldCalls held = new();
+            List<Task<int>> waits = [];
+            for (int call = 0; call < ExistingCallSlots.MaxOutstandingCalls; call++)
+            {
+                waits.Add(Bound(method, held.Start, slots, time, default));
+            }
+            InvalidOperationException fault = new("The held call's own failure.");
+
+            // Act
+            switch (end)
+            {
+                case CallEnd.Answered:
+                    held.Call(0).SetResult(1);
+                    break;
+                case CallEnd.Faulted:
+                    held.Call(0).SetException(fault);
+                    break;
+                case CallEnd.Cancelled:
+                    held.Call(0).SetCanceled();
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(end), end, null);
+            }
+            int outstandingAfterEnd = slots.Outstanding;
+            waits.Add(Bound(method, held.Start, slots, time, default));
+            Exception? refusal = await Record.ExceptionAsync(
+                () => Bound(method, held.Start, slots, time, default).WaitAsync(TestBound)
+            );
+            int startedWhileHeld = held.Started;
+            int outstandingWhileHeld = slots.Outstanding;
+            Exception? ended = await Record.ExceptionAsync(() => waits[0].WaitAsync(TestBound));
+            held.AnswerAll();
+            int[] answers = await Task.WhenAll(waits.Skip(1)).WaitAsync(TestBound);
+
+            // Assert
+            Assert.Equal(
+                (63, 65, 64, 0),
+                (outstandingAfterEnd, startedWhileHeld, outstandingWhileHeld, slots.Outstanding)
+            );
+            AssertRefused(method, refusal);
+            Assert.All(answers, answer => Assert.Equal(0, answer));
+            switch (end)
+            {
+                case CallEnd.Answered:
+                    Assert.Null(ended);
+                    Assert.Equal(1, await waits[0]);
+                    break;
+                case CallEnd.Faulted:
+                    Assert.Same(fault, ended);
+                    break;
+                default:
+                    Assert.IsType<TaskCanceledException>(ended);
+                    break;
+            }
+        }
+
+        // Callers that race for the slots from many threads at once are admitted one slot each,
+        // so exactly the cap of calls starts and every other attempt is refused at once; once
+        // the started calls answer, no slot is held.
+        [Theory]
+        [InlineData(BoundedMethod.BoundExistingRead)]
+        [InlineData(BoundedMethod.WithinCallTimeout)]
+        public async Task CallTimeoutBound_ConcurrentCallers_ShouldStartExactlyCap(
+            BoundedMethod method
+        )
+        {
+            // Arrange
+            const int Attempts = 8 * ExistingCallSlots.MaxOutstandingCalls;
+            ManualTimeProvider time = new();
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
+            HeldCalls held = new();
+            Task<int>[] attempts = new Task<int>[Attempts];
+
+            // Act
+            Parallel.For(
+                0,
+                Attempts,
+                attempt => attempts[attempt] = Bound(method, held.Start, slots, time, default)
+            );
+            List<Task<int>> refused = [.. attempts.Where(attempt => attempt.IsCompleted)];
+            List<Task<int>> admitted = [.. attempts.Where(attempt => !attempt.IsCompleted)];
+            (int, int) whileHeld = (held.Started, slots.Outstanding);
+            Exception?[] refusals = await Task.WhenAll(
+                    refused.Select(attempt => Record.ExceptionAsync(() => attempt))
+                )
+                .WaitAsync(TestBound);
+            held.AnswerAll();
+            int[] answers = await Task.WhenAll(admitted).WaitAsync(TestBound);
+
+            // Assert
+            Assert.Equal(
+                ((64, 64), 64, Attempts - 64, 0),
+                (whileHeld, admitted.Count, refused.Count, slots.Outstanding)
+            );
+            Assert.All(refusals, refusal => AssertRefused(method, refusal));
+            Assert.All(answers, answer => Assert.Equal(0, answer));
+        }
+
+        // A token cancelled before the bound is called fails it at once, as a cancellation
+        // while waiting does, and the call is never started, so it takes no slot.
+        [Theory]
+        [InlineData(BoundedMethod.BoundExistingRead)]
+        [InlineData(BoundedMethod.WithinCallTimeout)]
+        public async Task CallTimeoutBound_CancelledBeforeCall_ShouldFailWithoutStarting(
+            BoundedMethod method
+        )
+        {
+            // Arrange
+            ManualTimeProvider time = new();
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
+            HeldCalls held = new();
+            using CancellationTokenSource caller = new();
+            await caller.CancelAsync();
+
+            // Act
+            Task<int> bounded = Bound(method, held.Start, slots, time, caller.Token);
+            bool failedAtOnce = bounded.IsCompleted;
+            Exception? error = await Record.ExceptionAsync(() => bounded.WaitAsync(TestBound));
+
+            // Assert
+            Assert.Equal((true, 0, 0), (failedAtOnce, held.Started, slots.Outstanding));
+            AssertGaveUp(method, GiveUp.Cancellation, caller.Token, error);
+        }
+
+        // The two pools are separate: a stalled db-adapter, whose held reads fill one pool,
+        // never refuses a price fetch, and a stalled pricing service never refuses a read. Each
+        // pool's calls go through the bound that production uses for it.
+        [Theory]
+        [InlineData(Pool.DbAdapterReads)]
+        [InlineData(Pool.PriceFetches)]
+        public async Task ExistingCallLimits_OnePoolFull_ShouldStillStartCallsOfTheOther(Pool full)
+        {
+            // Arrange
+            ManualTimeProvider time = new();
+            ExistingCallLimits limits = new();
+            (ExistingCallSlots fullPool, BoundedMethod fullMethod) =
+                full == Pool.DbAdapterReads
+                    ? (limits.DbAdapterReads, BoundedMethod.BoundExistingRead)
+                    : (limits.PriceFetches, BoundedMethod.WithinCallTimeout);
+            (ExistingCallSlots otherPool, BoundedMethod otherMethod) =
+                full == Pool.DbAdapterReads
+                    ? (limits.PriceFetches, BoundedMethod.WithinCallTimeout)
+                    : (limits.DbAdapterReads, BoundedMethod.BoundExistingRead);
+            HeldCalls held = new();
+            for (int call = 0; call < ExistingCallSlots.MaxOutstandingCalls; call++)
+            {
+                _ = Bound(fullMethod, held.Start, fullPool, time, default);
+            }
+
+            // Act
+            Exception? refusal = await Record.ExceptionAsync(
+                () => Bound(fullMethod, held.Start, fullPool, time, default).WaitAsync(TestBound)
+            );
+            int other = await Bound(otherMethod, () => Task.FromResult(7), otherPool, time, default)
+                .WaitAsync(TestBound);
+            int fullOutstanding = fullPool.Outstanding;
+            held.AnswerAll();
+
+            // Assert: the limits hold two pools, and only the full one refused a call.
+            Assert.NotSame(limits.DbAdapterReads, limits.PriceFetches);
+            AssertRefused(fullMethod, refusal);
+            Assert.Equal(
+                (7, 64, 64, 0, 0),
+                (other, held.Started, fullOutstanding, otherPool.Outstanding, fullPool.Outstanding)
+            );
+        }
+
+        // A start that fails before it hands over a task frees the slot it was admitted to at
+        // once: its own exception propagates as thrown, and a start that returns no task fails
+        // as a broken start.
+        [Theory]
+        [InlineData(BoundedMethod.BoundExistingRead, StartFailure.Throws)]
+        [InlineData(BoundedMethod.BoundExistingRead, StartFailure.ReturnsNull)]
+        [InlineData(BoundedMethod.WithinCallTimeout, StartFailure.Throws)]
+        [InlineData(BoundedMethod.WithinCallTimeout, StartFailure.ReturnsNull)]
+        public async Task CallTimeoutBound_StartFails_ShouldReleaseSlotAndPropagate(
+            BoundedMethod method,
+            StartFailure failure
+        )
+        {
+            // Arrange
+            ManualTimeProvider time = new();
+            ExistingCallSlots slots = new ExistingCallLimits().DbAdapterReads;
+            DbException own = new("The start's own failure.");
+            int started = 0;
+            Func<Task<int>> start = () =>
+            {
+                started++;
+                if (failure == StartFailure.Throws)
+                {
+                    throw own;
+                }
+                return null!;
+            };
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(
+                () => Bound(method, start, slots, time, default).WaitAsync(TestBound)
+            );
+
+            // Assert
+            Assert.Equal((1, 0), (started, slots.Outstanding));
+            if (failure == StartFailure.Throws)
+            {
+                Assert.Same(own, error);
+            }
+            else
+            {
+                InvalidOperationException broken = Assert.IsType<InvalidOperationException>(error);
+                Assert.Equal("The call's start returned no task.", broken.Message);
+            }
         }
 
         // A successful reply of each call's response type, as db-adapter sends it. The alert
@@ -1019,21 +1495,158 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             orphan.SetException(control);
         }
 
+        // Bounds a call that is already under way, through a pool of its own and with no
+        // caller token.
         private static Task<int> Bound(BoundedMethod method, Task<int> call, TimeProvider time)
+        {
+            return Bound(
+                method,
+                () => call,
+                new ExistingCallLimits().DbAdapterReads,
+                time,
+                CancellationToken.None
+            );
+        }
+
+        private static Task<int> Bound(
+            BoundedMethod method,
+            Func<Task<int>> start,
+            ExistingCallSlots slots,
+            TimeProvider time,
+            CancellationToken cancellationToken
+        )
         {
             return method switch
             {
                 BoundedMethod.BoundExistingRead => AlertRepository.BoundExistingReadAsync(
-                    call,
+                    start,
                     BoundedOperation,
-                    time
+                    slots,
+                    time,
+                    cancellationToken
                 ),
                 BoundedMethod.WithinCallTimeout => AlertRepository.WithinCallTimeoutAsync(
-                    call,
-                    time
+                    start,
+                    slots,
+                    time,
+                    cancellationToken
                 ),
                 _ => throw new ArgumentOutOfRangeException(nameof(method), method, null),
             };
+        }
+
+        // The failure a bound ends with when it gives up the wait, or refuses a call whose
+        // token was already cancelled: the budget's expiry, or a cancellation carrying the
+        // caller's token; BoundExistingReadAsync wraps either in a DbException naming the
+        // reason.
+        private static void AssertGaveUp(
+            BoundedMethod method,
+            GiveUp giveUp,
+            CancellationToken token,
+            Exception? error
+        )
+        {
+            Exception? cause = error;
+            if (method == BoundedMethod.BoundExistingRead)
+            {
+                DbException wrapped = Assert.IsType<DbException>(error);
+                string reason =
+                    giveUp == GiveUp.Timeout
+                        ? "no reply within 10 s"
+                        : "the caller cancelled before a reply";
+                Assert.Equal(
+                    $"Db Adapter call error in \"{BoundedOperation}\" method: {reason}",
+                    wrapped.Message
+                );
+                cause = wrapped.InnerException;
+            }
+            if (giveUp == GiveUp.Timeout)
+            {
+                Assert.IsType<TimeoutException>(cause);
+            }
+            else
+            {
+                OperationCanceledException cancelled =
+                    Assert.IsAssignableFrom<OperationCanceledException>(cause);
+                Assert.Equal(token, cancelled.CancellationToken);
+            }
+        }
+
+        // The failure of a call refused because every slot of its pool is held: a DbException
+        // that answers 503 like an expired read, or the TimeoutException an expired call ends
+        // with, each naming the cap.
+        private static void AssertRefused(BoundedMethod method, Exception? error)
+        {
+            (Type, string, Type?) expected =
+                method == BoundedMethod.BoundExistingRead
+                    ? (
+                        typeof(DbException),
+                        $"Db Adapter call error in \"{BoundedOperation}\" method: "
+                            + "64 calls already outstanding",
+                        null
+                    )
+                    : (
+                        typeof(TimeoutException),
+                        "The call was not started: 64 calls already outstanding",
+                        null
+                    );
+            Assert.NotNull(error);
+            Assert.Equal(
+                expected,
+                (error.GetType(), error.Message, error.InnerException?.GetType())
+            );
+        }
+
+        // Starts calls that answer only when the test ends them, counting every start, from any
+        // thread; each completes its continuations inline, so a slot is free once its call has
+        // been ended.
+        private sealed class HeldCalls
+        {
+            private readonly Lock _gate = new();
+            private readonly List<TaskCompletionSource<int>> _calls = [];
+
+            public int Started
+            {
+                get
+                {
+                    lock (_gate)
+                    {
+                        return _calls.Count;
+                    }
+                }
+            }
+
+            public Task<int> Start()
+            {
+                TaskCompletionSource<int> call = new();
+                lock (_gate)
+                {
+                    _calls.Add(call);
+                }
+                return call.Task;
+            }
+
+            public TaskCompletionSource<int> Call(int index)
+            {
+                lock (_gate)
+                {
+                    return _calls[index];
+                }
+            }
+
+            // Answers every call still held with 0.
+            public void AnswerAll()
+            {
+                List<TaskCompletionSource<int>> calls;
+                lock (_gate)
+                {
+                    calls = [.. _calls];
+                }
+                foreach (TaskCompletionSource<int> call in calls)
+                {
+                    _ = call.TrySetResult(0);
+                }
+            }
         }
     }
 }

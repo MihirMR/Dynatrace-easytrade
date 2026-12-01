@@ -214,6 +214,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Equal((rounded, expectedValid, rounded), (triggerValue, valid, fromWire));
         }
 
+        // A missing wire value never reads as 0. Without the null check, decimal.Parse would
+        // reject null with an ArgumentNullException instead.
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        public void FromWire_MissingValue_ShouldThrowFormatException(string? text)
+        {
+            // Act and Assert
+            Assert.Throws<FormatException>(() => AlertNumber.FromWire(text));
+        }
+
         // A ninth fractional digit is outside DECIMAL(28, 8) until RoundTriggerValue removes it.
         [Theory]
         [InlineData("1.000000005")]

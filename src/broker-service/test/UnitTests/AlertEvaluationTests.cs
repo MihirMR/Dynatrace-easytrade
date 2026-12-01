@@ -1785,10 +1785,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 }
             }
 
-            public Task<PortfolioInsightsDTO> GetInsightsAsync(Guid accountId)
+            public Task<PortfolioInsightsDTO> GetInsightsAsync(
+                Guid accountId,
+                CancellationToken cancellationToken = default
+            )
             {
                 Interlocked.Increment(ref _insightsReads);
-                return inner.GetInsightsAsync(accountId);
+                return inner.GetInsightsAsync(accountId, cancellationToken);
             }
 
             public async Task<IReadOnlyList<HoldingPosition>> GetHoldingPositionsAsync(
@@ -2095,6 +2098,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         heldReads?.Hold(trades) ?? trades,
                         _prices,
                         metrics,
+                        new ExistingCallLimits(),
                         timeProvider ?? TimeProvider.System,
                         new RecordingLogger<PortfolioInsightsService>()
                     )
@@ -2293,6 +2297,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         _trades,
                         pricing,
                         _metrics,
+                        new ExistingCallLimits(),
                         TimeProvider.System,
                         new RecordingLogger<PortfolioInsightsService>(Logs)
                     );

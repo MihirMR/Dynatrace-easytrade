@@ -83,25 +83,122 @@ var (
 		q(repository.ColAcknowledged) + " = ?" +
 		" WHERE " + q(repository.ColID) + " = ?" +
 		" AND " + q(repository.ColTriggeredAt) + " IS NOT NULL"
+
+	// The budget's counts, of rows in every state; IX_Alerts_AccountId covers the account's count
+	alertCountByAccountSQL = "SELECT COUNT(*) FROM " + q(repository.TableAlerts) +
+		" WHERE " + q(repository.ColAccountID) + " = ?"
+
+	alertCountSQL = "SELECT COUNT(*) FROM " + q(repository.TableAlerts)
+
+	// Create's lock on SQL Server: an exclusive application lock owned by the transaction, which
+	// sp_getapplock reports through its return value
+	alertCreateLockSQLServerSQL = "DECLARE @result int; " +
+		"EXEC @result = sp_getapplock @Resource = ?, @LockMode = ?, @LockOwner = ?, @LockTimeout = ?; " +
+		"SELECT @result"
+
+	// Create's lock on PostgreSQL: an exclusive advisory lock held until the transaction ends
+	alertCreateLockPostgresSQL = "SELECT pg_advisory_xact_lock(?)"
+)
+
+const (
+	// The SQL Server application lock resource and the PostgreSQL advisory lock key that only Create
+	// takes, so creates wait for each other and for nothing else
+	alertCreateLockResource       = "EasyTrade.Alerts.Create"
+	alertCreateLockKey      int64 = 0x416C657274437274 // "AlertCrt" in ASCII
+	// How long sp_getapplock waits before it gives up. The caller's deadline, 10 s from the broker,
+	// cancels the wait sooner on either dialect
+	alertCreateLockTimeout = 10 * time.Second
 )
 
 var _ repository.AlertRepository = (*AlertRepository)(nil)
 
-type AlertRepository struct{ db *gorm.DB }
+type AlertRepository struct {
+	db *gorm.DB
+	// The budget Create enforces, repository.MaxAlertsPerAccount and repository.MaxStoredAlerts;
+	// this package's tests set smaller ones
+	maxPerAccount int64
+	maxStored     int64
+}
 
 // NewAlertRepository returns an AlertRepository on a session of the shared connection. Its
 // statements log through alertLogger, so only the alert statements' own error lines change; the
 // shared gorm.Config and the other repositories' logging stay as they are
 func NewAlertRepository(db *gorm.DB) repository.AlertRepository {
-	return &AlertRepository{db: db.Session(&gorm.Session{NewDB: true, Logger: alertLogger{Interface: db.Logger}})}
+	return &AlertRepository{
+		db:            db.Session(&gorm.Session{NewDB: true, Logger: alertLogger{Interface: db.Logger}}),
+		maxPerAccount: repository.MaxAlertsPerAccount,
+		maxStored:     repository.MaxStoredAlerts,
+	}
 }
 
+// Create takes the create lock, counts and inserts in one transaction. The lock is released when
+// the transaction ends, after its insert is committed, so each create counts every create before it
+// and concurrent creates cannot pass the budget together. Updates, triggers, deletes and lists take
+// no lock; a concurrent delete only lowers the counts
 func (repo *AlertRepository) Create(ctx context.Context, req *pb.CreateAlertRequest) (*pb.AlertMessage, error) {
 	dbAlert := alertCreateFromProto(req, alertNow())
-	if err := repo.db.WithContext(ctx).Create(dbAlert).Error; err != nil {
+	err := repo.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockAlertCreates(tx); err != nil {
+			return err
+		}
+		// The parsed id the INSERT binds, so an id the insert refuses counts no rows here
+		var accountAlerts int64
+		if err := tx.Raw(alertCountByAccountSQL, dbAlert.AccountId).Scan(&accountAlerts).Error; err != nil {
+			return err
+		}
+		if accountAlerts >= repo.maxPerAccount {
+			return repository.ErrAccountAlertBudgetReached
+		}
+		var storedAlerts int64
+		if err := tx.Raw(alertCountSQL).Scan(&storedAlerts).Error; err != nil {
+			return err
+		}
+		if storedAlerts >= repo.maxStored {
+			return repository.ErrAlertStoreBudgetReached
+		}
+		return tx.Create(dbAlert).Error
+	})
+	// Transaction returns the callback's error or the one from Begin or Commit
+	if err != nil {
 		return nil, safeAlertError(err)
 	}
 	return dbAlert.toProto(), nil
+}
+
+// lockAlertCreates takes Create's exclusive lock inside tx. A lock the caller's deadline or
+// cancellation ends the wait for is that context error; a lock sp_getapplock does not grant is a
+// storage failure
+func lockAlertCreates(tx *gorm.DB) error {
+	switch dialect := tx.Dialector.Name(); dialect {
+	case "sqlserver":
+		var result int
+		res := tx.Raw(alertCreateLockSQLServerSQL, alertCreateLockResource, "Exclusive", "Transaction",
+			alertCreateLockTimeout.Milliseconds()).Scan(&result)
+		if res.Error != nil {
+			return res.Error
+		}
+		return sqlServerAppLockError(res.RowsAffected, result)
+	case "postgres":
+		return tx.Exec(alertCreateLockPostgresSQL, alertCreateLockKey).Error
+	default:
+		// Only the two backends' dialects take the lock; a create elsewhere is refused, never unlocked
+		return &alertStorageError{class: "create lock unsupported on dialect " + dialect}
+	}
+}
+
+// sqlServerAppLockError reads sp_getapplock's reply: rows is the number of result rows scanned, 0
+// or 1, and result the return value. 0 and 1 grant the lock; -1 is a timeout, -2 a cancelled
+// request, -3 a deadlock victim and -999 a parameter or other call error. A reply without the
+// result row grants nothing either
+func sqlServerAppLockError(rows int64, result int) error {
+	switch {
+	case rows == 0:
+		return &alertStorageError{class: "sp_getapplock gave no result"}
+	case result < 0:
+		return &alertStorageError{class: fmt.Sprintf("sp_getapplock result %d", result)}
+	default:
+		return nil
+	}
 }
 
 func (repo *AlertRepository) List(ctx context.Context, req *pb.ListAlertsRequest) ([]*pb.AlertMessage, error) {
@@ -243,10 +340,10 @@ const (
 // unnamed, and SQL Server names them CK__Alerts__...
 var alertForeignKeys = []string{"FK_Alerts_Accounts", "FK_Alerts_Instruments"}
 
-// safeAlertError keeps the sentinels callers branch on and replaces any other error with its class:
-// a SQLSTATE (pgx), a SQL Server error number (go-mssqldb), a connection failure or unclassified. A
-// foreign-key violation, an account or instrument id that names no row, also matches
-// ErrAlertReferenceNotFound
+// safeAlertError keeps the sentinels callers branch on, Create's budget refusals included, and
+// replaces any other error with its class: a SQLSTATE (pgx), a SQL Server error number
+// (go-mssqldb), a connection failure or unclassified. A foreign-key violation, an account or
+// instrument id that names no row, also matches ErrAlertReferenceNotFound
 func safeAlertError(err error) error {
 	var (
 		safe   *alertStorageError
@@ -262,6 +359,10 @@ func safeAlertError(err error) error {
 		return safe
 	case errors.Is(err, repository.ErrNotFound):
 		return repository.ErrNotFound
+	case errors.Is(err, repository.ErrAccountAlertBudgetReached):
+		return repository.ErrAccountAlertBudgetReached
+	case errors.Is(err, repository.ErrAlertStoreBudgetReached):
+		return repository.ErrAlertStoreBudgetReached
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		return gorm.ErrRecordNotFound
 	case errors.Is(err, context.Canceled):

@@ -1057,6 +1057,8 @@ func TestAlertStatus_repositoryError_mappedStatus(t *testing.T) {
 		{"statusKept", invalid, codes.InvalidArgument, "id is not a valid UUID"},
 		{"notFound", fmt.Errorf("trigger: %w", repository.ErrNotFound), codes.NotFound, "not found"},
 		{"referenceNotFound", fmt.Errorf("%w: %s", repository.ErrAlertReferenceNotFound, testSecret), codes.NotFound, "account or instrument not found"},
+		{"accountBudgetReached", fmt.Errorf("%w: %s", repository.ErrAccountAlertBudgetReached, testSecret), codes.ResourceExhausted, "account alert budget reached"},
+		{"storeBudgetReached", fmt.Errorf("%w: %s", repository.ErrAlertStoreBudgetReached, testSecret), codes.ResourceExhausted, "alert store budget reached"},
 		{"canceled", fmt.Errorf("query: %w", context.Canceled), codes.Canceled, context.Canceled.Error()},
 		{"deadlineExceeded", fmt.Errorf("query: %w", context.DeadlineExceeded), codes.DeadlineExceeded, context.DeadlineExceeded.Error()},
 		{"storageFailure", errors.New("alert storage failure: SQLSTATE 08006"), codes.Internal, "alert storage failure"},
@@ -1073,8 +1075,8 @@ func TestAlertStatus_repositoryError_mappedStatus(t *testing.T) {
 }
 
 // A storage failure is logged once as an error, with the error the repository returned. Every other
-// outcome, an unknown account or instrument included, is not logged by the handler: the repository's
-// statement log is the one warning for an unknown reference
+// outcome, an unknown account or instrument and a budget refusal included, is not logged by the
+// handler: the repository's statement log is the one warning for an unknown reference
 func TestAlertStatus_repositoryError_loggedOnceAtLevel(t *testing.T) {
 	type logEntry struct {
 		level log.Level
@@ -1090,6 +1092,8 @@ func TestAlertStatus_repositoryError_loggedOnceAtLevel(t *testing.T) {
 	}{
 		{"storageFailure", storageErr, []logEntry{{log.ErrorLevel, "Alert storage call failed", storageErr}}},
 		{"referenceNotFound", referenceErr, nil},
+		{"accountBudgetReached", repository.ErrAccountAlertBudgetReached, nil},
+		{"storeBudgetReached", repository.ErrAlertStoreBudgetReached, nil},
 		{"notFound", repository.ErrNotFound, nil},
 		{"canceled", context.Canceled, nil},
 		{"statusKept", status.Error(codes.NotFound, "not found"), nil},
@@ -1124,5 +1128,30 @@ func TestCreateAlert_unknownReference_notFoundWithoutDetails(t *testing.T) {
 
 	if st := status.Convert(err); st.Code() != codes.NotFound || st.Message() != "account or instrument not found" {
 		t.Errorf("CreateAlert with an unknown reference = %v %q, want NotFound %q", st.Code(), st.Message(), "account or instrument not found")
+	}
+}
+
+// A create the alert budget refuses reaches the caller as ResourceExhausted with the budget's fixed
+// message and no details
+func TestCreateAlert_budgetReached_resourceExhaustedWithoutDetails(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		wantMsg string
+	}{
+		{"account", repository.ErrAccountAlertBudgetReached, "account alert budget reached"},
+		{"store", repository.ErrAlertStoreBudgetReached, "alert store budget reached"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewAlertServer(&fakeAlertRepository{err: fmt.Errorf("%w: %s", tc.err, testSecret)})
+
+			created, err := srv.CreateAlert(t.Context(), createRequest(func(*pb.CreateAlertRequest) {}))
+
+			if st := status.Convert(err); created != nil || st.Code() != codes.ResourceExhausted || st.Message() != tc.wantMsg || len(st.Details()) != 0 {
+				t.Errorf("CreateAlert with %v = (%v, %v %q, %d details), want (nil, ResourceExhausted %q, no details)",
+					tc.err, created, st.Code(), st.Message(), len(st.Details()), tc.wantMsg)
+			}
+		})
 	}
 }

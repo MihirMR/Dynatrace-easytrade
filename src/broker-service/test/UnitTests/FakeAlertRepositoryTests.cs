@@ -1,6 +1,9 @@
 using EasyTrade.BrokerService.Entities.Alerts;
+using EasyTrade.BrokerService.Entities.Alerts.Service;
 using EasyTrade.BrokerService.ExceptionHandling.Exceptions;
+using EasyTrade.BrokerService.Helpers;
 using EasyTrade.BrokerService.Test.Fakes;
+using Grpc.Core;
 
 namespace EasyTrade.BrokerService.Test.UnitTests
 {
@@ -11,6 +14,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
     /// cancelled caller token therefore fails the call the same way, so the evaluator's
     /// cancellation tests exercise the production error path. A hook that completes normally
     /// still lets the call return, and a cancellation the caller did not request is not wrapped.
+    /// Its alert budget refuses a create with the failure the real wrapper reports for
+    /// db-adapter's ResourceExhausted reply.
     /// </summary>
     public class FakeAlertRepositoryTests
     {
@@ -191,6 +196,159 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Same(unrelatedCancellation, error);
         }
 
+        // A full budget refuses the create as db-adapter does through the real wrapper: a
+        // DbException with GrpcHelper's message around the ResourceExhausted reply, counted as a
+        // call, with no row written. The seeded rows are armed, disabled and triggered, and each
+        // counts.
+        [Theory]
+        [InlineData(FullBudget.Account, AlertService.AccountBudgetReachedDetail)]
+        [InlineData(FullBudget.Store, AlertService.StoreBudgetReachedDetail)]
+        public async Task CreateAsync_BudgetReached_ShouldFailAsRealWrapperWithoutWrite(
+            FullBudget budget,
+            string detail
+        )
+        {
+            // Arrange
+            Alert[] seeded = BudgetRows(budget);
+            FakeAlertRepository fake = new();
+            foreach (Alert row in seeded)
+            {
+                fake.Seed(row);
+            }
+            Exception? real = await Record.ExceptionAsync(
+                () =>
+                    GrpcHelper.ExecuteAsync<Alert>(
+                        () =>
+                            throw new RpcException(
+                                new Status(StatusCode.ResourceExhausted, detail)
+                            ),
+                        nameof(FakeAlertRepository.CreateAsync)
+                    )
+            );
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(() => CreateFixedAsync(fake));
+
+            // Assert
+            Assert.Equal(
+                new BudgetRefusal(
+                    real?.GetType(),
+                    real?.Message,
+                    StatusCode.ResourceExhausted,
+                    detail,
+                    seeded.Length,
+                    Calls: 1
+                ),
+                new BudgetRefusal(
+                    error?.GetType(),
+                    error?.Message,
+                    (error?.InnerException as RpcException)?.StatusCode,
+                    (error?.InnerException as RpcException)?.Status.Detail,
+                    fake.All().Count,
+                    fake.CallCount(FakeAlertRepositoryMethod.Create)
+                )
+            );
+        }
+
+        // One below either budget the create is written, and the next one is refused.
+        [Theory]
+        [InlineData(FullBudget.Account, AlertService.AccountBudgetReachedDetail)]
+        [InlineData(FullBudget.Store, AlertService.StoreBudgetReachedDetail)]
+        public async Task CreateAsync_OneBelowBudget_ShouldWriteThenRefuse(
+            FullBudget budget,
+            string detail
+        )
+        {
+            // Arrange
+            Alert[] seeded = BudgetRows(budget)[1..];
+            FakeAlertRepository fake = new();
+            foreach (Alert row in seeded)
+            {
+                fake.Seed(row);
+            }
+
+            // Act
+            Alert created = await CreateFixedAsync(fake);
+            Exception? refused = await Record.ExceptionAsync(() => CreateFixedAsync(fake));
+
+            // Assert
+            Assert.Equal(
+                (seeded.Length + 1, (string?)detail, (Alert?)created),
+                (
+                    fake.All().Count,
+                    ((refused as DbException)?.InnerException as RpcException)?.Status.Detail,
+                    fake.Get(created.Id)
+                )
+            );
+        }
+
+        // Public, not private: xUnit passes it to the public theories.
+        public enum FullBudget
+        {
+            // FixedAccountId already holds AlertService.MaxAlertsPerAccount alerts.
+            Account,
+
+            // The store already holds AlertService.MaxStoredAlerts alerts of other accounts.
+            Store,
+        }
+
+        // The rows that fill a budget, cycling through armed, disabled and triggered. The store's
+        // are spread over other accounts, MaxAlertsPerAccount at most each.
+        private static Alert[] BudgetRows(FullBudget budget)
+        {
+            return budget switch
+            {
+                FullBudget.Account =>
+                [
+                    .. Enumerable
+                        .Range(0, AlertService.MaxAlertsPerAccount)
+                        .Select(index => BudgetRow(FixedAccountId, index)),
+                ],
+                FullBudget.Store =>
+                [
+                    .. Enumerable
+                        .Range(0, AlertService.MaxStoredAlerts)
+                        .Select(index => BudgetRow(StoreAccountId(index), index)),
+                ],
+                _ => throw new ArgumentOutOfRangeException(nameof(budget), budget, null),
+            };
+        }
+
+        // The account the store fill puts its row of this index under.
+        private static Guid StoreAccountId(int index)
+        {
+            return new Guid(
+                FormattableString.Invariant(
+                    $"a4000000-0000-4000-8000-{index / AlertService.MaxAlertsPerAccount:D12}"
+                )
+            );
+        }
+
+        // A row of the account under a fresh id, armed, disabled or triggered by its index.
+        private static Alert BudgetRow(Guid accountId, int index)
+        {
+            Alert row = ArmedAlert() with { AccountId = accountId };
+            return (index % 3) switch
+            {
+                0 => row,
+                1 => row with { Enabled = false },
+                _ => row with { TriggeredAt = TriggeredTime, TriggerValue = ObservedValue },
+            };
+        }
+
+        // A create on the fixed account and instrument, bounded so a hung call fails the test.
+        private static Task<Alert> CreateFixedAsync(FakeAlertRepository fake)
+        {
+            return fake.CreateAsync(
+                    FixedAccountId,
+                    AlertType.TARGET_PRICE,
+                    FixedInstrumentId,
+                    AlertDirection.ABOVE,
+                    ObservedValue
+                )
+                .WaitAsync(WaitBound);
+        }
+
         private static Alert ArmedAlert()
         {
             return new Alert(
@@ -261,6 +419,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
         // The failure a call reported, the exception it wraps and the token that one carries.
         private sealed record CallFailure(Type? Type, Exception? Inner, CancellationToken? Token);
+
+        // A refused create's failure, the status it wraps, the rows stored after it and the
+        // create calls counted.
+        private sealed record BudgetRefusal(
+            Type? Failure,
+            string? Message,
+            StatusCode? Code,
+            string? Detail,
+            int Rows,
+            int Calls
+        );
 
         // The failure a trigger reported, the row it left and the trigger calls recorded.
         private sealed record TriggerAftermath(

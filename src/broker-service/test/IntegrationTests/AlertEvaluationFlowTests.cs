@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using EasyTrade.BrokerService.Entities.Alerts;
 using EasyTrade.BrokerService.Entities.Alerts.Service;
 using EasyTrade.BrokerService.Entities.Balances;
 using EasyTrade.BrokerService.Entities.Instruments;
@@ -38,6 +39,9 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         private const decimal UncrossedClose = 90m;
         private const decimal CrossedClose = 110m;
         private const decimal CrossedPnlPercent = 10m;
+
+        // Higher than every close these tests set, so an ABOVE alert at it never triggers.
+        private const decimal UnreachedThreshold = 1000m;
 
         private static readonly DateTimeOffset T0 = new(2025, 6, 2, 9, 0, 0, TimeSpan.Zero);
 
@@ -199,6 +203,62 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 await scopeB.DisposeAsync();
                 await scopeA.DisposeAsync();
             }
+        }
+
+        // One account holds its full budget of armed alerts, none of them crossed. Another
+        // account's create reads no list, since db-adapter applies the budget at the insert. The
+        // cycle still reads the armed set across all accounts in one list and triggers the other
+        // account's crossed alert once.
+        [Fact]
+        public async Task EvaluationFlow_AccountAtAlertBudget_ShouldTriggerOtherAccount()
+        {
+            // Arrange: the full account's alerts wait for a price above every candle.
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            host.Flag.SetEnabled(true);
+            FlowFixture full = SeedHeldInstrument(host);
+            FlowFixture other = SeedHeldInstrument(host);
+            for (int index = 0; index < AlertService.MaxAlertsPerAccount; index++)
+            {
+                host.Alerts.Seed(
+                    new Alert(
+                        Id: Guid.NewGuid(),
+                        AccountId: full.AccountId,
+                        InstrumentId: full.InstrumentId,
+                        Type: AlertType.TARGET_PRICE,
+                        Direction: AlertDirection.ABOVE,
+                        Threshold: UnreachedThreshold,
+                        Enabled: true,
+                        ArmingRevision: 1,
+                        TriggeredAt: null,
+                        TriggerValue: null,
+                        Acknowledged: false,
+                        CreatedAt: T0
+                    )
+                );
+            }
+            Guid alertId = await CreateAlertAsync(host, other, TargetPrice, TargetPriceThreshold);
+            int createListCalls = host.Alerts.ListCallCount;
+            AddCandles(host, full, T0.AddMinutes(1), CrossedClose);
+            AddCandles(host, other, T0.AddMinutes(1), CrossedClose);
+            host.Alerts.ResetCalls();
+
+            // Act
+            AlertEvaluationResult result = await host.RunCycleAsync();
+
+            // Assert
+            Assert.Equal(0, createListCalls);
+            Assert.Equal(
+                Completed(alertCount: AlertService.MaxAlertsPerAccount + 1, triggered: 1),
+                Summarize(result)
+            );
+            Assert.Equal([new AlertListCall(null, true, false, false)], host.Alerts.ListCalls);
+            AssertSingleNotification(
+                await GetNotificationsAsync(host, other),
+                alertId,
+                armingRevision: 1,
+                CrossedClose
+            );
+            AssertTriggerWrites(host, alertId, "rev 1 True");
         }
 
         private static FlowFixture SeedHeldInstrument(BrokerTestHost host)

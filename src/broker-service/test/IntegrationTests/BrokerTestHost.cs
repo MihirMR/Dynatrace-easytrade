@@ -1304,6 +1304,9 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             services.AddTransient<IAlertEvaluationService, AlertEvaluationService>();
             // As the composition root registers it; ConfigureServices may swap in a test clock.
             services.TryAddSingleton(TimeProvider.System);
+            // One per host, as the composition root registers it, so slots a test leaves held
+            // end with its host; ConfigureServices may swap in limits of its own.
+            services.TryAddSingleton<ExistingCallLimits>();
             services.TryAddEnumerable(
                 ServiceDescriptor.Singleton<
                     MatcherPolicy,
