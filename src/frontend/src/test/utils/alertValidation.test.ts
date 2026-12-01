@@ -1,9 +1,11 @@
 import "@testing-library/jest-dom/vitest"
 import {
+    containBidiText,
     findInstrumentName,
     formatAlertNumber,
     isAlertDirection,
     isAlertType,
+    isolateText,
     normalizeThresholdText,
     parseAlertInput,
     validateAlertInput,
@@ -517,6 +519,80 @@ describe("alertValidation", () => {
                     findInstrumentName(catalog, instrumentId)
                 )
             ).toStrictEqual(expected)
+        }
+    )
+
+    // FSI U+2068, PDI U+2069, LRI U+2066, RLI U+2067, RLO U+202E.
+    it.each<{ scenario: string; text: string; expected: string }>([
+        { scenario: "plain name", text: "EasyTravel", expected: "EasyTravel" },
+        {
+            scenario: "override",
+            text: "Acme \u202eCorp",
+            expected: "Acme \u202eCorp",
+        },
+        {
+            scenario: "right-to-left letters",
+            text: "\u05d0\u05d1 Corp",
+            expected: "\u05d0\u05d1 Corp",
+        },
+        {
+            scenario: "closed isolate",
+            text: "Acme \u2066Corp\u2069",
+            expected: "Acme \u2066Corp\u2069",
+        },
+        {
+            scenario: "stray PDI before an override",
+            text: "Acme\u2069 \u202eCorp",
+            expected: "\u2068Acme\u2069 \u202eCorp",
+        },
+        {
+            scenario: "unclosed initiators",
+            text: "\u2067Acme \u2066Corp",
+            expected: "\u2067Acme \u2066Corp\u2069\u2069",
+        },
+        {
+            scenario: "stray PDI then an unclosed initiator",
+            text: "Acme\u2069\u2068Corp",
+            expected: "\u2068Acme\u2069\u2068Corp\u2069",
+        },
+        {
+            scenario: "paragraph separators",
+            text: "A\nB\rC\u001cD\u001dE\u001eF\u0085G\u2029\u202eH",
+            expected: "A B C D E F G \u202eH",
+        },
+    ])(
+        "containBidiText_text_cannotEndEnclosingIsolate ($scenario)",
+        ({ text, expected }) => {
+            expect(containBidiText(text)).toBe(expected)
+        }
+    )
+
+    it.each<{ scenario: string; text: string; expected: string }>([
+        {
+            scenario: "plain name",
+            text: "EasyTravel",
+            expected: "\u2068EasyTravel\u2069",
+        },
+        {
+            scenario: "override",
+            text: "Acme \u202eCorp",
+            expected: "\u2068Acme \u202eCorp\u2069",
+        },
+        {
+            scenario: "stray PDI",
+            text: "Acme\u2069 \u202eCorp",
+            expected: "\u2068\u2068Acme\u2069 \u202eCorp\u2069",
+        },
+        {
+            scenario: "paragraph separator",
+            text: "Acme\u2029\u202eCorp",
+            expected: "\u2068Acme \u202eCorp\u2069",
+        },
+        { scenario: "empty", text: "", expected: "\u2068\u2069" },
+    ])(
+        "isolateText_text_wrapsContainedTextInFirstStrongIsolate ($scenario)",
+        ({ text, expected }) => {
+            expect(isolateText(text)).toBe(expected)
         }
     )
 })

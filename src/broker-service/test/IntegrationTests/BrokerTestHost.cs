@@ -26,12 +26,14 @@ using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers.FeatureFlagService;
 using EasyTrade.BrokerService.Test.Fakes;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using OpenFeature;
 using OpenFeature.Providers.Memory;
 
@@ -1306,6 +1308,12 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 ServiceDescriptor.Singleton<
                     MatcherPolicy,
                     AlertController.NotificationsMatcherPolicy
+                >()
+            );
+            services.TryAddEnumerable(
+                ServiceDescriptor.Transient<
+                    IConfigureOptions<MvcOptions>,
+                    AlertController.AlertBodyInputFormatterSetup
                 >()
             );
         }

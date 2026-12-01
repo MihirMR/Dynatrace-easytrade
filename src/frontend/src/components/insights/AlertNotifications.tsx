@@ -1,6 +1,7 @@
 import type { Alert, AlertDirection, AlertType } from "../../api/alerts/types"
 import type { Instrument } from "../../api/instrument/types"
 import {
+    containBidiText,
     findInstrumentName,
     formatAlertNumber,
 } from "../../utils/alertValidation"
@@ -63,7 +64,12 @@ export function AlertNotifications({
                                 without an error. */}
                             <div>
                                 <span id={textId}>
-                                    <strong>{name}</strong>{" "}
+                                    {/* Isolated, as in the alert list rows. */}
+                                    <strong>
+                                        <bdi className="insights-instrument-name">
+                                            {containBidiText(name)}
+                                        </bdi>
+                                    </strong>{" "}
                                     {TYPE_LABELS[n.type]}{" "}
                                     {DIRECTION_LABELS[n.direction]}{" "}
                                     {formatAlertNumber(n.threshold)}{" "}

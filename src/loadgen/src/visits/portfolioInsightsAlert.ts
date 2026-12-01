@@ -103,7 +103,8 @@ export class PortfolioInsightsAlertVisit implements IVisit {
         logger.info(`Logging in as user [${this.user.username}]`)
         await loginWithoutLoggingPassword(boundedActions, this.user, this.url)
 
-        // Logged in from here on, so the session is closed whatever happens.
+        // The login succeeded, so from here on logout and the Dynatrace
+        // session end are always attempted whatever happens; either can fail.
         // The visit then fails with the first error, or when its own alert
         // did not end clean: the worker counts only a normal return as success.
         let failure: { error: unknown } | undefined

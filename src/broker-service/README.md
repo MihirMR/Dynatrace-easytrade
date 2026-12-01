@@ -85,16 +85,21 @@ budget has passed rather than holding the request.
 | Method and path | Request | Success | Errors |
 | --- | --- | --- | --- |
 | `GET /v1/portfolio/insights/{accountId}` | none | 200 insights body | 404 unknown account; 503 pricing unavailable |
-| `POST /v1/alerts` | `{accountId, type, instrumentId, direction, threshold}` | 201 alert: `enabled: true`, `armingRevision: 1`, `triggeredAt` and `triggerValue` null, `acknowledged: false`; no `Location` header | 400 binding (malformed JSON; quoted, exponent or out-of-domain `threshold`); 400 missing field, inexact `type` or `direction`, `TARGET_PRICE` threshold ≤ 0, or `PROFIT_LOSS` for an instrument the account does not hold with quantity > 0; 404 unknown account or instrument |
+| `POST /v1/alerts` | `{accountId, type, instrumentId, direction, threshold}` | 201 alert: `enabled: true`, `armingRevision: 1`, `triggeredAt` and `triggerValue` null, `acknowledged: false`; no `Location` header | 400 binding (malformed JSON; quoted, exponent or out-of-domain `threshold`; a repeated member name; a body over 16384 bytes); 400 missing field, inexact `type` or `direction`, `TARGET_PRICE` threshold ≤ 0, or `PROFIT_LOSS` for an instrument the account does not hold with quantity > 0; 404 unknown account or instrument |
 | `GET /v1/alerts?accountId=` | none | 200 `{"results": [...]}`, `createdAt` descending, then `id` descending; `{"results": []}` when none | 400 missing or non-GUID `accountId`; 404 unknown account |
-| `PATCH /v1/alerts/{id}` | `{"enabled": bool}` | 200 with the alert exactly as this request wrote it: db-adapter reads it back inside the update's transaction while the row lock is held, so a racing PATCH, trigger or delete waits for the commit, and the reply never shows another PATCH's revision or a later trigger. `true` re-arms whatever the previous state: `enabled: true`, `triggeredAt` and `triggerValue` null, `acknowledged: false`, and `armingRevision + 1`. `false` sets only `enabled: false` and keeps trigger data, so a disabled triggered alert stays in the notification list | 400 missing or null `enabled`; 404 unknown alert |
+| `PATCH /v1/alerts/{id}` | `{"enabled": bool}` | 200 with the alert exactly as this request wrote it: db-adapter reads it back inside the update's transaction while the row lock is held, so a racing PATCH, trigger or delete waits for the commit, and the reply never shows another PATCH's revision or a later trigger. `true` re-arms whatever the previous state: `enabled: true`, `triggeredAt` and `triggerValue` null, `acknowledged: false`, and `armingRevision + 1`. `false` sets only `enabled: false` and keeps trigger data, so a disabled triggered alert stays in the notification list | 400 binding (malformed JSON; non-boolean `enabled`; a repeated member name; a body over 16384 bytes); 400 missing or null `enabled`; 404 unknown alert |
 | `DELETE /v1/alerts/{id}` | none | 204; removes the alert and its notification | 404 unknown alert |
 | `GET /v1/alerts/notifications?accountId=&unacknowledged=true` | none | 200 `{"results": [...]}`: alerts whose current arming triggered, `triggeredAt` descending. `unacknowledged=true` keeps only unacknowledged ones; absent or `false` returns all | 400 missing or non-GUID `accountId`, or non-boolean `unacknowledged`; 404 unknown account |
 | `POST /v1/alerts/{id}/acknowledge` | none | 204. Acknowledges the notification of the current arming; a no-op, still 204, when it has not triggered | 404 unknown alert |
 
 - Rule violations return the existing `ErrorResponse` `{"statusCode": n, "message": "..."}`.
   A body or query that cannot bind returns ASP.NET Core's automatic 400 problem response.
-  The 403 body is exactly `{"error":"feature_disabled"}`.
+  In the two alert bodies a member name counts as repeated when one JSON object, at any depth,
+  holds it twice in any letter case, compared after unescaping (`"t\u0079pe"` repeats `type`);
+  that holds for members the Request column does not list too, although they are otherwise
+  ignored. A chunked body's 16384-byte budget includes its chunk framing. An over-budget body
+  is refused unread, so an HTTP/1.x response to it carries `Connection: close`. The 403 body is
+  exactly `{"error":"feature_disabled"}`.
 - An exception no status maps answers `500` with exactly
   `{"statusCode":500,"message":"Internal server error"}` in every environment, so neither its
   message nor its stack reaches the client, the Development image's developer exception page

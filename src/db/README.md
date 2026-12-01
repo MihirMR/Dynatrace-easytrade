@@ -179,17 +179,11 @@ later, into a database that was initialised before the script existed.
 
 ### Compose
 
-Neither Compose file declares a named database volume. For a fresh database, from the
-repository root (on PostgreSQL, run the full sequence further below instead, which also
-removes a data volume left behind by a recreated `db` container):
-
-```sh
-# Rebuild the db image from the current scripts before anything is deleted; each step runs
-# only once the one before it has succeeded
-make build services=db &&
-  make clean &&          # down --remove-orphans --volumes --rmi local
-  make start
-```
+Neither Compose file declares a named database volume. For a fresh database, run the
+sequence below from the repository root, on either dialect: `make build services=db`, a
+check that the image ships the `Alerts` script, `make clean`
+(`down --remove-orphans --volumes --rmi local`), then `make start`, each only once the step
+before it has succeeded.
 
 `make clean` removes the stack's containers and their volumes, anonymous ones included, so
 `make start` initialises an empty database. **This deletes all of the stack's data**, with
@@ -199,10 +193,25 @@ name built any other way, for example with `docker build` or under another Compo
 name, survives. `make start` runs `up` without `--build`, which reuses an image that is
 already present, so an image built before a script existed would initialise the new
 database without that table. When `make clean` removes the image the build has just made,
-`make start` builds it again from the same scripts. The build runs before anything is
-deleted, and `&&` runs `make clean` only once `make build services=db` has succeeded: a
-failed build deletes nothing and leaves the old image and data in place. `make start` runs
-only once `make clean` has succeeded.
+`make start` builds it again from the same scripts. The build and the check run before
+anything is deleted: a failed build or check deletes nothing and leaves the old image and
+data in place. `make start` runs only once `make clean` has succeeded.
+
+Every step must act on one stack. The Makefile takes `DOCKER_COMPOSE_CMD` and
+`COMPOSE_DEV_FILE` from the environment when they are set, and `COMPOSE_PROJECT_NAME` or a
+`docker context use` in another shell changes what a bare `docker compose` addresses, so a
+plain `make clean` can remove a project nothing inspected. The sequence therefore sets its
+target once, at the top: it exports the current Docker context as `DOCKER_CONTEXT`, so every
+`docker` and `make` call addresses one engine, and sets the Compose file `FILE` and the
+project `NAME` (empty means the name Compose gives this checkout; set it for a stack started
+with `-p`). Before it builds or deletes anything, it stops with `FAIL` unless
+`docker compose ls -a` lists `NAME` with `ConfigFiles` equal to `cfg`, this checkout's
+`FILE` alone; before it deletes anything, also unless the `db` container that `ps` returns
+carries the `com.docker.compose.project` label `NAME`. Every step runs through `dc`
+(`docker compose -p "$NAME" -f "$FILE"`) or `mk`
+(`make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"`, whose
+command-line values override the environment). Before `make clean` it prints the project,
+the context, the `db` container and the extra volume it is about to remove.
 
 Once the PostgreSQL `db` container has been recreated, the volume Compose carried over (see
 [above](#why-existing-databases-are-not-upgraded-automatically)) is mounted by name, and
@@ -216,57 +225,88 @@ that volume, and only if it is the anonymous volume the image's `VOLUME` created
 labels such a volume `com.docker.volume.anonymous`. A named or external volume that an
 override file mounts there is never removed by the `docker volume rm` step; `down --volumes`
 removes a named volume the Compose files declare and keeps an external one on purpose.
-This sequence replaces the one above and is safe on both dialects:
+The sequence, safe on both dialects:
 
 ```sh
-# Rebuild the db image first; nothing is deleted unless the rebuild succeeds
-if make build services=db; then
-  # Before teardown: the volume at /var/lib/postgresql/data of the one db container
-  cid=$(docker compose -f compose.dev.yaml ps -aq db)
+# From the repository root, with the stack's DB_TYPE and DB_URL (shell or .env); needs jq
+(
+  # 0. One target for every step: this Docker engine, this Compose file, this project
+  ctx=$(docker context show) || { echo "FAIL: no Docker context; nothing was deleted"; exit 1; }
+  export DOCKER_CONTEXT="$ctx"   # a `docker context use` elsewhere cannot move a later step
+  FILE=compose.dev.yaml          # the file make uses; the stack must have been started from it
+  NAME=                          # the stack's project; empty: the name Compose gives this checkout
+  [ -n "$NAME" ] || NAME=$(docker compose -f "$FILE" config --format json | jq -re .name) ||
+    { echo "FAIL: Compose did not resolve the project name; nothing was deleted"; exit 1; }
+  cfg=$PWD/$FILE                 # the ConfigFiles `docker compose ls` must show for NAME
+  dc() { docker compose -p "$NAME" -f "$FILE" "$@"; }
+  mk() { make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE" "$@"; }
+  # NAME must exist on this engine, started from exactly cfg: this checkout's FILE alone
+  docker compose ls -a --format json |
+    jq -e --arg n "$NAME" --arg f "$cfg" 'any(.[]; .Name == $n and .ConfigFiles == $f)' > /dev/null ||
+    { echo "FAIL: no project $NAME on context $ctx started from exactly $cfg; nothing was deleted"; exit 1; }
+  echo "Target: project $NAME, files $cfg, Docker context $ctx"
+  # 1. Rebuild the db image from this checkout's scripts
+  mk build services=db || { echo "FAIL: db image build failed; nothing was deleted"; exit 1; }
+  # 2. The image Compose will run must ship its dialect's Alerts script
+  img=$(dc config --format json | jq -re '.services.db.image') ||
+    { echo "FAIL: Compose did not resolve the db image; nothing was deleted"; exit 1; }
+  dialect=$(dc config --format json | jq -re '.services."db-adapter".environment.DB_TYPE') ||
+    { echo "FAIL: Compose did not resolve DB_TYPE; nothing was deleted"; exit 1; }
+  case $dialect in
+    mssql) script=/my-app/sql-alerts.sql ;;
+    postgres) script=/docker-entrypoint-initdb.d/13-alerts.sql ;;
+    *) echo "FAIL: unknown DB_TYPE '$dialect'; nothing was deleted"; exit 1 ;;
+  esac
+  docker run --rm --entrypoint ls "$img" "$script" ||
+    { echo "FAIL: $img does not ship $script; nothing was deleted"; exit 1; }
+  # 3. The one db container must belong to NAME; record its PostgreSQL data volume
+  #    (MSSQL mounts none; no db container, no volume)
+  id=$(dc ps -aq db) || { echo "FAIL: cannot list the db container; nothing was deleted"; exit 1; }
   vol=
-  if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
-    vol=$(docker inspect --format \
-      '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
-      "$cid")
+  if [ -n "$id" ]; then
+    [ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$id")" = "$NAME" ] ||
+      { echo "FAIL: $id is not the one db container of $NAME; nothing was deleted"; exit 1; }
+    vol=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
+      "$id") || { echo "FAIL: cannot inspect the db container; nothing was deleted"; exit 1; }
   fi
-  # Keep vol only if it is the anonymous volume the image created, never a named or external one
+  # Keep vol only if it is the image's anonymous volume, never a named or external one
   if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
       --filter "name=$vol")" != "$vol" ]; then
     vol=
   fi
-  echo "db volume to remove: ${vol:-none}"
-  # Start only after a successful clean
-  if make clean; then
-    if [ -n "$vol" ]; then
-      docker volume rm "$vol"   # "no such volume" means make clean already removed it
-    fi
-    make start
-  else
-    echo "make clean failed; not starting" >&2
+  # 4. Only now delete: NAME's containers and volumes (a db image it built may go too;
+  #    make start then rebuilds it from the same scripts), then vol
+  echo "Deleting project $NAME on context $ctx (db container ${id:-none}); extra db volume: ${vol:-none}"
+  mk clean || { echo "FAIL: make clean failed; not starting"; exit 1; }
+  if [ -n "$vol" ] && docker volume inspect "$vol" > /dev/null 2>&1; then
+    docker volume rm "$vol" || { echo "FAIL: $vol still holds the old data; not starting"; exit 1; }
   fi
-else
-  echo "db image build failed; nothing was deleted" >&2
-fi
+  # 5. Start on an empty database, initialised by the checked image
+  mk start
+)
 ```
 
-- If the volume cannot be attributed (no `db` container, more than one, no volume at the
-  data directory, or a volume there without the `com.docker.volume.anonymous` label), `vol`
-  stays empty and no volume is removed. Leave the other volumes alone: the new database
-  still starts on a new, empty volume.
+- If the volume cannot be attributed (no `db` container, no volume at the data directory, or
+  a volume there without the `com.docker.volume.anonymous` label), `vol` stays empty and no
+  volume is removed. Leave the other volumes alone: the new database still starts on a new,
+  empty volume. More than one `db` container, or one without the project's label, stops the
+  sequence with `FAIL` before anything is deleted.
 - The MSSQL `db` container mounts no volume, so `vol` stays empty and nothing is removed.
-- `ps` must see the same Compose files and project as the stack. `make` uses
-  `compose.dev.yaml` under its default project name; for a stack started with override
-  files or `-p`, pass the same options to `ps` and run `build db`, then
-  `down --remove-orphans --volumes`, then `up -d`, with them in place of the `make`
-  targets, each only once the step before it has succeeded.
+- For a stack started with override files, or from another checkout, the `mk` steps cannot
+  carry its file list: use explicit `docker compose` commands with the same `-p "$NAME"` and
+  `-f` list, in the order the stack was started with, in every step. In the sequence, give
+  `dc` that list (`docker compose -p "$NAME" -f compose.dev.yaml -f <override>`), set `cfg`
+  to the files' absolute paths joined by commas in the same order, as `docker compose ls`
+  prints them, and run `dc build db`, `dc down --remove-orphans --volumes --rmi local` and
+  `dc up --detach --remove-orphans` in place of `mk build services=db`, `mk clean` and
+  `mk start`. For another checkout, list that checkout's files.
 
-With the runtime `compose.yaml`, run the same sequence with `-f compose.yaml` in the `ps`
-command, `docker compose -f compose.yaml pull db` in place of the build,
-`docker compose -f compose.yaml down --volumes` in place of `make clean` and
-`docker compose -f compose.yaml up -d` in place of `make start`, with a `TAG` whose
-`db-${DB_TYPE}` image contains the script. This deletes that stack's data too. The `pull`
-is required because `up` does not pull an image that is already present locally, and it
-runs first, so a failed pull deletes nothing and leaves the old image and data in place.
+With the runtime `compose.yaml`, run the same sequence with `FILE=compose.yaml`, `dc pull db`
+in place of `mk build services=db`, `dc down --volumes` in place of `mk clean` and
+`dc up -d` in place of `mk start`, with a `TAG` whose `db-${DB_TYPE}` image contains the
+script. This deletes that stack's data too. The `pull` is required because `up` does not
+pull an image that is already present locally, and it runs first, so a failed pull deletes
+nothing and leaves the old image and data in place.
 
 ### Helm
 
@@ -281,14 +321,35 @@ the default names; name overrides, a release name containing the subchart name a
 truncation change it, so look it up first. Do not reinstall with `make k8s-install`: it
 installs `HELM_RELEASE` into `HELM_NAMESPACE` (both `easytrade` unless set on the `make`
 command line or in the environment) from the chart defaults and passes none of your values.
-From the repository root, set the release, its namespace and the database's label, and list
-the release's StatefulSets with their `app.kubernetes.io/name` label in the last column:
+From the repository root, set the kube context of the release's cluster, the release, its
+namespace and the database's label. Every command below names that context, helm with
+`--kube-context` and kubectl with `--context`, so both act on one cluster whatever
+`HELM_KUBECONTEXT` or the current context say. Helm also reads the `HELM_KUBE*` variables, such
+as `HELM_KUBEAPISERVER` and `HELM_KUBETOKEN`, and applies them over the context's own server
+and credentials, while kubectl reads none of them, so the block removes every `HELM_KUBE*`
+variable from the shell and both clients take the server and credentials from the same
+kubeconfig context; keep `KUBECONFIG` unchanged in that shell, which must be bash. The block
+sets `verified` and lists the release's StatefulSets with their `app.kubernetes.io/name` label
+in the last column only when no `HELM_KUBE*` variable is left, `ctx` is exactly one of the
+kubeconfig's contexts, its cluster answers within 20 s and `helm status` finds the release
+there:
 
-```sh
+```bash
+ctx=my-cluster       # the release's kube context, exactly as `kubectl config get-contexts -o name` lists it
 release=easytrade    # your release name
 namespace=easytrade  # its namespace
 app=db-mssql         # the database's app.kubernetes.io/name label: db-mssql or db-postgres by default
-kubectl get statefulset -n "$namespace" -l "app.kubernetes.io/instance=$release" -L app.kubernetes.io/name
+verified=
+unset "${!HELM_KUBE@}"   # Helm's connection overrides; a readonly one stays and stops below
+if [ -z "${!HELM_KUBE*}" ] && [ -n "$ctx" ] &&
+  kubectl config get-contexts -o name | grep -xF -- "$ctx" > /dev/null &&
+  kubectl --context "$ctx" --request-timeout 20s version > /dev/null &&
+  helm --kube-context "$ctx" status "$release" -n "$namespace" > /dev/null; then
+  verified="$ctx/$namespace/$release"
+  kubectl --context "$ctx" get statefulset -n "$namespace" -l "app.kubernetes.io/instance=$release" -L app.kubernetes.io/name
+else
+  echo "stopped: a HELM_KUBE* variable is still set, $ctx is not a kubeconfig context, its cluster did not answer, or it has no release $release in $namespace" >&2
+fi
 ```
 
 The label is the subchart's name unless that subchart sets `nameOverride`; it is then the
@@ -298,30 +359,35 @@ Then, in the same shell, identify the StatefulSet, the claim its pod mounts and 
 own values:
 
 ```sh
-sts=$(kubectl get statefulset -n "$namespace" \
+sts=$(kubectl --context "$ctx" get statefulset -n "$namespace" \
   -l "app.kubernetes.io/instance=$release,app.kubernetes.io/name=$app" \
   -o jsonpath='{.items[*].metadata.name}')
-pvc=$(kubectl get pod "$sts-0" -n "$namespace" \
+pvc=$(kubectl --context "$ctx" get pod "$sts-0" -n "$namespace" \
   -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
 values=$(mktemp)   # new private file (mode 600) outside the checkout
-helm get values "$release" -n "$namespace" -o yaml > "$values"
-printf 'statefulset: %s\nclaim: %s\nvalues: %s\n' "$sts" "$pvc" "$values"
+helm --kube-context "$ctx" get values "$release" -n "$namespace" -o yaml > "$values"
+printf 'context: %s\nstatefulset: %s\nclaim: %s\nvalues: %s\n' "$ctx" "$sts" "$pvc" "$values"
 ```
 
 The values file keeps the release's dialect, persistence and image settings, so the
 reinstall keeps them. It holds every value you set, passwords such as
 `global.database.password` included, so delete it when you are done. The block below runs
-nothing destructive unless the lookup found exactly one StatefulSet and one claim and the
-values file is not empty. In the same shell:
+nothing destructive unless no `HELM_KUBE*` variable has been set since the first block,
+`verified` still names `ctx`, `namespace` and `release`, the lookup found exactly one
+StatefulSet and one claim, that claim exists in `ctx`, and the values file is not empty. The
+`HELM_KUBE*` check keeps helm's uninstall and reinstall in the cluster where kubectl deletes
+the claim. In the same shell:
 
-```sh
-if [ "$(echo "$sts" | wc -w)" -eq 1 ] && [ "$(echo "$pvc" | wc -w)" -eq 1 ] && [ -s "$values" ]; then
-  helm uninstall "$release" -n "$namespace" &&
-    kubectl delete pvc "$pvc" -n "$namespace" &&   # destroys the data
-    helm upgrade --install "$release" ./helm/easytrade -n "$namespace" -f "$values" &&
+```bash
+if [ -z "${!HELM_KUBE*}" ] && [ -n "$verified" ] && [ "$verified" = "$ctx/$namespace/$release" ] &&
+  [ "$(echo "$sts" | wc -w)" -eq 1 ] && [ "$(echo "$pvc" | wc -w)" -eq 1 ] && [ -s "$values" ] &&
+  kubectl --context "$ctx" get pvc "$pvc" -n "$namespace" > /dev/null; then
+  helm --kube-context "$ctx" uninstall "$release" -n "$namespace" &&
+    kubectl --context "$ctx" delete pvc "$pvc" -n "$namespace" &&   # destroys the data
+    helm --kube-context "$ctx" upgrade --install "$release" ./helm/easytrade -n "$namespace" -f "$values" &&
     rm -f "$values"
 else
-  echo "stopped: expected one StatefulSet, one claim and a non-empty $values" >&2
+  echo "stopped: expected no HELM_KUBE* variable, a verified context, one StatefulSet, one existing claim and a non-empty $values" >&2
 fi
 ```
 
@@ -341,10 +407,10 @@ and applies the script inside a running pod.
 Back up the database first (for example with `pg_dump`, or `BACKUP DATABASE` through
 `sqlcmd`), then apply the dialect's script once by hand:
 
-| Dialect    | Command                                                                  |
-| ---------- | ------------------------------------------------------------------------ |
-| PostgreSQL | `psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f 13-alerts.sql` |
-| MSSQL      | `sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -b -I -i sql-alerts.sql`    |
+| Dialect    | Command                                                                           |
+| ---------- | --------------------------------------------------------------------------------- |
+| PostgreSQL | `psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f 13-alerts.sql`          |
+| MSSQL      | `SQLCMDPASSWORD="$SA_PASSWORD" sqlcmd -S localhost -U sa -b -I -i sql-alerts.sql` |
 
 `POSTGRES_DB` is the database the PostgreSQL container was configured with: `DB_NAME` in
 Compose and `global.database.name` in Helm, `TradeManagement` by default. Run the PostgreSQL
@@ -363,7 +429,7 @@ docker compose -f compose.dev.yaml exec -T db \
 # MSSQL: copy the script in, then run it with the container's own SA_PASSWORD
 docker compose -f compose.dev.yaml cp src/db/mssql/sql-scripts/sql-alerts.sql db:/tmp/sql-alerts.sql
 docker compose -f compose.dev.yaml exec db \
-  bash -c '/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -b -I -i /tmp/sql-alerts.sql'
+  bash -c 'SQLCMDPASSWORD="$SA_PASSWORD" /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -b -I -i /tmp/sql-alerts.sql'
 ```
 
 Both scripts are guarded, so a second run changes nothing.

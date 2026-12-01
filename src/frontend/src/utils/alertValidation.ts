@@ -38,6 +38,29 @@ const alertNumberFormatter = new Intl.NumberFormat("en-US", {
     maximumFractionDigits: MAX_FRACTION_DIGITS,
 })
 
+// Unicode bidirectional isolate controls: LRI, RLI and FSI open an isolate,
+// PDI closes the innermost open one.
+const FIRST_STRONG_ISOLATE = "\u2068"
+const POP_DIRECTIONAL_ISOLATE = "\u2069"
+const ISOLATE_INITIATORS: ReadonlySet<string> = new Set([
+    "\u2066",
+    "\u2067",
+    FIRST_STRONG_ISOLATE,
+])
+
+// Every character of Bidi_Class B (paragraph separator). The bidirectional
+// algorithm closes every isolate and embedding at one, so none may survive
+// inside an isolated text.
+const PARAGRAPH_SEPARATORS: ReadonlySet<string> = new Set([
+    "\n",
+    "\r",
+    "\u001c",
+    "\u001d",
+    "\u001e",
+    "\u0085",
+    "\u2029",
+])
+
 // One id → name index per instruments array. Query data is replaced, never
 // mutated, so an array's index stays valid for as long as the array lives,
 // and the WeakMap lets both go together.
@@ -220,4 +243,58 @@ export function findInstrumentName(
         index = names
     }
     return index.get(instrumentId)
+}
+
+/**
+ * `text` made safe to place in a bidirectional isolate, a `<bdi>` or the
+ * FSI…PDI pair of `isolateText`, so that no character of it can reorder
+ * the text around the isolate. Instrument names come from the database,
+ * and an isolate alone contains an override such as U+202E, but three
+ * kinds of character would still end it early:
+ * - a PDI (U+2069) that closes no isolate opened in `text` closes the
+ *   enclosing one, so one FSI is prepended for each;
+ * - an LRI, RLI or FSI that `text` never closes holds the enclosing
+ *   isolate open past its end, so one PDI is appended for each;
+ * - a paragraph separator ends every isolate, so each becomes a space, as
+ *   a line feed already renders under `white-space: normal`.
+ *
+ * Text without these characters is returned unchanged.
+ */
+export function containBidiText(text: string): string {
+    let contained = ""
+    let unclosed = 0
+    let unopened = 0
+    for (const char of text) {
+        if (PARAGRAPH_SEPARATORS.has(char)) {
+            contained += " "
+            continue
+        }
+        if (ISOLATE_INITIATORS.has(char)) {
+            unclosed += 1
+        } else if (char === POP_DIRECTIONAL_ISOLATE) {
+            if (unclosed > 0) {
+                unclosed -= 1
+            } else {
+                unopened += 1
+            }
+        }
+        contained += char
+    }
+    return (
+        FIRST_STRONG_ISOLATE.repeat(unopened) +
+        contained +
+        POP_DIRECTIONAL_ISOLATE.repeat(unclosed)
+    )
+}
+
+/**
+ * `text` as a bidirectional isolate inside a plain string: wrapped in
+ * FIRST STRONG ISOLATE (U+2068) and POP DIRECTIONAL ISOLATE (U+2069) after
+ * `containBidiText`, so its direction is its own first strong character,
+ * as a `<bdi>` gives, and nothing in it reorders the rest of the string.
+ * For strings shown as text, such as Toast messages and feedback labels,
+ * where no element can isolate a part.
+ */
+export function isolateText(text: string): string {
+    return `${FIRST_STRONG_ISOLATE}${containBidiText(text)}${POP_DIRECTIONAL_ISOLATE}`
 }

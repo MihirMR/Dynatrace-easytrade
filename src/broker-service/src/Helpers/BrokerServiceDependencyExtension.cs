@@ -20,7 +20,9 @@ using EasyTrade.BrokerService.ProblemPatterns.OpenFeature;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers.FeatureFlagService;
 using HostInitActions;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Options;
 using OpenFeature;
 
 namespace EasyTrade.BrokerService.Helpers;
@@ -114,6 +116,14 @@ public static class BrokerServiceDependencyExtension
         // PATCH and DELETE on /v1/alerts/notifications answer 404, as for any non-GUID id.
         services.TryAddEnumerable(
             ServiceDescriptor.Singleton<MatcherPolicy, AlertController.NotificationsMatcherPolicy>()
+        );
+        // The alert request bodies bind strictly and within their byte budget; every other body
+        // keeps MVC's own JSON formatter and the application's JSON options.
+        services.TryAddEnumerable(
+            ServiceDescriptor.Transient<
+                IConfigureOptions<MvcOptions>,
+                AlertController.AlertBodyInputFormatterSetup
+            >()
         );
 
         return services;

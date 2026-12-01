@@ -1,6 +1,7 @@
 import type { PortfolioInsights } from "../../api/portfolioInsights/types"
 import { useFormatter } from "../../contexts/FormatterContext/context"
 import type { IFormatterContext } from "../../contexts/FormatterContext/types"
+import { containBidiText } from "../../utils/alertValidation"
 import { AllocationTable, AllocationTableHead } from "./AllocationTable"
 import { RiskBadge } from "./RiskBadge"
 
@@ -118,10 +119,19 @@ export function InsightsSummary({ insights }: { insights: PortfolioInsights }) {
                     <span className="form-label">
                         {figureLabels.largestPosition}
                     </span>
+                    {/* The name is isolated, so it never reorders the percent
+                        after it; the text stays "<name> (<percent>)". */}
                     <span id="insights-largest-position">
-                        {largestPosition === null
-                            ? noValue
-                            : `${largestPosition.name} (${formatPercent(largestPosition.percent / 100)})`}
+                        {largestPosition === null ? (
+                            noValue
+                        ) : (
+                            <>
+                                <bdi className="insights-instrument-name">
+                                    {containBidiText(largestPosition.name)}
+                                </bdi>
+                                {` (${formatPercent(largestPosition.percent / 100)})`}
+                            </>
+                        )}
                     </span>
                 </div>
                 <div className="insights-figure">

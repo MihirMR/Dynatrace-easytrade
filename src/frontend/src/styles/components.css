@@ -1108,6 +1108,22 @@ dialog::backdrop {
     border-bottom: none;
 }
 
+/* A catalog instrument name in an alert row, a notification or the largest position: a long unbroken name wraps inside its row or card instead of widening it */
+.insights-instrument-name {
+    overflow-wrap: anywhere;
+}
+
+/* The text of the panel's feedback banners names the alert's instrument: a long unbroken name wraps there, so Dismiss stays inside the panel */
+#alerts-panel .status-message > span {
+    overflow-wrap: anywhere;
+}
+
+/* The triggered-alert Toast names an instrument: a long unbroken name wraps inside it, so its Dismiss button stays in view */
+/* Only that Toast uses the info variant, so every other Toast renders as before */
+.toast-info .toast-message {
+    overflow-wrap: anywhere;
+}
+
 /* Keyboard focus ring of the alert buttons, the allocation scroll region and the alerts panel heading, which script focuses when a Dismiss or a settled action leaves no control to take focus */
 #alerts-panel .btn:focus-visible,
 #alerts-panel-heading:focus-visible,

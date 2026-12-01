@@ -78,36 +78,19 @@ existing database safely, so it needs one of the procedures below.
   remove only that volume, and only if Docker labelled it `com.docker.volume.anonymous` as
   the image's own data volume: a named or external volume that an override file mounts
   there is never removed. If it cannot be attributed, leave volumes alone, as the new
-  database starts on a new volume anyway. On MSSQL `vol` stays empty. See
+  database starts on a new volume anyway. Run every step against one verified stack, never
+  as a bare `make clean`: the Makefile takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE`
+  from the environment when they are set, and `COMPOSE_PROJECT_NAME` or a
+  `docker context use` in another shell changes what a bare `docker compose` addresses, so a
+  plain `make clean` can remove a project nothing inspected. Use the sequence in
   [`src/db/README.md`](https://github.com/Dynatrace/easytrade/blob/main/src/db/README.md#compose):
-
-  ```sh
-  # Rebuild the db image first; nothing is deleted unless the rebuild succeeds
-  if make build services=db; then
-    cid=$(docker compose -f compose.dev.yaml ps -aq db)
-    vol=
-    if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
-      vol=$(docker inspect --format \
-        '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
-        "$cid")
-    fi
-    # Keep vol only if it is the anonymous volume the image created, never a named or external one
-    if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
-        --filter "name=$vol")" != "$vol" ]; then
-      vol=
-    fi
-    # Start only after a successful clean
-    if make clean; then
-      if [ -n "$vol" ]; then docker volume rm "$vol"; fi
-      make start
-    else
-      echo "make clean failed; not starting" >&2
-    fi
-  else
-    echo "db image build failed; nothing was deleted" >&2
-  fi
-  ```
-
+  it pins the Docker context, stops before anything is deleted unless `docker compose ls -a`
+  lists the project `NAME` as started from exactly this checkout's `FILE`, checks that the
+  rebuilt image ships the `Alerts` script and that the `db` container carries the project's
+  label, and passes that one target to every step: `docker compose -p "$NAME" -f "$FILE"`
+  for `config` and `ps`, and
+  `make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"` for
+  `build services=db`, `clean` and `start`.
 - **Helm:** persistence is off by default, so a new database pod starts empty. With
   persistence enabled, `helm uninstall` keeps the StatefulSet's PVC; delete that PVC
   explicitly, which destroys its data.

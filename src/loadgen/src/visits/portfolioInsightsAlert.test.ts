@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, it, mock, test } from "node:test"
 import { IHandleWrapper } from "@demoability/loadgen-core/lib/handles"
 import { IPageActions } from "@demoability/loadgen-core/lib/pageActions"
 import { ISelector } from "@demoability/loadgen-core/lib/selectors"
-import type { ElementHandle, Page } from "puppeteer"
+import type { ElementHandle, HTTPResponse, Page } from "puppeteer"
 import { Logger, createLogger, format, transports } from "winston"
 import { Config } from "../config"
 import {
@@ -54,6 +54,22 @@ function key(selector: ISelector): string {
 type SetupPage = Pick<Page, "setExtraHTTPHeaders" | "setCookie"> & {
     setUserAgent(userAgent: string): Promise<void>
 }
+
+type PageListener = (subject: unknown) => void
+
+/**
+ * The page methods the alert lifecycle's origin pin and create watch call:
+ * their navigation, request and response listeners, the page's main frame
+ * and the URL of its document.
+ */
+type WatchedPage = {
+    on(event: string, listener: PageListener): void
+    off(event: string, listener: PageListener): void
+    url(): string
+    mainFrame(): { url(): string }
+}
+
+const THRESHOLD_KEY = key(selectors.portfolioInsightsPage_alertThreshold)
 
 /**
  * An instrument option as getAllHandles wraps it. Its Puppeteer element
@@ -164,14 +180,30 @@ class FakeFieldHandle implements IHandleWrapper {
  * created output, the own row and its deleted-id output are present at once.
  * The visit bounds its element actions, so each one arrives as getHandle,
  * then as what the handle's element dispatches, recorded by the handle's
- * selector key; the selector and handle forms are never called. Its document
+ * selector key; the selector and handle forms are never called. getHandle
+ * hands out the field without calling the selector's select, so the element
+ * check of an OriginBoundSelector does not run here; the helper's tests run
+ * it on their fake page. Its document
  * is at the origin of the last gotoPage URL, or at landingOrigin once a
- * redirect led there instead.
+ * redirect led there instead, and each gotoPage reports the navigation of
+ * the main frame. The submit click sends the frontend's create for the
+ * threshold last written from the main frame at the document's origin, and
+ * then brings the broker's 201 for it, carrying OWN_ID.
  */
 class RecordingPageActions implements IPageActions {
     readonly calls: string[] = []
     /** The opaque origin of the blank page a new page starts on, at first. */
     documentOrigin = "null"
+    /** event -> the listeners attached to the page */
+    readonly listeners = new Map<string, Set<PageListener>>(
+        ["framenavigated", "request", "response"].map((event) => [
+            event,
+            new Set<PageListener>(),
+        ])
+    )
+    private readonly mainFrame = { url: (): string => this.documentUrl() }
+    /** the threshold text last written into the alert form */
+    private threshold = ""
     private readonly present = new Set([
         selectors.portfolioInsightsPage_alertInstrumentOption.toString(),
         selectors.portfolioInsightsPage_createdAlert(MARKER).toString(),
@@ -224,6 +256,15 @@ class RecordingPageActions implements IPageActions {
     async gotoPage(url: string): Promise<void> {
         this.calls.push(`gotoPage ${url}`)
         this.documentOrigin = this.landingOrigin ?? new URL(url).origin
+        this.emit("framenavigated", this.mainFrame)
+    }
+
+    /** How many listeners are attached, of every event. */
+    listening(): number {
+        return [...this.listeners.values()].reduce(
+            (count, listeners) => count + listeners.size,
+            0
+        )
     }
 
     async input(): Promise<void> {
@@ -260,7 +301,7 @@ class RecordingPageActions implements IPageActions {
 
     async setupPage(setup: (page: Page) => Promise<void>): Promise<void> {
         this.calls.push("setupPage")
-        const page: SetupPage = {
+        const page: SetupPage & WatchedPage = {
             setUserAgent: async (userAgent) => {
                 this.calls.push(`setUserAgent ${userAgent}`)
             },
@@ -272,9 +313,18 @@ class RecordingPageActions implements IPageActions {
             setCookie: async (...cookies) => {
                 this.calls.push(`setCookie ${JSON.stringify(cookies)}`)
             },
+            on: (event, listener) => {
+                this.listenersOf(event).add(listener)
+            },
+            off: (event, listener) => {
+                this.listenersOf(event).delete(listener)
+            },
+            url: () => this.documentUrl(),
+            mainFrame: () => this.mainFrame,
         }
-        // pageSetup calls no other page method, so this page serves it.
-        await setup(page as Page)
+        // pageSetup and the create watch call no other page method, so this
+        // page serves both.
+        await setup(page as unknown as Page)
     }
 
     async getHandle(selector: ISelector): Promise<IHandleWrapper> {
@@ -282,9 +332,69 @@ class RecordingPageActions implements IPageActions {
         return new FakeFieldHandle(key(selector), this)
     }
 
-    /** Records step, a click, selection or write an element dispatched. */
+    /**
+     * Records step, a click, selection or write an element dispatched. A
+     * threshold write is kept for the create, and the submit click sends the
+     * create's request and then emits its response, each to every listener
+     * of its event.
+     */
     dispatched(step: string): void {
         this.calls.push(step)
+        const thresholdWrite = `input ${THRESHOLD_KEY}=`
+        if (step.startsWith(thresholdWrite)) {
+            this.threshold = step.slice(thresholdWrite.length)
+        } else if (step === `click ${SUBMIT_KEY}`) {
+            const response = this.createResponse()
+            this.emit("request", response.request())
+            this.emit("response", response)
+        }
+    }
+
+    private listenersOf(event: string): Set<PageListener> {
+        return this.listeners.get(event) ?? unexpected(`listener of ${event}`)
+    }
+
+    private emit(event: string, subject: unknown): void {
+        for (const listener of [...this.listenersOf(event)]) {
+            listener(subject)
+        }
+    }
+
+    /** The URL of the page's document, about:blank before any gotoPage. */
+    private documentUrl(): string {
+        return this.documentOrigin === "null"
+            ? "about:blank"
+            : `${this.documentOrigin}/`
+    }
+
+    /**
+     * The broker's 201 for the create the frontend posts from the main frame
+     * at the document's origin, its body splicing in the threshold as an
+     * unquoted token.
+     */
+    private createResponse(): HTTPResponse {
+        const head = JSON.stringify({
+            type: "TARGET_PRICE",
+            instrumentId: INSTRUMENT_ID,
+            direction: "ABOVE",
+        })
+        const body = `${head.slice(0, -1)},"threshold":${this.threshold}}`
+        const request = {
+            method: () => "POST",
+            url: () => `${this.documentOrigin}/broker-service/v1/alerts`,
+            isNavigationRequest: () => false,
+            frame: () => this.mainFrame,
+            postData: () => body,
+            hasPostData: () => true,
+            redirectChain: () => [],
+        }
+        const response = {
+            url: () => `${this.documentOrigin}/broker-service/v1/alerts`,
+            status: () => 201,
+            request: () => request,
+            text: async () => JSON.stringify({ id: OWN_ID }),
+        }
+        return response as unknown as HTTPResponse
     }
 
     async scrollIntoView(): Promise<void> {
@@ -435,15 +545,21 @@ test("run_flagOn_runsLoginLifecycleLogoutInOrder", async () => {
     )
     // Both credentials are written on their elements, each only into a
     // document at the visit's origin, never through a logging page action.
+    // The page is handed over once to check its origin before the insights
+    // page opens and once more for the alert's lifecycle, which holds it to
+    // the origin and watches its create; no listener is left once the visit
+    // ends.
     assert.deepEqual(
-        { steps, requests, messages },
+        { steps, requests, messages, listeners: page.listening() },
         {
             steps: [
                 "gotoPage http://easytrade.test/",
                 `credential ${key(selectors.loginPage_username)}=test_visitor`,
                 `credential ${key(selectors.loginPage_password)}=test-visitor-password`,
                 `navigate ${key(selectors.loginPage_loginButton)}`,
+                "setupPage",
                 `navigate ${key(selectors.navigation_portfolioInsightsPage)}`,
+                "setupPage",
                 `selectOption ${key(selectors.portfolioInsightsPage_alertType)}=TARGET_PRICE`,
                 `selectOption ${key(selectors.portfolioInsightsPage_alertInstrument)}=${INSTRUMENT_ID}`,
                 `selectOption ${key(selectors.portfolioInsightsPage_alertDirection)}=ABOVE`,
@@ -464,6 +580,7 @@ test("run_flagOn_runsLoginLifecycleLogoutInOrder", async () => {
                 "info: Logging out user [test_visitor]",
                 "info: Attempting to end dynatrace session",
             ],
+            listeners: 0,
         }
     )
 })
@@ -602,8 +719,9 @@ for (const [scenario, rawUrl] of NOT_ORIGIN_URLS) {
 }
 
 // The EASYTRADE_URL values Compose and the Helm chart ship (the chart's with
-// a port) are origins: setup sets the page cookie for their host, and run logs
-// them exactly as configured and keeps them in every request.
+// a port), and the https origin of a TLS-terminated EASYTRADE_URL the visit
+// also accepts, are origins: setup sets the page cookie for their host, and
+// run logs them exactly as configured and keeps them in every request.
 const SHIPPED_ORIGINS = [
     ["compose", "http://reverse-proxy", "reverse-proxy"],
     [
@@ -611,6 +729,7 @@ const SHIPPED_ORIGINS = [
         "http://easytrade-reverse-proxy:8080",
         "easytrade-reverse-proxy",
     ],
+    ["https", "https://easytrade.example", "easytrade.example"],
 ] as const
 
 for (const [scenario, origin, host] of SHIPPED_ORIGINS) {
@@ -1256,8 +1375,7 @@ test("constructor_depsOmitted_usesGlobalFetchAndMathRandom", async (t) => {
 })
 
 // The provider's dispatch to this visit is tested here, with the visit it
-// builds, because provider/ keeps no test file of its own; the Guardrails rule
-// requires a unit test for the switch case the provider gains for this visit.
+// builds, because provider/ has no test file of its own.
 test("getRegularProviderFunction_portfolioInsightsAlert_buildsVisitWithConfigUrlAndUser", (t) => {
     t.mock.method(Math, "random", () => 0)
     const config: Config = {

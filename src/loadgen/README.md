@@ -38,19 +38,24 @@ It writes each credential only into a field of a document at the `EASYTRADE_URL`
 A document anywhere else, for example after a redirect, gets nothing written and fails the visit, before any later credential is written, with `Browser document not verified at the configured EasyTrade origin; credentials not entered`, an error that names no URL.
 
 It then opens Portfolio Insights and waits for the instrument options; when they never load it logs `Alert instrument options did not load, no alert created`.
+From the moment the page has opened until the alert is deleted, the visit holds the page to the `EASYTRADE_URL` origin: the page must show a document at that origin, and no navigation since then may have led anywhere else, even one that came back.
+It fills each form field and clicks the submit button only once the element itself is verified in the page's main document at that origin, in one synchronous step in the page.
+A document anywhere else, before the page is opened, while the options are awaited or at any of these steps, fails the visit with `Browser document not at the configured EasyTrade origin; nothing filled or clicked in it`, an error that names no URL, and nothing more is filled or clicked; it is never taken for the feature loss described below.
 The alert it creates carries a marker threshold, `1000000.` followed by 8 random digits.
 After the submit click the visit checks up to 20 times for the created-id receipt of that marker; a receipt read that fails logs `Created alert output for threshold [<marker>] unreadable, retrying` at debug and is retried within those 20 checks.
-Once a check yields the id the visit logs `Created alert [<id>] threshold [<marker>]`; when none does, it logs `Create unconfirmed threshold [<marker>], outcome unknown` and deletes nothing, with outcome `unconfirmed`.
+An id counts only when the receipt shows it while the page is still held to the origin and this visit's own create request, a POST, neither a navigation nor redirected, that the page's main document at that origin sent to `<origin>/broker-service/v1/alerts` with the marker as its threshold, got a 201 whose body carries that id.
+Once a check yields such an id the visit logs `Created alert [<id>] threshold [<marker>]`; when none does, it logs `Create unconfirmed threshold [<marker>], outcome unknown` and deletes nothing, with outcome `unconfirmed`.
 
 It deletes only that id:
 
-- through the UI, logging `Deleted alert [<id>] via ui` once the deleted-id receipt confirms the deletion;
+- through the UI, clicking only a delete button verified in the page's main document at the origin, as the form's elements are, and logging `Deleted alert [<id>] via ui` once the deleted-id receipt confirms the deletion while the page is still held to the origin;
 - otherwise, as a fallback, through `DELETE /broker-service/v1/alerts/{id}` with a 5 s deadline, logging `Deleted alert [<id>] via api`, `Alert [<id>] already absent`, or `Alert [<id>] left in place: <status>`, where `<status>` is the HTTP status, a redirect's included, since a redirect is never followed, `timeout` or `error`; an `error` line is followed by `Alert [<id>] delete request failed: reason [transport] error [<name>] cause [<code>]`, with the name and the code taken from the same fixed lists as the flag read's.
 
 The API fallback decides the outcome whenever the UI deletion is not confirmed:
 
 - a UI deletion that throws, for example because its delete click fails, first logs `UI deletion of alert [<id>] failed, using the api`;
-- a UI deletion that ends unconfirmed, because the alert's row does not appear within 20 checks or the deleted-id receipt does not appear within 20 checks after the click, falls back without that line.
+- a UI deletion whose delete button is not verified at the origin, or whose page is no longer held to the origin once its waits for the row and the receipt end, first logs `UI deletion of alert [<id>] stopped, page not at the configured origin, using the api`;
+- a UI deletion that ends unconfirmed, because the alert's row does not appear within 20 checks or the deleted-id receipt does not appear within 20 checks after the click, falls back without either line.
 
 Once logged in it always logs out (`Logging out user [<username>]`) and ends the Dynatrace session (`Attempting to end dynatrace session`) before it settles.
 The session end is attempted even when logging out failed; if it then fails as well, it logs `Ending the dynatrace session failed after the logout failed: error [<name>]` at warn, where `<name>` comes from the same fixed list as the flag lines, and the first error is still the one kept.
@@ -67,15 +72,15 @@ No click, option selection or input is dispatched once its deadline has passed, 
 The initial load of `EASYTRADE_URL` has no such deadline: only Puppeteer's 30 s default navigation timeout bounds it.
 
 When the flag turns off mid-visit the frontend removes the Portfolio Insights link from the navigation.
-A page step that fails while one DOM query finds the navigation still shown without that link ends with its owned-id outcome:
+A page step that fails while the page is still held to the origin and one DOM query finds the navigation still shown without that link ends with its owned-id outcome:
 
 - `Portfolio insights page unavailable, no alert created` when opening the page;
 - `Portfolio insights feature lost before submit, no alert created` while waiting for the instrument options or filling the form;
 - the unconfirmed line from the submit click on.
 
-From the submit click on, an error of the click or of the receipt wait logs the unconfirmed line before that DOM query runs, so the line is logged whatever the query finds.
+From the submit click on, an error of the click or of the receipt wait logs the unconfirmed line before that DOM query runs, so the line is logged whatever the query finds; only the refusal of a submit button not verified at the origin, which submits nothing, fails the visit without it.
 That entry carries the error only as metadata, which the visit's console format does not print; unless the query finds the feature lost, the error then propagates and fails the visit, and the worker's `Worker had error when running visit` line shows it.
-Before the id is read, any other page error that the steps above do not handle themselves propagates and fails the visit, including one on a page that shows no navigation at all, such as an error page that replaced the layout.
+Before the id is read, any other page error that the steps above do not handle themselves propagates and fails the visit, including one on a page that shows no navigation at all, such as an error page that replaced the layout, and one once the page has left the origin, since a document elsewhere can show any navigation.
 So does the step's error when the DOM query itself fails, which logs `Portfolio insights feature check failed, loss not verified: error [<name>]` at debug.
 
 It never touches another alert, so concurrent visits sharing a preset user are safe.

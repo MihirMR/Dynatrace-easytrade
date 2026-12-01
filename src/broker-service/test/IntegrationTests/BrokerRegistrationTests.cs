@@ -16,11 +16,15 @@ using EasyTrade.BrokerService.ProblemPatterns.OpenFeature;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers;
 using EasyTrade.BrokerService.Test.Fakes;
 using Grpc.Net.Client;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Formatters;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using OpenFeature;
 using OpenFeature.Model;
 
@@ -32,11 +36,12 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// that the existing registrations stay in place, that the host starts and skips its startup
     /// evaluation cycle while the flag service refuses connections, and that the health endpoints
     /// Program.cs maps after the controllers answer while the alert routes keep their answers.
-    /// Over a plain service collection, it also keeps a clock registered before it, and the
-    /// feature reads the flag through whichever FeatureProvider is registered. It also holds the
-    /// test host's own guarantees: disposal restores the process-wide OpenFeature providers that
-    /// its production start found, and its start, its cycles and a failed start's release are
-    /// bounded by their deadlines.
+    /// Over a plain service collection, it also keeps a clock registered before it, the feature
+    /// reads the flag through whichever FeatureProvider is registered, and the alert body
+    /// formatter binds over the application's JSON options, ahead of MVC's own formatter. It also
+    /// holds the test host's own guarantees: disposal restores the process-wide OpenFeature
+    /// providers that its production start found, and its start, its cycles and a failed start's
+    /// release are bounded by their deadlines.
     /// </summary>
     [Collection(BrokerHostCollection.Name)]
     public class BrokerRegistrationTests
@@ -160,6 +165,20 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                         .OfType<AlertController.NotificationsMatcherPolicy>()
                 )
             );
+
+            // MVC tries the budgeted alert body formatter first, once. It binds over the shared
+            // JSON options, which keep the framework's duplicate handling for every other body.
+            MvcOptions mvcOptions = root.GetRequiredService<IOptions<MvcOptions>>().Value;
+            AlertController.AlertBodyInputFormatter alertBodies =
+                Assert.IsType<AlertController.AlertBodyInputFormatter>(
+                    mvcOptions.InputFormatters[0]
+                );
+            Assert.Single(
+                mvcOptions.InputFormatters.OfType<AlertController.AlertBodyInputFormatter>()
+            );
+            JsonOptions sharedJson = root.GetRequiredService<IOptions<JsonOptions>>().Value;
+            Assert.Same(sharedJson.JsonSerializerOptions, alertBodies.SerializerOptions);
+            Assert.True(sharedJson.JsonSerializerOptions.AllowDuplicateProperties);
 
             // The OpenFeature provider is the one PluginProvider singleton.
             Assert.IsType<PluginProvider>(featureProvider);
@@ -317,6 +336,51 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.True(enabled);
             string resolvedKey = Assert.Single(substitute.ResolvedKeys);
             Assert.Equal(Constants.PortfolioInsightsEnabled, resolvedKey);
+        }
+
+        [Fact]
+        public void AddBrokerServiceDependencyGroup_JsonOptions_ShouldBindAlertBodiesOverThem()
+        {
+            // Arrange: the application's JSON configuration sets a depth the alert body
+            // formatter must read with, as MVC's own formatter does.
+            ServiceCollection services = new();
+            services.AddLogging();
+            services
+                .AddControllers()
+                .AddJsonOptions(options => options.JsonSerializerOptions.MaxDepth = 7);
+            services.AddBrokerServiceDependencyGroup();
+            using ServiceProvider provider = services.BuildServiceProvider();
+
+            // Act
+            MvcOptions mvcOptions = provider.GetRequiredService<IOptions<MvcOptions>>().Value;
+            JsonOptions shared = provider.GetRequiredService<IOptions<JsonOptions>>().Value;
+            AlertController.AlertBodyInputFormatterSetup setup = new(
+                Options.Create(shared),
+                NullLogger<SystemTextJsonInputFormatter>.Instance
+            );
+            ArgumentNullException nullOptions = Assert.Throws<ArgumentNullException>(
+                () => setup.Configure(null!)
+            );
+
+            // Assert
+            AlertController.AlertBodyInputFormatter alertBodies =
+                Assert.IsType<AlertController.AlertBodyInputFormatter>(
+                    mvcOptions.InputFormatters[0]
+                );
+            Assert.Single(
+                mvcOptions.InputFormatters.OfType<AlertController.AlertBodyInputFormatter>()
+            );
+            Assert.Same(shared.JsonSerializerOptions, alertBodies.SerializerOptions);
+            Assert.Equal(7, alertBodies.SerializerOptions.MaxDepth);
+            // MVC's own formatter still reads every other body, over the same options, which
+            // keep the framework's duplicate handling.
+            SystemTextJsonInputFormatter general = Assert.Single(
+                mvcOptions.InputFormatters.OfType<SystemTextJsonInputFormatter>(),
+                formatter => formatter is not AlertController.AlertBodyInputFormatter
+            );
+            Assert.Same(shared.JsonSerializerOptions, general.SerializerOptions);
+            Assert.True(shared.JsonSerializerOptions.AllowDuplicateProperties);
+            Assert.Equal("options", nullOptions.ParamName);
         }
 
         // The cases below cover the test host's own guarantees: what production startup changes

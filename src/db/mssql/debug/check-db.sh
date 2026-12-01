@@ -2,7 +2,8 @@
 # Usage: check-db.sh
 # Shows row counts for all tables, all accounts with balances,
 # and the latest price per instrument.
-# Exits 1 after the full report when [dbo].[Alerts] is missing or could not be counted.
+# Exits 1 after the full report when [dbo].[Alerts] is missing or its count row is absent.
+# A sqlcmd client or login failure stops the report at once with sqlcmd's own exit status.
 
 set -euo pipefail
 

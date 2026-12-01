@@ -19,7 +19,12 @@ import {
 } from "../../utils/portfolioInsightsFeature"
 import { alertKeys } from "../../utils/queryKeys"
 import { AlertForm } from "./AlertForm"
-import { AlertList, DeletedAlertOutput, alertSummaryText } from "./AlertList"
+import {
+    AlertList,
+    DeletedAlertOutput,
+    alertFeedbackLabel,
+    alertSummaryText,
+} from "./AlertList"
 import { AlertNotifications } from "./AlertNotifications"
 
 type AlertsPanelProps = {
@@ -531,7 +536,7 @@ function AlertsPanelContent({ accountId, instruments }: AlertsPanelProps) {
     }
 
     function labelOf(id: string): string {
-        return actionLabels.get(id) ?? `Alert ${id.slice(0, 8)}`
+        return alertFeedbackLabel(actionLabels, id)
     }
 
     // Held from the first submit until its create settles. The form shows

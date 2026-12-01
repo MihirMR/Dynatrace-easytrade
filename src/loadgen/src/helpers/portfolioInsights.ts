@@ -9,7 +9,15 @@ import {
     ISelector,
     XpathSelector,
 } from "@demoability/loadgen-core/lib/selectors"
-import { ClickOptions, ElementHandle, EvaluateFunc, Page } from "puppeteer"
+import {
+    ClickOptions,
+    ElementHandle,
+    EvaluateFunc,
+    Frame,
+    HTTPRequest,
+    HTTPResponse,
+    Page,
+} from "puppeteer"
 import { Logger, createLogger } from "winston"
 import { selectors } from "../selectors"
 import { User } from "../user"
@@ -61,8 +69,8 @@ export function withVisitLogger<T>(
 // The flag read logs classified values only. Its message text, the one part
 // the visit log format prints, carries the status, a fixed reason, and the
 // error's name and its cause's code, each only when it is one of the fixed
-// values below. A failed read, and a failed body cancel, also carry the error
-// whole, as the plain copy loggedError makes: its name, message and code and
+// values below. A failed read, and a failed body cancel, also carry a redacted
+// copy of the error, the one loggedError makes: its name, message and code and
 // each cause's, every one kept only when it is on a fixed list, so the copy
 // carries fixed values only. Their entry carries the copy in its `error`
 // field, and their message ends with ` details ` and the copy's JSON, so the
@@ -453,35 +461,28 @@ async function untilSettledOrAborted(
 }
 
 /**
- * Reads the portfolio-insights-enabled flag once, fail-closed: only a 200
- * whose body carries this flag's id and a boolean `enabled` counts as an
+ * Reads the portfolio-insights-enabled flag once, fresh and fail-closed: only
+ * a 200 whose body carries this flag's id and a boolean `enabled` counts as an
  * answer.
  *
- * A redirect is never followed: its 3xx is this read's own status, read as
- * disabled like any other non-200, so no other endpoint's answer can count as
- * this flag's. A 200 body is read only up to MAX_FLAG_BODY_BYTES: a longer one
- * is cancelled once it passes the limit, and logged as invalid with reason
- * `body_too_large`.
+ * A redirect is never followed: its 3xx reads as disabled like any other
+ * non-200, so no other endpoint's answer can count as this flag's. A 200 body
+ * is read only up to MAX_FLAG_BODY_BYTES; a longer one reads as invalid, with
+ * reason `body_too_large`.
  *
  * The feature defines an unreachable flag service as disabled, so every other
  * outcome, the deadline abort included, is logged with its reason and read as
  * false instead of propagated: the documented exception for flag reads to
  * .claude/rules/typescript.md. A read that fails, by its deadline or its
- * transport, is logged with the error whole, as its loggedError copy: in the
- * entry's `error` field, and as JSON after ` details ` at the end of the
- * message, so the visit console format, which prints the message only, shows
- * it too. The copy holds fixed values only, so printing it is safe. The
- * created-id read retries and the cleanup outcomes of
- * createAndDeleteOwnedAlert are separately specified outcomes of the alert
- * lifecycle, not part of this exception.
+ * transport, is logged with a redacted diagnostic, the error's loggedError
+ * copy, rather than the error object, which can carry the configured url.
  *
  * The lines go to the logger of the withVisitLogger scope the read is started
- * in, so they carry that visit's tags; outside any scope they go to a
- * standalone logger in the visit format.
+ * in; outside any scope, to a standalone logger.
  *
  * @param url EasyTrade base url
  * @param fetchFn fetch implementation
- * @param timeoutMs abort deadline of the whole read
+ * @param timeoutMs abort deadline of the whole read, 2000 ms by default
  */
 export async function isPortfolioInsightsEnabled(
     url: URL,
@@ -603,13 +604,12 @@ export async function gotoPortfolioInsightsPage(
 }
 
 /**
- * Whether the Portfolio Insights feature is verifiably gone from the page.
- * The frontend renders the Portfolio Insights navigation link only while the
- * flag reads true, beside the home link that the navigation of every
- * protected page shows, and its shutdown sends an open /insights page to
- * /home. So only a page whose navigation is shown, its home link present,
- * without the Portfolio Insights link proves that the flag turned off during
- * the visit.
+ * Whether the Portfolio Insights feature is verifiably gone from the page's
+ * UI: the navigation every protected page shows is rendered, its home link
+ * present, without the Portfolio Insights link. This classifies the rendered
+ * navigation only and does not establish why the link is gone: the frontend
+ * hides it while the flag is off, while its own flag read is pending or after
+ * one failed, and once a 403 has shut the feature down.
  *
  * Both facts come from one DOM query, featureLossPresence, whose single XPath
  * evaluation reads them from one state of the document. Two lookups could
@@ -617,11 +617,11 @@ export async function gotoPortfolioInsightsPage(
  * no Portfolio Insights link on an error page that replaced it, and combine
  * into a loss that neither page shows.
  *
- * Any other answer proves nothing about the flag: either the link is still
- * there, or the page shows no navigation, as an error page that replaced the
- * layout, the login page or a page still loading. It answers false, so the
- * caller rethrows the error of its own page step. The flag itself is not read
- * again, because the visit reads it once, at its start.
+ * Any other answer verifies no loss: either the link is still there, or the
+ * page shows no navigation, as an error page that replaced the layout, the
+ * login page or a page still loading. It answers false, so the caller
+ * rethrows the error of its own page step. The flag itself is not read again,
+ * because the visit reads it once, at its start.
  *
  * The query reads the DOM through DomPresenceSelector, which lets browser
  * failures through; the stock check would read any of them, a closed target
@@ -653,11 +653,17 @@ async function isFeatureLost(
  * the feature was lost.
  *
  * Opens the page through gotoPortfolioInsightsPage, then runs
- * createAndDeleteOwnedAlert. A navigation that fails while the feature is
- * verifiably lost (see isFeatureLost), the navigation still shown without the
- * Portfolio Insights link, ends with nothing submitted. Any other navigation
- * error propagates unchanged, also when the page shows no navigation at all
- * and when the loss check fails.
+ * createAndDeleteOwnedAlert. Before the navigation, the page's document must
+ * be at url's origin, as the Puppeteer page that setupPage hands over reports
+ * its URL; otherwise it throws ALERT_DOCUMENT_OFF_ORIGIN and navigates
+ * nothing, and CREATE_RESPONSES_UNWATCHED when setupPage hands over no page.
+ *
+ * A navigation that fails while the page is still at url's origin and the
+ * feature is verifiably lost (see isFeatureLost), the navigation still shown
+ * without the Portfolio Insights link, ends with nothing submitted. Any other
+ * navigation error propagates unchanged: also when the page shows no
+ * navigation at all, when the loss check fails, and when the page has left
+ * url's origin, whose document proves nothing about the feature.
  *
  * @param pageActions
  * @param url EasyTrade base url
@@ -670,10 +676,17 @@ export async function openPageAndRunOwnedAlert(
     logger: Logger,
     options?: Parameters<typeof createAndDeleteOwnedAlert>[3]
 ): Promise<OwnedAlertOutcome> {
+    const page = await pageOf(pageActions)
+    if (!isAtOrigin(page.url(), url.origin)) {
+        throw new DocumentOffOriginError()
+    }
     try {
         await gotoPortfolioInsightsPage(pageActions)
     } catch (error) {
-        if (!(await isFeatureLost(pageActions, logger))) {
+        if (
+            !isAtOrigin(page.url(), url.origin) ||
+            !(await isFeatureLost(pageActions, logger))
+        ) {
             throw error
         }
         logger.warn("Portfolio insights page unavailable, no alert created", {
@@ -714,9 +727,13 @@ export function ownedAlertFailure(
 }
 
 /**
- * Deadline of each element action of BoundedPageActions. It equals the 30 s
- * default wait of Puppeteer that already bounds getHandle and navigation, so a
- * healthy action is never cut short.
+ * Deadline of each element action of BoundedPageActions, shared by every
+ * stage the action runs: the focus, the viewport checks and the pauses
+ * between them, the clickable point, the dispatch and a navigate's wait for
+ * its navigation. Stages that each finish in time can together exhaust it.
+ * It equals Puppeteer's 30 s default wait, which already bounds getHandle and
+ * the navigation individually; a selector form's getHandle runs before the
+ * deadline starts.
  */
 export const PAGE_ACTION_TIMEOUT_MS = 30_000
 
@@ -1240,19 +1257,40 @@ export class BoundedPageActions implements IPageActions {
  * Assumes starting point Portfolio Insights page.
  * Endpoint Portfolio Insights page.
  *
- * Creates one alert, confirms its id from the created-id output and deletes
- * only that id: through its own row, or through the broker REST API when the
- * UI deletion is not confirmed. It never touches an alert it did not create,
- * so visits sharing one preset user cannot disturb each other.
+ * Creates one alert, confirms its id and deletes only that id: through its
+ * own row, or through the broker REST API when the UI deletion is not
+ * confirmed. It never touches an alert it did not create, so visits sharing
+ * one preset user cannot disturb each other.
  *
- * A page step that fails while the feature is verifiably lost mid-visit (see
- * isFeatureLost), the navigation still shown without the Portfolio Insights
- * link, ends with the owned-id outcome reached so far: not_submitted before
- * the submit click, unconfirmed from it until the id is read. Any other page
- * error before the id is read propagates unchanged, also when the page shows
- * no navigation at all and when the loss check fails. Once the id is known, a
- * failing UI deletion is logged and the API fallback decides the outcome, so
- * nothing is thrown after the outcome is decided.
+ * The whole lifecycle runs on the Puppeteer page that setupPage hands over,
+ * held to url's origin by pinOrigin from its start to its end; without a
+ * page it throws CREATE_RESPONSES_UNWATCHED. Each form field, the submit
+ * button and the own row's delete button is acted on only through an
+ * OriginBoundSelector, so only an element verified in a document at url's
+ * origin is filled or clicked. A page off the origin at the start or once the
+ * wait for the options ends without them, or an element refused before the
+ * submit click, throws ALERT_DOCUMENT_OFF_ORIGIN with nothing further filled
+ * or clicked; that error propagates without an outcome line and without the
+ * feature check below.
+ *
+ * Page content alone never chooses what is deleted. Before the submit click,
+ * the page's requests and responses are watched (see watchCreateResponses),
+ * and an id is confirmed only when the created-id output shows it while the
+ * pin holds and the 201 of this visit's own create request carries it; an id
+ * never confirmed ends with the unconfirmed outcome and deletes nothing. The
+ * UI deletion clicks only an element verified at url's origin, and its
+ * output confirms only while the pin holds; otherwise the API fallback
+ * decides.
+ *
+ * A page step that fails while the pin holds and the feature is verifiably
+ * lost mid-visit (see isFeatureLost), the navigation still shown without the
+ * Portfolio Insights link, ends with the owned-id outcome reached so far:
+ * not_submitted before the submit click, unconfirmed from it until the id is
+ * read. Any other page error before the id is read propagates unchanged, also
+ * when the page shows no navigation at all, when the loss check fails and
+ * when the page has left the origin. Once the id is known, a failing UI
+ * deletion is logged and the API fallback decides the outcome, so nothing is
+ * thrown after the outcome is decided.
  *
  * @param pageActions
  * @param url EasyTrade base url
@@ -1273,10 +1311,53 @@ export async function createAndDeleteOwnedAlert(
         apiTimeoutMs?: number
     } = {}
 ): Promise<OwnedAlertOutcome> {
+    const page = await pageOf(pageActions)
+    const pin = pinOrigin(page, url.origin)
+    try {
+        return await runOwnedAlert(pageActions, page, pin, url, logger, {
+            fetchFn,
+            random,
+            apiTimeoutMs,
+        })
+    } finally {
+        pin.detach()
+    }
+}
+
+/**
+ * The steps of createAndDeleteOwnedAlert on page, the Puppeteer page behind
+ * pageActions, while pin holds that page to url's origin.
+ */
+async function runOwnedAlert(
+    pageActions: IPageActions,
+    page: Page,
+    pin: OriginPin,
+    url: URL,
+    logger: Logger,
+    {
+        fetchFn,
+        random,
+        apiTimeoutMs,
+    }: {
+        fetchFn: typeof fetch
+        random: () => number
+        apiTimeoutMs: number
+    }
+): Promise<OwnedAlertOutcome> {
+    if (!pin.atOrigin()) {
+        throw new DocumentOffOriginError()
+    }
+    const bind = (selector: ISelector): ISelector =>
+        new OriginBoundSelector(selector, url.origin, pin, logger)
     let marker: string
+    let watch: CreateWatch
     try {
         const instrumentId = await waitForInstrumentId(pageActions, logger)
         if (instrumentId === undefined) {
+            // A document elsewhere shows no options of the configured origin.
+            if (!pin.atOrigin()) {
+                throw new DocumentOffOriginError()
+            }
             logger.warn(
                 "Alert instrument options did not load, no alert created"
             )
@@ -1284,13 +1365,20 @@ export async function createAndDeleteOwnedAlert(
         }
 
         marker = createMarker(random)
-        await fillAlertForm(pageActions, instrumentId, marker)
+        await fillAlertForm(pageActions, bind, instrumentId, marker)
+        watch = watchCreateResponses(page, pin, url, marker, logger)
     } catch (error) {
         // Nothing is submitted yet: a verified loss of the feature, the
         // navigation shown without its link, ends the visit without an
-        // alert, and any other error, a page without navigation included,
-        // propagates without an outcome line.
-        if (!(await isFeatureLost(pageActions, logger))) {
+        // alert. Any other error propagates without an outcome line: a page
+        // without navigation, a refusal of a document off the origin, and
+        // any error once the page has left the origin, since a document
+        // elsewhere can show any navigation.
+        if (
+            error instanceof DocumentOffOriginError ||
+            !pin.atOrigin() ||
+            !(await isFeatureLost(pageActions, logger))
+        ) {
             throw error
         }
         logger.warn(
@@ -1301,19 +1389,30 @@ export async function createAndDeleteOwnedAlert(
     }
     let id: string | undefined
     try {
-        await pageActions.click(selectors.portfolioInsightsPage_alertSubmit)
-        id = await readCreatedAlertId(pageActions, marker, logger)
+        await pageActions.click(
+            bind(selectors.portfolioInsightsPage_alertSubmit)
+        )
+        id = await readCreatedAlertId(pageActions, watch, pin, marker, logger)
     } catch (error) {
+        // The origin-bound submit selector refuses before the click is
+        // dispatched, so its refusal submitted nothing and propagates without
+        // an outcome line.
+        if (error instanceof DocumentOffOriginError) {
+            throw error
+        }
         // From the submit click on, the alert may exist, so the marker is
         // logged for an operator to find it. A verified loss of the feature,
-        // the navigation shown without its link, ends the visit with that
-        // outcome; any other error, a page without navigation included,
-        // still propagates.
+        // the navigation shown without its link while the page is still at
+        // the origin, ends the visit with that outcome; any other error, a
+        // page without navigation or off the origin included, still
+        // propagates.
         logger.warn(unconfirmedMessage(marker), { error })
-        if (!(await isFeatureLost(pageActions, logger))) {
+        if (!pin.atOrigin() || !(await isFeatureLost(pageActions, logger))) {
             throw error
         }
         return { kind: "unconfirmed", marker }
+    } finally {
+        watch.detach()
     }
     if (id === undefined) {
         logger.warn(unconfirmedMessage(marker))
@@ -1323,7 +1422,7 @@ export async function createAndDeleteOwnedAlert(
 
     let outcome: OwnedAlertOutcome | undefined
     try {
-        if (await deleteThroughUi(pageActions, id)) {
+        if (await deleteThroughUi(pageActions, bind, id, pin, logger)) {
             logger.info(`Deleted alert [${id}] via ui`)
             outcome = { kind: "deleted", id, via: "ui" }
         }
@@ -1412,6 +1511,132 @@ export class DomPresenceSelector implements ISelector {
 
     toString(): string {
         return this.wrapped.toString()
+    }
+}
+
+/**
+ * Runs in the page, as one synchronous step: whether element is connected to
+ * the document of the frame it runs in and that document is at origin. Like
+ * writeValueInPage, it reads the origin from the global document, whose
+ * Window.document, Document.location and Location members are unforgeable,
+ * so no script of the page can change the answer.
+ *
+ * Puppeteer sends this function's source to the page, so it uses nothing
+ * outside itself but the page's own globals.
+ *
+ * @param element the element to act on
+ * @param origin the origin its document must be at
+ */
+function isInDocumentAtOrigin(element: Element, origin: string): boolean {
+    return (
+        element.isConnected &&
+        element.ownerDocument === document &&
+        document.location.origin === origin
+    )
+}
+
+/**
+ * A selector whose select hands out the wrapped selector's element only once
+ * it is verified to be in the page's main document at origin, so the action
+ * that acquired it, a click, a selection or an input, acts on an element of
+ * that document. A navigation after the check destroys the element's
+ * context, so a later stage of the action on it fails instead of acting
+ * elsewhere.
+ *
+ * The element must be in the page's main frame, connected to that frame's
+ * document and that document at origin, checked in one synchronous step in
+ * the page by isInDocumentAtOrigin, and pin must still hold the page to
+ * origin. Otherwise the handle is released and select throws
+ * ALERT_DOCUMENT_OFF_ORIGIN. A check that fails refuses the element too, and
+ * is logged at debug, as is a release that fails, each message naming only
+ * the error's name and each entry carrying the error object. A wrapped
+ * select that throws, or finds nothing, answers as the wrapped selector
+ * does. The presence checks and the string form are the wrapped selector's
+ * own.
+ */
+export class OriginBoundSelector implements ISelector {
+    private readonly wrapped: ISelector
+    private readonly origin: string
+    private readonly pin: { atOrigin(): boolean }
+    private readonly logger: Logger
+
+    /**
+     * @param wrapped the selector of the element
+     * @param origin the configured origin, as URL.origin gives it
+     * @param pin answers whether the page is still held to origin
+     * @param logger receives the debug lines of a check or a release that
+     * fails
+     */
+    constructor(
+        wrapped: ISelector,
+        origin: string,
+        pin: { atOrigin(): boolean },
+        logger: Logger
+    ) {
+        this.wrapped = wrapped
+        this.origin = origin
+        this.pin = pin
+        this.logger = logger
+    }
+
+    async isPresent(page: Page): Promise<boolean> {
+        return await this.wrapped.isPresent(page)
+    }
+
+    async select(page: Page): Promise<IHandleWrapper | null> {
+        const handle = await this.wrapped.select(page)
+        if (handle === null) {
+            return null
+        }
+        const element = handle.getHandle()
+        let verified: boolean
+        try {
+            verified =
+                element.frame === page.mainFrame() &&
+                (await element.evaluate(isInDocumentAtOrigin, this.origin)) &&
+                this.pin.atOrigin()
+        } catch (error) {
+            // A check that fails verifies nothing, as when a navigation
+            // destroyed the element's context; it is refused like any other.
+            this.logger.debug(
+                `Element [${this.toString()}] not verified at the configured origin: error [${errorName(error)}]`,
+                { error }
+            )
+            verified = false
+        }
+        if (!verified) {
+            this.release(element)
+            throw new DocumentOffOriginError()
+        }
+        return handle
+    }
+
+    async selectAll(page: Page): Promise<IHandleWrapper[]> {
+        return await this.wrapped.selectAll(page)
+    }
+
+    toString(): string {
+        return this.wrapped.toString()
+    }
+
+    /**
+     * Starts releasing the refused element without waiting for it, as
+     * BoundedPageActions releases a failed action's element, and logs a
+     * failure at debug.
+     */
+    private release(element: ElementHandle): void {
+        let disposal: Promise<void>
+        try {
+            disposal = Promise.resolve(element.dispose())
+        } catch (error) {
+            disposal = Promise.reject(error)
+        }
+        disposal.catch((error: unknown) => {
+            this.logger.debug(
+                `Refused element [${this.toString()}] handle not disposed: error [${errorName(error)}]`,
+                { error }
+            )
+        })
     }
 }
 
@@ -1536,50 +1761,345 @@ function createMarker(random: () => number): string {
     return `${MARKER_PREFIX}${digits}${randomDigit(random, 1)}`
 }
 
+/**
+ * Fills the alert form for a target price above marker, each field through
+ * the selector bind makes of it, so a field whose element bind refuses
+ * throws before anything is written into it or into any later field.
+ *
+ * @param pageActions
+ * @param bind wraps each field's selector, as an OriginBoundSelector
+ * @param instrumentId the instrument option to select
+ * @param marker the threshold text to enter
+ */
 async function fillAlertForm(
     pageActions: IPageActions,
+    bind: (selector: ISelector) => ISelector,
     instrumentId: string,
     marker: string
 ): Promise<void> {
     await pageActions.selectOption(
-        selectors.portfolioInsightsPage_alertType,
+        bind(selectors.portfolioInsightsPage_alertType),
         "TARGET_PRICE"
     )
     await pageActions.shortDelay()
     await pageActions.selectOption(
-        selectors.portfolioInsightsPage_alertInstrument,
+        bind(selectors.portfolioInsightsPage_alertInstrument),
         instrumentId
     )
     await pageActions.shortDelay()
     await pageActions.selectOption(
-        selectors.portfolioInsightsPage_alertDirection,
+        bind(selectors.portfolioInsightsPage_alertDirection),
         "ABOVE"
     )
     await pageActions.shortDelay()
     await pageActions.input(
-        selectors.portfolioInsightsPage_alertThreshold,
+        bind(selectors.portfolioInsightsPage_alertThreshold),
         marker
     )
     await pageActions.shortDelay()
 }
 
 /**
+ * The error openPageAndRunOwnedAlert and createAndDeleteOwnedAlert raise
+ * first, before any other step, when the page actions' setupPage hands over
+ * no page. Without it neither the page's origin nor the create response can
+ * be watched, so it always propagates, with nothing filled or submitted.
+ */
+export const CREATE_RESPONSES_UNWATCHED =
+    "Page setup handed over no page, so the create response cannot be watched; no alert submitted"
+
+/**
+ * What the alert steps throw when the page's document is not at the
+ * configured origin, or has left it since the lifecycle started: before the
+ * page opens, as the lifecycle starts, when the wait for the options ends
+ * without them, and when an OriginBoundSelector refuses an element, before
+ * it is filled or clicked. It names no part of either origin: the configured
+ * URL can carry a secret, and the document's origin is untrusted.
+ */
+export const ALERT_DOCUMENT_OFF_ORIGIN =
+    "Browser document not at the configured EasyTrade origin; nothing filled or clicked in it"
+
+/**
+ * The error carrying ALERT_DOCUMENT_OFF_ORIGIN. Only this module creates it,
+ * so a check for it cannot be met by an error a page raises.
+ */
+class DocumentOffOriginError extends Error {
+    constructor() {
+        super(ALERT_DOCUMENT_OFF_ORIGIN)
+    }
+}
+
+/**
+ * The path of the alerts collection, to which the frontend posts a create at
+ * its document's origin.
+ */
+const ALERTS_COLLECTION_PATH = ALERTS_API_PATH.slice(0, -1)
+
+/** The status of the broker's answer to a create it made. */
+const CREATED_STATUS = 201
+
+/** What a request must match to be this visit's own create. */
+type CreateSubmission = {
+    /** the alerts collection at the configured origin, as an exact href */
+    endpoint: string
+    /** the threshold text the visit typed */
+    marker: string
+}
+
+/** The create responses watched on the visit's page. */
+type CreateWatch = {
+    /** the ids the 201s of this visit's own create requests carry */
+    readonly ids: ReadonlySet<string>
+    /** stops watching; the ids already kept stay */
+    detach(): void
+}
+
+/** The visit's page held to the configured origin, as pinOrigin arms it. */
+type OriginPin = {
+    /**
+     * Whether the page's main frame is at the origin now and no navigation
+     * of it has led anywhere else since the pin was armed.
+     */
+    atOrigin(): boolean
+    /** Stops watching navigations. */
+    detach(): void
+}
+
+/**
+ * The Puppeteer page behind pageActions, through setupPage, the one member of
+ * IPageActions that hands it over. Throws CREATE_RESPONSES_UNWATCHED when
+ * setupPage returns without calling its setup.
+ */
+async function pageOf(pageActions: IPageActions): Promise<Page> {
+    const handed: { page?: Page } = {}
+    await pageActions.setupPage(async (page) => {
+        handed.page = page
+    })
+    if (handed.page === undefined) {
+        throw new Error(CREATE_RESPONSES_UNWATCHED)
+    }
+    return handed.page
+}
+
+/**
+ * Holds page to origin from now until detach. The pin fails for good once a
+ * navigation of the main frame commits a document anywhere else, even when a
+ * later one returns to origin, and fails while the main frame's URL is
+ * anywhere else. An opaque origin is never held: about:blank and data:
+ * documents all share it.
+ *
+ * @param page the visit's page
+ * @param origin the configured origin, as URL.origin gives it
+ */
+function pinOrigin(page: Page, origin: string): OriginPin {
+    let left = false
+    const listener = (frame: Frame): void => {
+        if (frame === page.mainFrame() && !isAtOrigin(frame.url(), origin)) {
+            left = true
+        }
+    }
+    page.on("framenavigated", listener)
+    return {
+        atOrigin: () => !left && isAtOrigin(page.url(), origin),
+        detach: () => {
+            page.off("framenavigated", listener)
+        },
+    }
+}
+
+/**
+ * Watches the requests and responses of page, from now until detach, and
+ * keeps the id of each response that confirmedCreateId finds to be the 201
+ * of this visit's own create request. A request is this visit's own only
+ * when, as it is sent, it is a POST to exactly the alerts collection at url's
+ * origin, not a navigation and not redirected, sent by the page's main frame
+ * while pin holds; a response whose request was not seen so is never
+ * counted. Neither listener throws or leaves a rejection: the request checks
+ * read Puppeteer's own record of the request, and confirmedCreateId answers
+ * instead of throwing.
+ *
+ * @param page the visit's page, watched before the submit click
+ * @param pin holds page to url's origin
+ * @param url EasyTrade base url
+ * @param marker the threshold text the visit typed
+ * @param logger receives the debug line of a response body that is unreadable
+ */
+function watchCreateResponses(
+    page: Page,
+    pin: OriginPin,
+    url: URL,
+    marker: string,
+    logger: Logger
+): CreateWatch {
+    const ids = new Set<string>()
+    const sent = new WeakSet<HTTPRequest>()
+    const submission: CreateSubmission = {
+        endpoint: new URL(ALERTS_COLLECTION_PATH, url).href,
+        marker,
+    }
+    const onRequest = (request: HTTPRequest): void => {
+        if (
+            request.method() === "POST" &&
+            request.url() === submission.endpoint &&
+            !request.isNavigationRequest() &&
+            request.redirectChain().length === 0 &&
+            request.frame() === page.mainFrame() &&
+            pin.atOrigin()
+        ) {
+            sent.add(request)
+        }
+    }
+    const onResponse = (response: HTTPResponse): void => {
+        void confirmedCreateId(response, sent, submission, logger).then(
+            (id) => {
+                if (id !== undefined) {
+                    ids.add(id)
+                }
+            }
+        )
+    }
+    page.on("request", onRequest)
+    page.on("response", onResponse)
+    return {
+        ids,
+        detach: () => {
+            page.off("request", onRequest)
+            page.off("response", onResponse)
+        },
+    }
+}
+
+/**
+ * The id response carries when it answers this visit's own create, otherwise
+ * undefined. It does only when its request is one of sent, the create
+ * requests watchCreateResponses saw this visit send, its status is 201, the
+ * request body's threshold token is the marker as typed, and its body is a
+ * JSON object with a UUID `id`.
+ *
+ * Never throws: a read of either body that fails is logged at debug, the
+ * message naming only the error's name and the entry carrying the error
+ * object, and answers undefined. A body that is not JSON answers undefined
+ * without a line, so no parser message quoting it reaches the log.
+ */
+async function confirmedCreateId(
+    response: HTTPResponse,
+    sent: WeakSet<HTTPRequest>,
+    submission: CreateSubmission,
+    logger: Logger
+): Promise<string | undefined> {
+    try {
+        const request = response.request()
+        if (
+            !sent.has(request) ||
+            response.status() !== CREATED_STATUS ||
+            thresholdToken(await requestBody(request)) !== submission.marker
+        ) {
+            return undefined
+        }
+        const id = readProperty(parsedJson(await response.text()), "id")
+        return typeof id === "string" && UUID_PATTERN.test(id) ? id : undefined
+    } catch (error) {
+        logger.debug(
+            `Create response for threshold [${submission.marker}] unreadable, not counted: error [${errorName(error)}]`,
+            { error }
+        )
+        return undefined
+    }
+}
+
+/**
+ * The request's body as the browser reported it, fetched from the browser
+ * when the request only notes that it has one.
+ */
+async function requestBody(request: HTTPRequest): Promise<string | undefined> {
+    const body = request.postData()
+    if (body !== undefined || !request.hasPostData()) {
+        return body
+    }
+    return await request.fetchPostData()
+}
+
+/**
+ * The source text of the `threshold` member of the object a JSON body is, or
+ * undefined when there is none: also when the body's value is not an object,
+ * or holds a `threshold` member only in an object nested in it. The text is
+ * compared as written, because the frontend sends the typed threshold as an
+ * unquoted number token, and a parsed number would stand for every text that
+ * rounds to it.
+ *
+ * The parser's reviver records the source text by the object holding the
+ * member, and only objects are recorded, so the body's value, looked up
+ * whatever it is, answers only for an object with a member of its own.
+ */
+function thresholdToken(body: string | undefined): string | undefined {
+    if (body === undefined) {
+        return undefined
+    }
+    const sources = new Map<unknown, string>()
+    let root: unknown
+    try {
+        root = JSON.parse(
+            body,
+            function (
+                this: object,
+                key: string,
+                value: unknown,
+                context?: { source?: string }
+            ): unknown {
+                if (key === "threshold" && context?.source !== undefined) {
+                    sources.set(this, context.source)
+                }
+                return value
+            }
+        )
+    } catch {
+        return undefined
+    }
+    return sources.get(root)
+}
+
+/** The JSON value of text, or undefined when text is not JSON. */
+function parsedJson(text: string): unknown {
+    try {
+        return JSON.parse(text)
+    } catch {
+        return undefined
+    }
+}
+
+/**
+ * Whether location, a page or frame URL, is at origin. Never at the opaque
+ * origin "null", which every about:blank and data: document shares.
+ */
+function isAtOrigin(location: string, origin: string): boolean {
+    return origin !== "null" && URL.parse(location)?.origin === origin
+}
+
+/**
  * Polls the created-id output of this marker within the presence budget and
- * returns the id it carries; undefined when it never shows a UUID. A read
- * that throws, or yields no UUID, counts as not yet confirmed.
+ * returns the id it carries once that id is confirmed: pin still holds the
+ * page to the configured origin when the id is read, and the 201 of one of
+ * this visit's own create requests carries exactly that id. Undefined when
+ * no confirmed id shows within the budget. A read that throws, yields no UUID
+ * or yields an id not confirmed yet counts as not yet confirmed; why the last
+ * id read stayed unconfirmed is logged at debug once the budget ends.
  */
 async function readCreatedAlertId(
     pageActions: IPageActions,
+    watch: CreateWatch,
+    pin: OriginPin,
     marker: string,
     logger: Logger
 ): Promise<string | undefined> {
     const output = selectors.portfolioInsightsPage_createdAlert(marker)
-    return await pollBounded(pageActions, async () => {
+    let unconfirmed: string | undefined
+    const id = await pollBounded(pageActions, async () => {
         if (!(await pageActions.isSelectorPresent(output))) {
             return undefined
         }
+        let shown: string | undefined
         try {
-            return await readAlertId(pageActions, output)
+            shown = await readAlertId(pageActions, output)
         } catch (error) {
             logger.debug(
                 `Created alert output for threshold [${marker}] unreadable, retrying`,
@@ -1587,7 +2107,25 @@ async function readCreatedAlertId(
             )
             return undefined
         }
+        if (shown === undefined) {
+            return undefined
+        }
+        if (!pin.atOrigin()) {
+            unconfirmed = "page not at the configured origin"
+            return undefined
+        }
+        if (!watch.ids.has(shown)) {
+            unconfirmed = "no create response of this visit carries its id"
+            return undefined
+        }
+        return shown
     })
+    if (id === undefined && unconfirmed !== undefined) {
+        logger.debug(
+            `Created alert output for threshold [${marker}] not confirmed: ${unconfirmed}`
+        )
+    }
+    return id
 }
 
 /**
@@ -1617,25 +2155,58 @@ async function readAlertId(
 
 /**
  * Deletes the alert through its own row; true only once the deleted-id
- * output for this id confirms it.
+ * output for this id confirms it. The row's delete button is clicked through
+ * the selector bind makes of it, so only a button verified in a document at
+ * the configured origin is clicked, and the output counts only while pin
+ * still holds the page to that origin. A refused button, or a pin that has
+ * failed by the end of the waits, is logged at warn and answers false, so
+ * the API fallback decides; any other error of the click propagates.
+ *
+ * @param pageActions
+ * @param bind wraps the delete button's selector, as an OriginBoundSelector
+ * @param id the confirmed id of the visit's own alert
+ * @param pin holds the page to the configured origin
+ * @param logger
  */
 async function deleteThroughUi(
     pageActions: IPageActions,
-    id: string
+    bind: (selector: ISelector) => ISelector,
+    id: string,
+    pin: OriginPin,
+    logger: Logger
 ): Promise<boolean> {
+    let deleted = false
     if (
-        !(await waitForPresence(
+        await waitForPresence(
             pageActions,
             selectors.portfolioInsightsPage_alertRow(id)
-        ))
+        )
     ) {
+        try {
+            await pageActions.click(
+                bind(selectors.portfolioInsightsPage_alertRowDelete(id))
+            )
+        } catch (error) {
+            if (!(error instanceof DocumentOffOriginError)) {
+                throw error
+            }
+            logger.warn(uiDeletionOffOrigin(id), { error })
+            return false
+        }
+        deleted = await waitForPresence(
+            pageActions,
+            selectors.portfolioInsightsPage_deletedAlert(id)
+        )
+    }
+    if (!pin.atOrigin()) {
+        logger.warn(uiDeletionOffOrigin(id))
         return false
     }
-    await pageActions.click(selectors.portfolioInsightsPage_alertRowDelete(id))
-    return await waitForPresence(
-        pageActions,
-        selectors.portfolioInsightsPage_deletedAlert(id)
-    )
+    return deleted
+}
+
+function uiDeletionOffOrigin(id: string): string {
+    return `UI deletion of alert [${id}] stopped, page not at the configured origin, using the api`
 }
 
 /**

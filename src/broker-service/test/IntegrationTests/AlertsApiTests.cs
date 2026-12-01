@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using EasyTrade.BrokerService.Entities.Alerts;
 using EasyTrade.BrokerService.Entities.Alerts.Controllers;
@@ -8,11 +9,13 @@ using EasyTrade.BrokerService.Entities.Alerts.DTO;
 using EasyTrade.BrokerService.Entities.Alerts.Repository;
 using EasyTrade.BrokerService.Entities.Alerts.Service;
 using EasyTrade.BrokerService.Entities.Balances;
+using EasyTrade.BrokerService.Entities.Balances.DTO;
 using EasyTrade.BrokerService.Entities.Balances.Repository;
 using EasyTrade.BrokerService.Entities.Instruments;
 using EasyTrade.BrokerService.Entities.Instruments.Repository;
 using EasyTrade.BrokerService.Entities.Prices.ServiceConnector;
 using EasyTrade.BrokerService.Entities.Products.Repository;
+using EasyTrade.BrokerService.Entities.Trades.DTO;
 using EasyTrade.BrokerService.Entities.Trades.Repository;
 using EasyTrade.BrokerService.ExceptionHandling;
 using EasyTrade.BrokerService.ExceptionHandling.Exceptions;
@@ -20,27 +23,35 @@ using EasyTrade.BrokerService.Helpers;
 using EasyTrade.BrokerService.Test.Fakes;
 using Grpc.Core;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.Formatters;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Matching;
 using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Primitives;
 
 namespace EasyTrade.BrokerService.Test.IntegrationTests
 {
     /// <summary>
     /// The six <c>/v1/alerts</c> endpoints over real HTTP on a composed host: the feature gate,
-    /// model binding with the exact threshold token, the CRUD rules, the error mapping and the
-    /// <c>{"results": [...]}</c> list shape. Every body is sent as raw JSON text, so threshold
-    /// tokens reach the converter byte for byte. The response-metadata case reads the same
-    /// host's ApiExplorer instead of sending a request, the notifications routing-policy cases
-    /// call the policy with what no request can produce, and the filter-binder case runs the
-    /// notifications filter's binder directly, since no response shows the model-state entry it
-    /// records.
+    /// model binding with the exact threshold token, member names given once per JSON object and
+    /// the body budget, the connection an over-budget refusal closes, the CRUD rules, the error
+    /// mapping and the <c>{"results": [...]}</c> list shape. Every body is sent as raw JSON text,
+    /// so threshold tokens reach the converter byte for byte. The response-metadata case reads
+    /// the same host's ApiExplorer instead of sending a request, the notifications
+    /// routing-policy cases call the policy with what no request can produce, and the
+    /// filter-binder case runs the notifications filter's binder directly, since no response
+    /// shows the model-state entry it records. The
+    /// <see cref="AlertController.AlertBodyInputFormatter"/> cases call the formatter directly
+    /// over in-memory requests, for the paths, encodings, protocols and server limits a request
+    /// to this host cannot vary.
     /// </summary>
     [Collection(BrokerHostCollection.Name)]
     public class AlertsApiTests
@@ -73,6 +84,17 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             RepeatedBlankUnacknowledgedQuery,
             RepeatedWhitespaceUnacknowledgedQuery,
             TwoNonBooleanUnacknowledgedQuery,
+            RepeatedCreateMember,
+            RepeatedAccountId,
+            CaseVariantRepeatedCreateMember,
+            RepeatedUpdateMember,
+            RepeatedUnknownCreateMember,
+            RepeatedUnknownUpdateMember,
+            NestedRepeatedCreateMember,
+            EscapedRepeatedCreateMember,
+            OverBudgetDeclaredCreateBody,
+            OverBudgetUndeclaredCreateBody,
+            OverBudgetUndeclaredUpdateBody,
         }
 
         /// <summary>A create request one rule of <c>POST /v1/alerts</c> rejects with 400.</summary>
@@ -135,12 +157,24 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         private const string DisableBody = """{"enabled":false}""";
         private const string EmptyResultsBody = """{"results":[]}""";
         private const decimal HeldQuantity = 5m;
+        private const long BodyBudget = AlertController.AlertBodyInputFormatter.BodyBudgetBytes;
+
+        // The framing the client puts around a body near the budget that it streams as one
+        // chunk: "3ff3\r\n" before it, "\r\n" after it and the "0\r\n\r\n" end. The server
+        // counts it against the budget too.
+        private const long OneChunkFraming = 13;
 
         // The framework's message for a [BindRequired] accountId that binding left without a value.
         private const string AccountIdNotBound =
             "A value for the 'accountId' parameter or property was not provided.";
 
         private static readonly Guid ProductId = new("b2000000-0000-4000-8000-000000000001");
+
+        private static readonly string OverBudgetMessage =
+            $"The request body must not be larger than {BodyBudget} bytes.";
+
+        private static readonly IModelMetadataProvider MetadataProvider =
+            new EmptyModelMetadataProvider();
 
         // Older than every time the fake's default clock stamps.
         private static readonly DateTimeOffset CreatedTime = FakeAlertRepository.BaseTime.AddDays(
@@ -311,6 +345,28 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         [InlineData(UnbindableRequest.RepeatedWhitespaceUnacknowledgedQuery, true)]
         [InlineData(UnbindableRequest.TwoNonBooleanUnacknowledgedQuery, false)]
         [InlineData(UnbindableRequest.TwoNonBooleanUnacknowledgedQuery, true)]
+        [InlineData(UnbindableRequest.RepeatedCreateMember, false)]
+        [InlineData(UnbindableRequest.RepeatedCreateMember, true)]
+        [InlineData(UnbindableRequest.RepeatedAccountId, false)]
+        [InlineData(UnbindableRequest.RepeatedAccountId, true)]
+        [InlineData(UnbindableRequest.CaseVariantRepeatedCreateMember, false)]
+        [InlineData(UnbindableRequest.CaseVariantRepeatedCreateMember, true)]
+        [InlineData(UnbindableRequest.RepeatedUpdateMember, false)]
+        [InlineData(UnbindableRequest.RepeatedUpdateMember, true)]
+        [InlineData(UnbindableRequest.RepeatedUnknownCreateMember, false)]
+        [InlineData(UnbindableRequest.RepeatedUnknownCreateMember, true)]
+        [InlineData(UnbindableRequest.RepeatedUnknownUpdateMember, false)]
+        [InlineData(UnbindableRequest.RepeatedUnknownUpdateMember, true)]
+        [InlineData(UnbindableRequest.NestedRepeatedCreateMember, false)]
+        [InlineData(UnbindableRequest.NestedRepeatedCreateMember, true)]
+        [InlineData(UnbindableRequest.EscapedRepeatedCreateMember, false)]
+        [InlineData(UnbindableRequest.EscapedRepeatedCreateMember, true)]
+        [InlineData(UnbindableRequest.OverBudgetDeclaredCreateBody, false)]
+        [InlineData(UnbindableRequest.OverBudgetDeclaredCreateBody, true)]
+        [InlineData(UnbindableRequest.OverBudgetUndeclaredCreateBody, false)]
+        [InlineData(UnbindableRequest.OverBudgetUndeclaredCreateBody, true)]
+        [InlineData(UnbindableRequest.OverBudgetUndeclaredUpdateBody, false)]
+        [InlineData(UnbindableRequest.OverBudgetUndeclaredUpdateBody, true)]
         public async Task AlertEndpoints_UnbindableRequest_ShouldMatchFlagState(
             UnbindableRequest request,
             bool featureEnabled
@@ -396,6 +452,79 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     NotificationsPath(fixture.AccountId, "maybe", "nope"),
                     null
                 ),
+                // Bound last-value-wins, each of these would pass every rule with the last value.
+                UnbindableRequest.RepeatedCreateMember => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    """{"type":"' OR '1'='1","""
+                        + CreateBody(fixture.AccountId, fixture.InstrumentId)[1..]
+                ),
+                UnbindableRequest.RepeatedAccountId => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    $$"""{"accountId":"{{Guid.NewGuid()}}","""
+                        + CreateBody(fixture.AccountId, fixture.InstrumentId)[1..]
+                ),
+                // Member names match case-insensitively, so a variant spelling is the same member.
+                UnbindableRequest.CaseVariantRepeatedCreateMember => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    CreateBody(fixture.AccountId, fixture.InstrumentId)[..^1]
+                        + ""","Type":"PROFIT_LOSS"}"""
+                ),
+                UnbindableRequest.RepeatedUpdateMember => new(
+                    HttpMethod.Patch,
+                    $"{AlertsPath}/{Guid.NewGuid()}",
+                    """{"enabled":false,"enabled":true}"""
+                ),
+                // A member no alert body declares binds nothing, yet repeated it still makes the
+                // body ambiguous.
+                UnbindableRequest.RepeatedUnknownCreateMember => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    CreateBody(fixture.AccountId, fixture.InstrumentId)[..^1] + ""","x":1,"x":2}"""
+                ),
+                UnbindableRequest.RepeatedUnknownUpdateMember => new(
+                    HttpMethod.Patch,
+                    $"{AlertsPath}/{Guid.NewGuid()}",
+                    """{"enabled":true,"x":1,"x":2}"""
+                ),
+                // Names repeat within any object, at any depth and in any letter case.
+                UnbindableRequest.NestedRepeatedCreateMember => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    CreateBody(fixture.AccountId, fixture.InstrumentId)[..^1]
+                        + ""","meta":{"k":1,"K":2}}"""
+                ),
+                // Names compare unescaped, so an escaped spelling is the same member.
+                UnbindableRequest.EscapedRepeatedCreateMember => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    CreateBody(fixture.AccountId, fixture.InstrumentId)[..^1]
+                        + ""","t\u0079pe":"PROFIT_LOSS"}"""
+                ),
+                // One byte past the budget, in a member binding would otherwise skip; streamed,
+                // one byte past it on the wire.
+                UnbindableRequest.OverBudgetDeclaredCreateBody => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    PadBody(CreateBody(fixture.AccountId, fixture.InstrumentId), BodyBudget + 1)
+                ),
+                UnbindableRequest.OverBudgetUndeclaredCreateBody => new(
+                    HttpMethod.Post,
+                    AlertsPath,
+                    PadBody(
+                        CreateBody(fixture.AccountId, fixture.InstrumentId),
+                        BodyBudget - OneChunkFraming + 1
+                    ),
+                    UndeclaredLength: true
+                ),
+                UnbindableRequest.OverBudgetUndeclaredUpdateBody => new(
+                    HttpMethod.Patch,
+                    $"{AlertsPath}/{Guid.NewGuid()}",
+                    PadBody(EnableBody, BodyBudget - OneChunkFraming + 1),
+                    UndeclaredLength: true
+                ),
                 _ => throw new ArgumentOutOfRangeException(nameof(request), request, null),
             };
             // The one query parameter binding rejects, with its exact messages; null for the body
@@ -432,6 +561,42 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 ),
                 _ => null,
             };
+            // The error the alert body read records, as its key and its message, beside the
+            // framework's required-parameter error for the unbound body; null for the other
+            // requests. A repeat's key is its second occurrence's path, spelled unescaped.
+            (string Key, string Message)? bodyError = request switch
+            {
+                UnbindableRequest.RepeatedCreateMember
+                or UnbindableRequest.EscapedRepeatedCreateMember => (
+                    "$.type",
+                    RepeatedMemberMessage("type")
+                ),
+                UnbindableRequest.RepeatedAccountId => (
+                    "$.accountId",
+                    RepeatedMemberMessage("accountId")
+                ),
+                UnbindableRequest.CaseVariantRepeatedCreateMember => (
+                    "$.Type",
+                    RepeatedMemberMessage("Type")
+                ),
+                UnbindableRequest.RepeatedUpdateMember => (
+                    "$.enabled",
+                    RepeatedMemberMessage("enabled")
+                ),
+                UnbindableRequest.RepeatedUnknownCreateMember
+                or UnbindableRequest.RepeatedUnknownUpdateMember => (
+                    "$.x",
+                    RepeatedMemberMessage("x")
+                ),
+                UnbindableRequest.NestedRepeatedCreateMember => (
+                    "$.meta.K",
+                    RepeatedMemberMessage("K")
+                ),
+                UnbindableRequest.OverBudgetDeclaredCreateBody
+                or UnbindableRequest.OverBudgetUndeclaredCreateBody
+                or UnbindableRequest.OverBudgetUndeclaredUpdateBody => ("", OverBudgetMessage),
+                _ => null,
+            };
 
             // Act
             using HttpResponseMessage response = await SendAsync(host, unbindable);
@@ -440,6 +605,23 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             if (featureEnabled)
             {
                 await AssertBindingProblemAsync(response, rejected);
+                if (bodyError is (string key, string message))
+                {
+                    JsonElement errors = (await BrokerTestHost.ReadJsonAsync(response)).GetProperty(
+                        "errors"
+                    );
+                    Assert.Equal(
+                        new[] { key, "request" }.Order(StringComparer.Ordinal),
+                        errors
+                            .EnumerateObject()
+                            .Select(error => error.Name)
+                            .Order(StringComparer.Ordinal)
+                    );
+                    Assert.Equal(
+                        message,
+                        Assert.Single(errors.GetProperty(key).EnumerateArray()).GetString()
+                    );
+                }
             }
             else
             {
@@ -911,6 +1093,90 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Equal(thresholdToken, threshold.GetRawText());
             Assert.Equal(expected, threshold.GetDecimal());
             Assert.Equal(expected, Assert.Single(host.Alerts.All()).Threshold);
+        }
+
+        // The budget is inclusive: a declared body is held to it, and a streamed one is held to
+        // it on the wire, chunk framing included.
+        [Theory]
+        [InlineData(false, BodyBudget)]
+        [InlineData(true, BodyBudget - OneChunkFraming)]
+        public async Task CreateAlert_BodyAtBudget_ShouldCreate(
+            bool undeclaredLength,
+            long bodyLength
+        )
+        {
+            // Arrange
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            host.Flag.SetEnabled(true);
+            AccountFixture fixture = SeedAccount(host, HeldQuantity);
+            string body = PadBody(CreateBody(fixture.AccountId, fixture.InstrumentId), bodyLength);
+
+            // Act
+            using HttpResponseMessage response = await SendAsync(
+                host,
+                new AlertRequest(HttpMethod.Post, AlertsPath, body, undeclaredLength)
+            );
+
+            // Assert
+            await AssertStatusAsync(response, HttpStatusCode.Created);
+            Alert stored = Assert.Single(host.Alerts.All());
+            Assert.Equal(
+                (fixture.AccountId, fixture.InstrumentId, AlertType.TARGET_PRICE, 100m),
+                (stored.AccountId, stored.InstrumentId, stored.Type, stored.Threshold)
+            );
+        }
+
+        // A refused over-budget body is left unread, so the server cannot drain it and closes the
+        // connection after the 400. The 400 says so, and the same client's next request, on a new
+        // connection, is answered instead of failing on the closed one.
+        [Theory]
+        [InlineData("POST", false)]
+        [InlineData("POST", true)]
+        [InlineData("PATCH", true)]
+        public async Task AlertWriteAction_OverBudgetBody_ShouldCloseConnectionAndServeNextRequest(
+            string method,
+            bool undeclaredLength
+        )
+        {
+            // Arrange: one byte past the budget, on the wire for a streamed body.
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            host.Flag.SetEnabled(true);
+            AccountFixture fixture = SeedAccount(host, HeldQuantity);
+            long length = undeclaredLength ? BodyBudget - OneChunkFraming + 1 : BodyBudget + 1;
+            AlertRequest overBudget =
+                method == HttpMethod.Post.Method
+                    ? new(
+                        HttpMethod.Post,
+                        AlertsPath,
+                        PadBody(CreateBody(fixture.AccountId, fixture.InstrumentId), length),
+                        undeclaredLength
+                    )
+                    : new(
+                        HttpMethod.Patch,
+                        $"{AlertsPath}/{Guid.NewGuid()}",
+                        PadBody(EnableBody, length),
+                        undeclaredLength
+                    );
+            AlertRequest valid = new(
+                HttpMethod.Post,
+                AlertsPath,
+                CreateBody(fixture.AccountId, fixture.InstrumentId)
+            );
+
+            // Act
+            using HttpResponseMessage refused = await SendAsync(host, overBudget);
+            using HttpResponseMessage next = await SendAsync(host, valid);
+
+            // Assert
+            await AssertBindingProblemAsync(refused);
+            Assert.True(refused.Headers.ConnectionClose);
+            await AssertStatusAsync(next, HttpStatusCode.Created);
+            Assert.NotEqual(true, next.Headers.ConnectionClose);
+            Alert stored = Assert.Single(host.Alerts.All());
+            Assert.Equal(
+                (fixture.AccountId, fixture.InstrumentId),
+                (stored.AccountId, stored.InstrumentId)
+            );
         }
 
         [Theory]
@@ -1855,6 +2121,618 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 badRequest.Description,
                 StringComparison.Ordinal
             );
+            // The alert body read's two failures, with the budget the formatter enforces.
+            Assert.Contains(
+                "a member name given twice in one JSON object",
+                badRequest.Description,
+                StringComparison.Ordinal
+            );
+            Assert.Contains(
+                $"a body over the {BodyBudget}-byte budget",
+                badRequest.Description,
+                StringComparison.Ordinal
+            );
+        }
+
+        // The cases below call the alert body formatter directly over in-memory requests.
+
+        // The two alert request bodies, and none of the bodies the existing endpoints bind.
+        [Theory]
+        [InlineData(typeof(CreateAlertDTO), true)]
+        [InlineData(typeof(UpdateAlertDTO), true)]
+        [InlineData(typeof(AlertDTO), false)]
+        [InlineData(typeof(DepositMoneyDTO), false)]
+        [InlineData(typeof(QuickTradeDTO), false)]
+        [InlineData(typeof(object), false)]
+        public void CanRead_ModelType_ShouldReadOnlyAlertRequestBodies(
+            Type modelType,
+            bool expected
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            InputFormatterContext context = CreateFormatterContext(modelType, "{}");
+
+            // Act
+            bool canRead = formatter.CanRead(context);
+
+            // Assert
+            Assert.Equal(expected, canRead);
+        }
+
+        // Declared or not, at any depth, a repeat fails the read before anything binds. The key
+        // is the second occurrence's path in System.Text.Json's format, with the name unescaped
+        // and spelled as that occurrence spells it; a name holding a path character is bracketed.
+        [Theory]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"type":"' OR '1'='1","type":"TARGET_PRICE"}""",
+            "$.type",
+            "type"
+        )]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"type":"TARGET_PRICE","Type":"PROFIT_LOSS"}""",
+            "$.Type",
+            "Type"
+        )]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            "{\"accountId\":\"a0000000-0000-4000-8000-000000000001\","
+                + "\"accountId\":\"a0000000-0000-4000-8000-000000000000\"}",
+            "$.accountId",
+            "accountId"
+        )]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"threshold":1,"threshold":-5}""",
+            "$.threshold",
+            "threshold"
+        )]
+        [InlineData(
+            typeof(UpdateAlertDTO),
+            """{"enabled":false,"enabled":true}""",
+            "$.enabled",
+            "enabled"
+        )]
+        [InlineData(
+            typeof(UpdateAlertDTO),
+            """{"enabled":false,"ENABLED":true}""",
+            "$.ENABLED",
+            "ENABLED"
+        )]
+        // A member the type does not declare, after a complete, valid create body.
+        [InlineData(
+            typeof(CreateAlertDTO),
+            "{\"accountId\":\"a0000000-0000-4000-8000-000000000000\",\"type\":\"TARGET_PRICE\","
+                + "\"instrumentId\":\"c0000000-0000-4000-8000-000000000001\","
+                + "\"direction\":\"ABOVE\",\"threshold\":100.5,\"x\":1,\"x\":2}",
+            "$.x",
+            "x"
+        )]
+        [InlineData(typeof(UpdateAlertDTO), """{"enabled":true,"x":1,"X":2}""", "$.X", "X")]
+        [InlineData(typeof(CreateAlertDTO), """{"meta":{"k":1,"K":2}}""", "$.meta.K", "K")]
+        [InlineData(typeof(CreateAlertDTO), """{"a":{"b":{"c":1,"c":2}}}""", "$.a.b.c", "c")]
+        // Each object has its own names, so the first repeat is in the root, once both close.
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"a":{"k":1},"b":{"k":2},"k":3,"b":4}""",
+            "$.b",
+            "b"
+        )]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"list":[1,{"k":1},{"k":1,"k":2}]}""",
+            "$.list[2].k",
+            "k"
+        )]
+        [InlineData(typeof(CreateAlertDTO), """[{"k":1,"k":2}]""", "$[0].k", "k")]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"m":[[0],["s",{"k":1,"k":2}]]}""",
+            "$.m[1][1].k",
+            "k"
+        )]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"type":"TARGET_PRICE","t\u0079pe":"PROFIT_LOSS"}""",
+            "$.type",
+            "type"
+        )]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"\u0074ype":"TARGET_PRICE","TYPE":"PROFIT_LOSS"}""",
+            "$.TYPE",
+            "TYPE"
+        )]
+        [InlineData(typeof(CreateAlertDTO), """{"na me":1,"NA ME":2}""", "$['NA ME']", "NA ME")]
+        [InlineData(
+            typeof(CreateAlertDTO),
+            """{"o'k":{"a.b":1,"a.b":2}}""",
+            "$['o'k']['a.b']",
+            "a.b"
+        )]
+        [InlineData(typeof(CreateAlertDTO), """{"a\tb":1,"a\u0009b":2}""", "$['a\tb']", "a\tb")]
+        [InlineData(typeof(CreateAlertDTO), """{"":1,"":2}""", "$.", "")]
+        public async Task ReadAsync_RepeatedMember_ShouldFailAtSecondOccurrence(
+            Type modelType,
+            string body,
+            string expectedKey,
+            string expectedName
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            InputFormatterContext context = CreateFormatterContext(modelType, body);
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.False(result.IsModelSet);
+            Assert.Equal([expectedKey], context.ModelState.Keys);
+            ModelError error = Assert.Single(context.ModelState[expectedKey]!.Errors);
+            Assert.Equal(RepeatedMemberMessage(expectedName), error.ErrorMessage);
+            // The body was read whole, so the connection can carry the next request.
+            Assert.False(context.HttpContext.Response.Headers.ContainsKey("Connection"));
+        }
+
+        // A name that cannot be read as a string: bytes that are not UTF-8, which the serializer
+        // skips as an unknown member, or an escaped lone surrogate. It is read with each invalid
+        // sequence as U+FFFD and each escape decoded, so a repeat of it, and a repeat after it,
+        // are still found. Each body is sent as Latin-1, so \u00FF stands for the byte 0xFF.
+        [Theory]
+        [InlineData("{\"x\u00FF\":1,\"X\u00FF\":2}", "$.X\uFFFD", "X\uFFFD")]
+        [InlineData("{\"\u00FF\":1,\"type\":\"a\",\"TYPE\":\"b\"}", "$.TYPE", "TYPE")]
+        [InlineData("{\"\\ud800\":1,\"k\":1,\"k\":2}", "$.k", "k")]
+        [InlineData("{\"\\u0061\u00FF\":1,\"a\u00FF\":2}", "$.a\uFFFD", "a\uFFFD")]
+        [InlineData(
+            "{\"\\b\\f\\n\\r\\t\\\"\\\\\\/\u00FF\":1,"
+                + "\"\\u0008\\u000C\\u000A\\u000D\\u0009\\u0022\\u005C\\u002F\u00FF\":2}",
+            "$['\b\f\n\r\t\"\\/\uFFFD']",
+            "\b\f\n\r\t\"\\/\uFFFD"
+        )]
+        public async Task ReadAsync_NameUnreadableAsString_ShouldStillFindRepeat(
+            string latin1Body,
+            string expectedKey,
+            string expectedName
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(CreateAlertDTO),
+                Encoding.Latin1.GetBytes(latin1Body),
+                "application/json"
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.Equal([expectedKey], context.ModelState.Keys);
+            ModelError error = Assert.Single(context.ModelState[expectedKey]!.Errors);
+            Assert.Equal(RepeatedMemberMessage(expectedName), error.ErrorMessage);
+        }
+
+        // The scan reads the text the serializer reads: a UTF-16 body as UTF-8, and either one
+        // after its byte order mark.
+        [Theory]
+        [InlineData("utf-8", true)]
+        [InlineData("utf-16", false)]
+        [InlineData("utf-16", true)]
+        public async Task ReadAsync_EncodedBodyWithRepeat_ShouldFailAtSecondOccurrence(
+            string charset,
+            bool byteOrderMark
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(UpdateAlertDTO),
+                EncodeBody("""{"enabled":true,"Enabled":false}""", charset, byteOrderMark),
+                $"application/json; charset={charset}"
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.Equal(["$.Enabled"], context.ModelState.Keys);
+            ModelError error = Assert.Single(context.ModelState["$.Enabled"]!.Errors);
+            Assert.Equal(RepeatedMemberMessage("Enabled"), error.ErrorMessage);
+        }
+
+        // A name given again only in another object repeats nothing, so the binding read, from
+        // the start of the body the scan read, binds it in any encoding.
+        [Theory]
+        [InlineData(
+            """{"enabled":true,"meta":{"enabled":1,"x":[{"enabled":2},{"Enabled":3}]}}""",
+            "utf-8",
+            false
+        )]
+        [InlineData("""{"enabled":true}""", "utf-8", true)]
+        [InlineData("""{"enabled":true}""", "utf-16", false)]
+        [InlineData("""{"enabled":true,"x":{"x":{"x":0}}}""", "utf-16", true)]
+        public async Task ReadAsync_NamesOncePerObject_ShouldBind(
+            string json,
+            string charset,
+            bool byteOrderMark
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(UpdateAlertDTO),
+                EncodeBody(json, charset, byteOrderMark),
+                $"application/json; charset={charset}"
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.False(result.HasError);
+            Assert.True(Assert.IsType<UpdateAlertDTO>(result.Model).Enabled);
+            Assert.True(context.ModelState.IsValid);
+        }
+
+        // Without a repeat the scan finds, the read ends exactly as MVC's own formatter ends it
+        // over the same options. A body the scan cannot read as JSON within the serializer's
+        // settings, depth included, stops the scan, before a repeat after that point too. A
+        // maxDepth of 0 keeps MVC's default.
+        [Theory]
+        [InlineData("""{"enabled":true "enabled":false}""", 0)]
+        [InlineData("""{"enabled":true,}""", 0)]
+        [InlineData("""{"enabled":true}/**/""", 0)]
+        [InlineData("""{"enabled":true}{"enabled":false}""", 0)]
+        [InlineData("""{"enabled":true""", 0)]
+        [InlineData("""{"t\x":1,"t\x":2}""", 0)]
+        [InlineData("", 0)]
+        [InlineData("""{"enabled":true,"a":{"b":{"k":1,"k":2}}}""", 2)]
+        // Well-formed bodies: root scalars, which have no members, a root array and a valid body.
+        [InlineData("5", 0)]
+        [InlineData("\"enabled\"", 0)]
+        [InlineData("null", 0)]
+        [InlineData("""[{"enabled":true},{"enabled":false}]""", 0)]
+        [InlineData("""{"enabled":true}""", 0)]
+        public async Task ReadAsync_NoRepeatFound_ShouldEndAsFrameworkFormatterDoes(
+            string json,
+            int maxDepth
+        )
+        {
+            // Arrange
+            JsonOptions jsonOptions = new();
+            if (maxDepth > 0)
+            {
+                jsonOptions.JsonSerializerOptions.MaxDepth = maxDepth;
+            }
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter(jsonOptions);
+            SystemTextJsonInputFormatter framework = new(
+                jsonOptions,
+                NullLogger<SystemTextJsonInputFormatter>.Instance
+            );
+
+            // Act
+            string expected = await DescribeReadAsync(
+                framework,
+                CreateFormatterContext(typeof(UpdateAlertDTO), json)
+            );
+            string actual = await DescribeReadAsync(
+                formatter,
+                CreateFormatterContext(typeof(UpdateAlertDTO), json)
+            );
+
+            // Assert
+            Assert.Equal(expected, actual);
+            Assert.DoesNotContain("is repeated", actual, StringComparison.Ordinal);
+        }
+
+        // A body that holds a repeat but yields no text to scan: bytes its declared charset
+        // cannot decode, or a charset the formatter does not read. The read then ends as MVC's own
+        // formatter ends it: the decoder's exception, or the unsupported content type failure.
+        [Theory]
+        [InlineData("utf-16", true, nameof(DecoderFallbackException))]
+        [InlineData("iso-8859-1", false, "HasError=True")]
+        public async Task ReadAsync_UndecodableBody_ShouldFailAsFrameworkFormatterDoes(
+            string charset,
+            bool oddTrailingByte,
+            string expectedStart
+        )
+        {
+            // Arrange: an odd trailing byte is a code unit UTF-16 cannot complete.
+            JsonOptions jsonOptions = new();
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter(jsonOptions);
+            SystemTextJsonInputFormatter framework = new(
+                jsonOptions,
+                NullLogger<SystemTextJsonInputFormatter>.Instance
+            );
+            byte[] text = EncodeBody("""{"enabled":true,"enabled":false}""", charset, false);
+            byte[] body = oddTrailingByte ? [.. text, 0x20] : text;
+            string contentType = $"application/json; charset={charset}";
+
+            // Act
+            string expected = await DescribeReadAsync(
+                framework,
+                CreateFormatterContext(typeof(UpdateAlertDTO), body, contentType)
+            );
+            string actual = await DescribeReadAsync(
+                formatter,
+                CreateFormatterContext(typeof(UpdateAlertDTO), body, contentType)
+            );
+
+            // Assert
+            Assert.StartsWith(expectedStart, expected, StringComparison.Ordinal);
+            Assert.Equal(expected, actual);
+            Assert.DoesNotContain("is repeated", actual, StringComparison.Ordinal);
+        }
+
+        // Comments and trailing commas the serializer is set to accept are read past, and a
+        // skipped comment takes no array index.
+        [Theory]
+        [InlineData("""{"k":1,/* c */"k":2}""", "$.k", "k")]
+        [InlineData("""{"k":[1,],"K":2,}""", "$.K", "K")]
+        [InlineData("""[/* c */1,{"k":1,"k":2,},]""", "$[1].k", "k")]
+        public async Task ReadAsync_RepeatPastAcceptedCommentOrComma_ShouldFailAtSecondOccurrence(
+            string json,
+            string expectedKey,
+            string expectedName
+        )
+        {
+            // Arrange
+            JsonOptions jsonOptions = new();
+            jsonOptions.JsonSerializerOptions.ReadCommentHandling = JsonCommentHandling.Skip;
+            jsonOptions.JsonSerializerOptions.AllowTrailingCommas = true;
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter(jsonOptions);
+            InputFormatterContext context = CreateFormatterContext(typeof(CreateAlertDTO), json);
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.Equal([expectedKey], context.ModelState.Keys);
+            ModelError error = Assert.Single(context.ModelState[expectedKey]!.Errors);
+            Assert.Equal(RepeatedMemberMessage(expectedName), error.ErrorMessage);
+        }
+
+        [Theory]
+        [InlineData(BodyBudget + 1)]
+        [InlineData(30_000_000L)]
+        public async Task ReadAsync_DeclaredLengthOverBudget_ShouldFailWithoutReading(
+            long declaredLength
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            RequestBodyStream body = new(
+                [],
+                new InvalidOperationException("An over-budget body must not be read.")
+            );
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(CreateAlertDTO),
+                body,
+                declaredLength
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.Equal(0, body.ReadCalls);
+            AssertOverBudgetError(context);
+        }
+
+        // With no server limit to stop it, as where the server has no body size feature, the
+        // read stops one byte past the budget and refuses the body, leaving the rest unread.
+        [Theory]
+        [InlineData(BodyBudget + 1)]
+        [InlineData(1_000_000L)]
+        public async Task ReadAsync_UndeclaredBodyOverBudget_ShouldStopOneBytePastBudget(
+            long length
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            RequestBodyStream body = new(Encoding.UTF8.GetBytes(PadBody(EnableBody, length)));
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(UpdateAlertDTO),
+                body,
+                null
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.Equal(BodyBudget + 1, body.BytesRead);
+            AssertOverBudgetError(context);
+            Assert.Equal("close", context.HttpContext.Response.Headers.Connection.ToString());
+        }
+
+        // Exactly at the budget, a streamed create body binds every member from the copy the
+        // bounded read kept.
+        [Fact]
+        public async Task ReadAsync_UndeclaredBodyAtBudget_ShouldBindEveryMember()
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            Guid accountId = Guid.NewGuid();
+            Guid instrumentId = Guid.NewGuid();
+            RequestBodyStream body = new(
+                Encoding.UTF8.GetBytes(PadBody(CreateBody(accountId, instrumentId), BodyBudget))
+            );
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(CreateAlertDTO),
+                body,
+                null
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.False(result.HasError);
+            Assert.Equal(BodyBudget, body.BytesRead);
+            CreateAlertDTO bound = Assert.IsType<CreateAlertDTO>(result.Model);
+            Assert.Equal(
+                (accountId, instrumentId, TargetPrice, Above, 100m),
+                (bound.AccountId, bound.InstrumentId, bound.Type, bound.Direction, bound.Threshold)
+            );
+            Assert.True(context.ModelState.IsValid);
+            Assert.False(context.HttpContext.Response.Headers.ContainsKey("Connection"));
+        }
+
+        // An over-budget refusal leaves the body unread, so the server closes the connection
+        // after the response. Only HTTP/1.x says so in a header; HTTP/2 and HTTP/3 forbid it.
+        [Theory]
+        [InlineData("HTTP/1.0", "close")]
+        [InlineData("HTTP/1.1", "close")]
+        [InlineData("HTTP/2", "")]
+        [InlineData("HTTP/3", "")]
+        public async Task ReadAsync_OverBudgetRefusal_ShouldCloseOnlyHttp1Connection(
+            string protocol,
+            string expectedConnection
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(CreateAlertDTO),
+                new RequestBodyStream([]),
+                BodyBudget + 1,
+                protocol: protocol
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            AssertOverBudgetError(context);
+            Assert.Equal(
+                expectedConnection,
+                context.HttpContext.Response.Headers.Connection.ToString()
+            );
+        }
+
+        // Kestrel throws this while the body is read once an undeclared body passes the limit.
+        [Fact]
+        public async Task ReadAsync_ServerReportsBodyTooLarge_ShouldFailAtModelKey()
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            RequestBodyStream body = new(
+                [],
+                new BadHttpRequestException(
+                    "Request body too large.",
+                    StatusCodes.Status413PayloadTooLarge
+                )
+            );
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(CreateAlertDTO),
+                body,
+                null
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.True(result.HasError);
+            Assert.Equal(1, body.ReadCalls);
+            AssertOverBudgetError(context);
+            Assert.Equal("close", context.HttpContext.Response.Headers.Connection.ToString());
+        }
+
+        // Only the size limit becomes a binding failure; the server answers every other bad
+        // request itself.
+        [Theory]
+        [InlineData(StatusCodes.Status400BadRequest)]
+        [InlineData(StatusCodes.Status408RequestTimeout)]
+        public async Task ReadAsync_ServerReportsOtherBadRequest_ShouldRethrow(int statusCode)
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            BadHttpRequestException failure = new("Bad request body.", statusCode);
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(UpdateAlertDTO),
+                new RequestBodyStream([], failure),
+                null
+            );
+
+            // Act
+            BadHttpRequestException thrown = await Assert.ThrowsAsync<BadHttpRequestException>(
+                () => formatter.ReadAsync(context)
+            );
+
+            // Assert
+            Assert.Same(failure, thrown);
+            Assert.True(context.ModelState.IsValid);
+            Assert.False(context.HttpContext.Response.Headers.ContainsKey("Connection"));
+        }
+
+        // A writable limit above the budget, or none, becomes the budget; a smaller one stays,
+        // and a read-only one is never set, as Kestrel rejects that once the body is being read.
+        [Theory]
+        [InlineData(false, null, BodyBudget)]
+        [InlineData(false, 30_000_000L, BodyBudget)]
+        [InlineData(false, BodyBudget, BodyBudget)]
+        [InlineData(false, 1024L, 1024L)]
+        [InlineData(true, null, null)]
+        [InlineData(true, 30_000_000L, 30_000_000L)]
+        public async Task ReadAsync_BodySizeFeature_ShouldLowerWritableLimitToBudget(
+            bool isReadOnly,
+            long? initialLimit,
+            long? expectedLimit
+        )
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+            BodySizeFeature feature = new(isReadOnly, initialLimit);
+            InputFormatterContext context = CreateFormatterContext(
+                typeof(UpdateAlertDTO),
+                EnableBody,
+                feature
+            );
+
+            // Act
+            InputFormatterResult result = await formatter.ReadAsync(context);
+
+            // Assert
+            Assert.Equal(expectedLimit, feature.MaxRequestBodySize);
+            Assert.False(result.HasError);
+            Assert.True(Assert.IsType<UpdateAlertDTO>(result.Model).Enabled);
+        }
+
+        [Fact]
+        public async Task AlertBodyInputFormatter_NullArgument_ShouldThrowArgumentNullException()
+        {
+            // Arrange
+            AlertController.AlertBodyInputFormatter formatter = CreateFormatter();
+
+            // Act
+            ArgumentNullException readContext = await Assert.ThrowsAsync<ArgumentNullException>(
+                () => formatter.ReadAsync(null!)
+            );
+            ArgumentNullException jsonOptions = Assert.Throws<ArgumentNullException>(
+                () =>
+                    new AlertController.AlertBodyInputFormatter(
+                        null!,
+                        NullLogger<SystemTextJsonInputFormatter>.Instance
+                    )
+            );
+
+            // Assert
+            Assert.Equal(
+                ("context", "jsonOptions"),
+                (readContext.ParamName, jsonOptions.ParamName)
+            );
         }
 
         private static AccountFixture SeedAccount(BrokerTestHost host, decimal? heldQuantity)
@@ -2060,17 +2938,156 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             return SendAsync(host, request);
         }
 
-        private static Task<HttpResponseMessage> SendAsync(
+        // The body with an unknown string member appended, padded to exactly length UTF-8 bytes.
+        private static string PadBody(string body, long length)
+        {
+            string start = body[..^1] + ",\"padding\":\"";
+            const string end = "\"}";
+            int padding = checked(
+                (int)length - Encoding.UTF8.GetByteCount(start) - Encoding.UTF8.GetByteCount(end)
+            );
+            return start + new string('x', padding) + end;
+        }
+
+        // The alert body formatter's refusal of a repeated member, a copy of its private wording.
+        private static string RepeatedMemberMessage(string name)
+        {
+            return $"The member '{name}' is repeated in its object; each member name may appear "
+                + "only once, in any letter case.";
+        }
+
+        // The alert body formatter over the given application JSON options, or MVC's defaults.
+        private static AlertController.AlertBodyInputFormatter CreateFormatter(
+            JsonOptions? jsonOptions = null
+        )
+        {
+            return new AlertController.AlertBodyInputFormatter(
+                Options.Create(jsonOptions ?? new JsonOptions()),
+                NullLogger<SystemTextJsonInputFormatter>.Instance
+            );
+        }
+
+        // A JSON body with its UTF-8 length declared, as a client with a known body sends it.
+        private static InputFormatterContext CreateFormatterContext(
+            Type modelType,
+            string json,
+            IHttpMaxRequestBodySizeFeature? bodySize = null
+        )
+        {
+            byte[] body = Encoding.UTF8.GetBytes(json);
+            return CreateFormatterContext(modelType, new MemoryStream(body), body.Length, bodySize);
+        }
+
+        // The bytes as the body, with their length declared and the given content type.
+        private static InputFormatterContext CreateFormatterContext(
+            Type modelType,
+            byte[] body,
+            string contentType
+        )
+        {
+            return CreateFormatterContext(
+                modelType,
+                new MemoryStream(body),
+                body.Length,
+                contentType: contentType
+            );
+        }
+
+        private static InputFormatterContext CreateFormatterContext(
+            Type modelType,
+            Stream body,
+            long? contentLength,
+            IHttpMaxRequestBodySizeFeature? bodySize = null,
+            string contentType = "application/json",
+            string protocol = "HTTP/1.1"
+        )
+        {
+            DefaultHttpContext httpContext = new();
+            httpContext.Request.Protocol = protocol;
+            httpContext.Request.ContentType = contentType;
+            httpContext.Request.ContentLength = contentLength;
+            httpContext.Request.Body = body;
+            if (bodySize is not null)
+            {
+                httpContext.Features.Set(bodySize);
+            }
+
+            // A top-level body binds under the empty model name.
+            return new InputFormatterContext(
+                httpContext,
+                string.Empty,
+                new ModelStateDictionary(),
+                MetadataProvider.GetMetadataForType(modelType),
+                (stream, encoding) => new StreamReader(stream, encoding)
+            );
+        }
+
+        // The JSON text in the charset's encoding, after that encoding's byte order mark if asked.
+        private static byte[] EncodeBody(string json, string charset, bool byteOrderMark)
+        {
+            Encoding encoding = Encoding.GetEncoding(charset);
+            byte[] text = encoding.GetBytes(json);
+            return byteOrderMark ? [.. encoding.GetPreamble(), .. text] : text;
+        }
+
+        private static void AssertOverBudgetError(InputFormatterContext context)
+        {
+            Assert.Equal([string.Empty], context.ModelState.Keys);
+            ModelError error = Assert.Single(context.ModelState[string.Empty]!.Errors);
+            Assert.Equal(OverBudgetMessage, error.ErrorMessage);
+        }
+
+        // How a read ends: the exception it throws, or else its result and every model-state
+        // error, each with its key, message and exception message.
+        private static async Task<string> DescribeReadAsync(
+            TextInputFormatter formatter,
+            InputFormatterContext context
+        )
+        {
+            InputFormatterResult? result = null;
+            Exception? failure = await Record.ExceptionAsync(
+                async () => result = await formatter.ReadAsync(context)
+            );
+            if (failure is not null)
+            {
+                return $"{failure.GetType().Name}: {failure.Message}";
+            }
+            IEnumerable<string> errors = context.ModelState.SelectMany(entry =>
+                entry.Value!.Errors.Select(error =>
+                    $"[{entry.Key}] {error.ErrorMessage} {error.Exception?.Message}"
+                )
+            );
+            return $"HasError={result!.HasError} IsModelSet={result.IsModelSet}: "
+                + string.Join(" | ", errors);
+        }
+
+        private static async Task<HttpResponseMessage> SendAsync(
             BrokerTestHost host,
             AlertRequest request
         )
         {
-            return BrokerTestHost.SendJsonAsync(
-                host.Client,
-                request.Method,
-                request.Path,
-                request.Body
-            );
+            if (!request.UndeclaredLength)
+            {
+                return await BrokerTestHost.SendJsonAsync(
+                    host.Client,
+                    request.Method,
+                    request.Path,
+                    request.Body
+                );
+            }
+            // Without a declared length the client streams the body chunked, so only the
+            // server's count of the bytes read can stop it.
+            using HttpRequestMessage message = new(request.Method, request.Path)
+            {
+                Content = new UndeclaredLengthJsonContent(
+                    request.Body
+                        ?? throw new ArgumentException(
+                            "An undeclared length needs a body.",
+                            nameof(request)
+                        )
+                ),
+            };
+            return await host.Client.SendAsync(message);
         }
 
         private static int TotalAlertCalls(FakeAlertRepository alerts)
@@ -2209,7 +3226,139 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
 
         private sealed record AccountFixture(Guid AccountId, Guid InstrumentId);
 
-        private sealed record AlertRequest(HttpMethod Method, string Path, string? Body);
+        // UndeclaredLength sends the body without a Content-Length header.
+        private sealed record AlertRequest(
+            HttpMethod Method,
+            string Path,
+            string? Body,
+            bool UndeclaredLength = false
+        );
+
+        // A UTF-8 JSON body whose length the content does not compute, so it travels chunked.
+        private sealed class UndeclaredLengthJsonContent : HttpContent
+        {
+            private readonly byte[] _body;
+
+            public UndeclaredLengthJsonContent(string json)
+            {
+                _body = Encoding.UTF8.GetBytes(json);
+                Headers.ContentType = new("application/json") { CharSet = "utf-8" };
+            }
+
+            protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            {
+                return stream.WriteAsync(_body).AsTask();
+            }
+
+            protected override bool TryComputeLength(out long length)
+            {
+                length = 0;
+                return false;
+            }
+        }
+
+        // A request body that cannot seek, as a server's cannot, counting its reads and the
+        // bytes they return. Given a failure, every read fails with it instead.
+        private sealed class RequestBodyStream(byte[] content, Exception? failure = null) : Stream
+        {
+            public int ReadCalls { get; private set; }
+
+            public long BytesRead { get; private set; }
+
+            public override bool CanRead => true;
+
+            public override bool CanSeek => false;
+
+            public override bool CanWrite => false;
+
+            public override long Length => throw new NotSupportedException();
+
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                return Read(buffer.AsSpan(offset, count));
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                ReadCalls++;
+                return failure is null ? Copy(buffer) : throw failure;
+            }
+
+            public override ValueTask<int> ReadAsync(
+                Memory<byte> buffer,
+                CancellationToken cancellationToken = default
+            )
+            {
+                ReadCalls++;
+                return failure is null
+                    ? ValueTask.FromResult(Copy(buffer.Span))
+                    : ValueTask.FromException<int>(failure);
+            }
+
+            public override Task<int> ReadAsync(
+                byte[] buffer,
+                int offset,
+                int count,
+                CancellationToken cancellationToken
+            )
+            {
+                return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+            }
+
+            public override void Flush() { }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                throw new NotSupportedException();
+            }
+
+            public override void SetLength(long value)
+            {
+                throw new NotSupportedException();
+            }
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                throw new NotSupportedException();
+            }
+
+            private int Copy(Span<byte> buffer)
+            {
+                int read = (int)Math.Min(buffer.Length, content.Length - BytesRead);
+                content.AsSpan((int)BytesRead, read).CopyTo(buffer);
+                BytesRead += read;
+                return read;
+            }
+        }
+
+        // The server's request body limit; setting a read-only one throws, as Kestrel does once
+        // the body is being read.
+        private sealed class BodySizeFeature(bool isReadOnly, long? limit)
+            : IHttpMaxRequestBodySizeFeature
+        {
+            private long? _limit = limit;
+
+            public bool IsReadOnly { get; } = isReadOnly;
+
+            public long? MaxRequestBodySize
+            {
+                get => _limit;
+                set
+                {
+                    if (IsReadOnly)
+                    {
+                        throw new InvalidOperationException("The request body limit is read-only.");
+                    }
+                    _limit = value;
+                }
+            }
+        }
 
         // Declares a GetNotifications action as AlertController does; private and abstract, so
         // MVC never discovers it as a controller.

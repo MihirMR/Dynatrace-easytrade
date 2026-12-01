@@ -267,7 +267,10 @@ type RowAction = {
     success: (alert: Alert) => StubResponse
     start: (user: User, alertId: string) => Promise<void>
     selector: (alertId: string) => string
-    /** How panel feedback names `first` once its row is gone. */
+    /**
+     * How panel feedback names `first` once its row is gone, its instrument
+     * isolated between FSI U+2068 and PDI U+2069.
+     */
     firstLabel: string
 }
 
@@ -287,7 +290,7 @@ const updateAction: RowAction = {
     start: (user, alertId) =>
         clickIn(user, rowOf(alertId), "button.alert-toggle"),
     selector: rowSelector,
-    firstLabel: "EasyTravel Price Above 10",
+    firstLabel: "\u2068EasyTravel\u2069 Price Above 10",
 }
 
 const deleteAction: RowAction = {
@@ -299,7 +302,7 @@ const deleteAction: RowAction = {
     start: (user, alertId) =>
         clickIn(user, rowOf(alertId), "button.alert-delete"),
     selector: rowSelector,
-    firstLabel: "EasyTravel Price Above 10",
+    firstLabel: "\u2068EasyTravel\u2069 Price Above 10",
 }
 
 const acknowledgeAction: RowAction = {
@@ -311,7 +314,7 @@ const acknowledgeAction: RowAction = {
     start: (user, alertId) =>
         clickIn(user, notificationOf(alertId), "button.alert-acknowledge"),
     selector: notificationSelector,
-    firstLabel: "EasyTravel Price Above 10",
+    firstLabel: "\u2068EasyTravel\u2069 Price Above 10",
 }
 
 const rowActions: [string, RowAction][] = [
@@ -1057,6 +1060,27 @@ describe("AlertsPanel", () => {
         ).toBeNull()
     })
 
+    // The panel's regions are direct children of one stack, whose gap sits
+    // between children, so an empty wrapper would add a gap of its own.
+    it("alertsPanel_noNotifications_addsNoEmptyBlockToPanelStack", async () => {
+        stubFetch({
+            [`GET ${NOTIFICATIONS_URL}`]: () => ({
+                status: 200,
+                body: { results: [] },
+            }),
+        })
+        renderPanel()
+        await screen.findByText("Armed")
+        // The notifications read has settled once its loading status is gone.
+        await waitFor(() => expect(screen.queryByRole("status")).toBeNull())
+
+        expect(
+            Array.from(elementBySelector("#alerts-panel > .form").children)
+                .filter((child) => !child.hasChildNodes())
+                .map((child) => child.outerHTML)
+        ).toEqual([])
+    })
+
     it("alertsPanel_acknowledgePending_disablesAcknowledge", async () => {
         stubFetch({
             [`POST ${BROKER}/alerts/${triggeredAlert.id}/acknowledge`]:
@@ -1617,6 +1641,36 @@ describe("AlertsPanel", () => {
         expect(creates).toBe(1)
     })
 
+    // Loadgen finds its create by the text it submitted; a JavaScript number
+    // turns this maximum into 10000000000, as `response.json()` parses it.
+    it("alertsPanel_createdWithMaxThreshold_outputKeepsSubmittedThresholdText", async () => {
+        const submitted = "9999999999.99999999"
+        stubFetch({
+            [`POST ${BROKER}/alerts`]: () => ({
+                status: 201,
+                body: { ...createdAlert, threshold: Number(submitted) },
+            }),
+        })
+        const user = userEvent.setup({ delay: null })
+        renderPanel()
+        await screen.findByText("Armed")
+        await user.selectOptions(
+            screen.getByLabelText("Instrument"),
+            INSTRUMENT_ID
+        )
+        await user.type(screen.getByLabelText("Threshold"), submitted)
+
+        await user.click(screen.getByRole("button", { name: "Create alert" }))
+        const output = await waitFor(() =>
+            elementBySelector("output#alert-created-id")
+        )
+
+        expect({
+            value: output.getAttribute("value"),
+            threshold: output.getAttribute("data-threshold"),
+        }).toEqual({ value: createdAlert.id, threshold: submitted })
+    })
+
     it.each(createOutcomes)(
         "alertsPanel_submitAfterCreateSettles_sendsNextCreate (%s)",
         async (_outcome, response) => {
@@ -1915,10 +1969,36 @@ describe("AlertsPanel", () => {
 
         expect(
             screen.getByText(
-                `EasyTravel Price Above 10: ${ROW_NOT_FOUND_MESSAGE}`
+                `\u2068EasyTravel\u2069 Price Above 10: ${ROW_NOT_FOUND_MESSAGE}`
             )
         ).toHaveAttribute("role", "alert")
     })
+
+    it.each(rowActions)(
+        "alertsPanel_rowFailsWhileShown_showsMessageOnlyBesideIt (%s)",
+        async (_kind, action) => {
+            stubFetch({
+                ...bothRowsHandlers(),
+                [action.request(action.first.id)]: () => ({ status: 500 }),
+            })
+            const user = userEvent.setup({ delay: null })
+            renderPanel()
+            await waitForBothRows(action)
+
+            await action.start(user, action.first.id)
+            await within(
+                elementBySelector(action.selector(action.first.id))
+            ).findByText(GENERIC_MESSAGE)
+
+            // The one message is the one beside the row: the panel's own
+            // feedback above the list does not repeat it.
+            expect(
+                screen
+                    .queryAllByRole("alert")
+                    .map((message) => message.textContent)
+            ).toEqual([GENERIC_MESSAGE])
+        }
+    )
 
     it.each<[string, () => Handler]>([
         ["pending", () => heldHandler({ status: 200, body: { results: [] } })],

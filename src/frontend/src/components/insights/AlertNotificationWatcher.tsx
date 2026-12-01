@@ -1,4 +1,5 @@
-import { useEffect } from "react"
+import { useEffect, useRef } from "react"
+import { flushSync } from "react-dom"
 import { useQueryClient } from "@tanstack/react-query"
 import type { Alert } from "../../api/alerts/types"
 import { loggableError } from "../../api/http"
@@ -15,8 +16,10 @@ import {
 import {
     findInstrumentName,
     formatAlertNumber,
+    isolateText,
 } from "../../utils/alertValidation"
 import {
+    type FeatureContext,
     featureResultContext,
     isCurrentFeatureContext,
     isFeatureDisabledError,
@@ -34,7 +37,39 @@ function toastMessage(
     const direction = notification.direction === "ABOVE" ? "above" : "below"
     const threshold = formatAlertNumber(notification.threshold)
     const now = formatAlertNumber(notification.triggerValue ?? 0)
-    return `Alert triggered: ${instrument} ${kind} ${direction} ${threshold} (now ${now})`
+    // The Toast shows one plain string, so the instrument is isolated inside
+    // it: no name reorders the condition and values after it.
+    return `Alert triggered: ${isolateText(instrument)} ${kind} ${direction} ${threshold} (now ${now})`
+}
+
+/**
+ * The scope a poll's Toasts belong to: the account, session and activation
+ * of the request that produced the poll.
+ */
+function toastScope(produced: FeatureContext): string {
+    return JSON.stringify([
+        produced.userId,
+        produced.session,
+        produced.activation,
+    ])
+}
+
+/**
+ * Dismisses every visible Toast whose text is one of `messages`, each through
+ * its own Dismiss button, and leaves every other Toast alone. The shared
+ * Toast provider is used as is, and it offers only `showToast` and that
+ * button, so the button is the only way to end a delivered Toast before its
+ * 4 s timer. Every copy of a message toasted twice is dismissed, and a
+ * message whose Toast has already dismissed itself matches nothing.
+ */
+function dismissToasts(messages: ReadonlySet<string>): void {
+    if (messages.size === 0) return
+    document.querySelectorAll(".toast-container .toast").forEach((toast) => {
+        const text = toast.querySelector(".toast-message")?.textContent ?? null
+        if (text === null || !messages.has(text)) return
+        const close = toast.querySelector(".toast-close")
+        if (close instanceof HTMLElement) close.click()
+    })
 }
 
 /**
@@ -50,6 +85,17 @@ function toastMessage(
  * shown again after a switch away and back, which is never toasted under the
  * later one. A current 403 is shut down by the shared feature request guard;
  * any other poll failure is logged and the next poll retries.
+ *
+ * A delivered Toast lasts only as long as the scope of the poll it came
+ * from: that poll's account, session and activation, while the flag is on.
+ * The Toast effect requests its Toasts one microtask after it runs, only if
+ * that scope is still live, and through `flushSync`, so the provider
+ * commits each one before the scope can end. When the scope ends, because
+ * the watcher unmounts (as at logout), the account, session or activation
+ * changes, or the flag turns off, the watcher dismisses the Toasts it
+ * delivered in that scope that are still visible, so none of an earlier
+ * account's figures stays on screen for the rest of its 4 s. Toasts of
+ * other components are never touched.
  */
 export function AlertNotificationWatcher(): null {
     const { userId } = useAuthUser()
@@ -60,6 +106,40 @@ export function AlertNotificationWatcher(): null {
         userId,
         flag && userId !== ""
     )
+    // The scope the shown poll's Toasts belong to, `null` while the flag is
+    // off or no poll produced for this account is shown. Polls of one scope
+    // share its key, so an ordinary re-poll keeps the scope.
+    const shownContext =
+        flag && data !== undefined ? featureResultContext(data) : undefined
+    const scope =
+        shownContext !== undefined && shownContext.userId === userId
+            ? toastScope(shownContext)
+            : null
+    // The messages toasted in each scope that has not ended yet.
+    const delivered = useRef(new Map<string, Set<string>>())
+    // The scope whose effect below is mounted, `null` once it has ended.
+    const liveScope = useRef<string | null>(null)
+
+    // Ends every scope other than the one now shown, and on unmount every
+    // scope, by dismissing its Toasts that are still visible. The end waits
+    // one microtask: StrictMode re-runs this effect at once for the same
+    // scope, which makes it live again first and so keeps its Toasts.
+    useEffect(() => {
+        const records = delivered.current
+        liveScope.current = scope
+        return () => {
+            liveScope.current = null
+            queueMicrotask(() => {
+                const ended = new Set<string>()
+                for (const [key, messages] of records) {
+                    if (key === liveScope.current) continue
+                    records.delete(key)
+                    messages.forEach((message) => ended.add(message))
+                }
+                dismissToasts(ended)
+            })
+        }
+    }, [scope])
 
     // `dataUpdatedAt` re-runs delivery when a poll returns equal
     // notifications, which keep their reference but carry the context of the
@@ -86,15 +166,37 @@ export function AlertNotificationWatcher(): null {
         const instruments = queryClient.getQueryData<Instrument[]>(
             instrumentKeys.byUser(userId)
         )
+        const deliveredIn = toastScope(produced)
+        const messages: string[] = []
         for (const notification of data) {
             if (notification.triggeredAt === null) continue
             const key = notificationKey(notification)
             if (hasBeenShown(key)) continue
-            // Recorded before the Toast, so a repeated effect run (StrictMode,
-            // a re-render with the same poll) never shows it twice.
+            // Recorded before the Toast is requested, so a repeated effect
+            // run (StrictMode, a re-render with the same poll) never shows it
+            // twice.
             markShown(key)
-            showToast(toastMessage(notification, instruments), "info")
+            messages.push(toastMessage(notification, instruments))
         }
+        if (messages.length === 0) return
+        // Requested one microtask later, because React commits nothing
+        // synchronously from inside an effect, and only while their scope
+        // is still live. Under `flushSync` the provider commits them at
+        // once, so each is on screen before its scope can end. A StrictMode
+        // remount makes the scope live again before this runs, and its
+        // repeated effect run finds every arming already marked.
+        queueMicrotask(() => {
+            if (liveScope.current !== deliveredIn) return
+            flushSync(() => {
+                for (const message of messages) showToast(message, "info")
+            })
+            // Remembered under their scope, so the end of that scope
+            // dismisses them.
+            const shown =
+                delivered.current.get(deliveredIn) ?? new Set<string>()
+            for (const message of messages) shown.add(message)
+            delivered.current.set(deliveredIn, shown)
+        })
     }, [data, dataUpdatedAt, flag, userId, queryClient, showToast])
 
     // A 403 ends in the feature shutdown that the notifications query runs

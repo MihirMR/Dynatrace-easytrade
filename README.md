@@ -138,33 +138,57 @@ therefore **not** a safe way to get the table; use one of the procedures below.
   For a fresh database, build and check first, and delete only once both have succeeded:
   `make build services=db`, then the check on the image Compose resolves, then `make clean`,
   and `make start` only once the clean succeeded. When `make clean` removes the image the
-  build has just made, `make start` builds it again from the same checkout. With the runtime
-  `compose.yaml` the check comes first as well: run it on the image that
-  `docker compose -f compose.yaml config --format json | jq -r '.services.db.image'` names for
-  your `TAG`, and only once it prints the script's path run
-  `docker compose -f compose.yaml down --volumes && docker compose -f compose.yaml up -d`.
+  build has just made, `make start` builds it again from the same checkout. Every step must
+  act on one stack: `make` takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE` from the
+  environment when they are set, and `COMPOSE_PROJECT_NAME` or a `docker context use` in
+  another shell changes what a bare `docker compose` addresses, so a plain `make clean` can
+  remove a project nothing inspected. The block below therefore pins the Docker context,
+  sets the Compose file `FILE` and project `NAME` once (`NAME` empty means the name Compose
+  gives this checkout; set it for a stack started with `-p`), stops with `FAIL` unless
+  `docker compose ls -a` lists `NAME` as started from exactly this checkout's `FILE`, and runs
+  every step through `docker compose -p "$NAME" -f "$FILE"` (`dc`) or
+  `make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"` (`mk`), whose
+  command-line values override the environment. With the runtime `compose.yaml` the check
+  comes first as well: run the block with `FILE=compose.yaml`, `dc pull db` in place of
+  `mk build services=db`, `dc down --volumes` in place of `mk clean` and `dc up -d` in place
+  of `mk start`; its step 2 checks the image `compose.yaml` names for your `TAG`.
   **This deletes the stack's data**, except that once the PostgreSQL `db` container has been
   recreated (`make restart services=db`, `make redeploy services=db` or a configuration
   change), its data volume survives as a dangling volume. Record the name of the one volume
   the `db` container mounts at `/var/lib/postgresql/data` before cleaning, and remove exactly
   that volume afterwards, and only if Docker labelled it `com.docker.volume.anonymous`, the
   image's own data volume: a named or external volume that an override file mounts there is
-  never removed. Use `-f compose.yaml` in the `ps` command for the runtime stack. If you did
-  not record the name, or the volume lacks that label, leave volumes alone: the new database
-  starts on a new volume anyway (see [`src/db/README.md`](src/db/README.md#compose)). For the
-  dev stack, the block below runs these steps in that order; any failure before `make clean`
-  prints a `FAIL` line and deletes nothing:
+  never removed. If you did not record the name, or the volume lacks that label, leave
+  volumes alone: the new database starts on a new volume anyway (see
+  [`src/db/README.md`](src/db/README.md#compose), which also covers a stack started with
+  override files or from another checkout). For the dev stack, the block below runs these
+  steps in that order; any failure before `make clean` prints a `FAIL` line and deletes
+  nothing:
 
   ```sh
   # From the repository root, with the stack's DB_TYPE and DB_URL (shell or .env); needs jq
   (
+    # 0. One target for every step: this Docker engine, this Compose file, this project
+    ctx=$(docker context show) || { echo "FAIL: no Docker context; nothing was deleted"; exit 1; }
+    export DOCKER_CONTEXT="$ctx"   # a `docker context use` elsewhere cannot move a later step
+    FILE=compose.dev.yaml          # the file make uses; the stack must have been started from it
+    NAME=                          # the stack's project; empty: the name Compose gives this checkout
+    [ -n "$NAME" ] || NAME=$(docker compose -f "$FILE" config --format json | jq -re .name) ||
+      { echo "FAIL: Compose did not resolve the project name; nothing was deleted"; exit 1; }
+    cfg=$PWD/$FILE                 # the ConfigFiles `docker compose ls` must show for NAME
+    dc() { docker compose -p "$NAME" -f "$FILE" "$@"; }
+    mk() { make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE" "$@"; }
+    # NAME must exist on this engine, started from exactly cfg: this checkout's FILE alone
+    docker compose ls -a --format json |
+      jq -e --arg n "$NAME" --arg f "$cfg" 'any(.[]; .Name == $n and .ConfigFiles == $f)' > /dev/null ||
+      { echo "FAIL: no project $NAME on context $ctx started from exactly $cfg; nothing was deleted"; exit 1; }
+    echo "Target: project $NAME, files $cfg, Docker context $ctx"
     # 1. Rebuild the db image from this checkout's scripts
-    make build services=db || { echo "FAIL: db image build failed; nothing was deleted"; exit 1; }
+    mk build services=db || { echo "FAIL: db image build failed; nothing was deleted"; exit 1; }
     # 2. The image Compose will run must ship its dialect's Alerts script
-    img=$(docker compose -f compose.dev.yaml config --format json | jq -re '.services.db.image') ||
+    img=$(dc config --format json | jq -re '.services.db.image') ||
       { echo "FAIL: Compose did not resolve the db image; nothing was deleted"; exit 1; }
-    dialect=$(docker compose -f compose.dev.yaml config --format json |
-      jq -re '.services."db-adapter".environment.DB_TYPE') ||
+    dialect=$(dc config --format json | jq -re '.services."db-adapter".environment.DB_TYPE') ||
       { echo "FAIL: Compose did not resolve DB_TYPE; nothing was deleted"; exit 1; }
     case $dialect in
       mssql) script=/my-app/sql-alerts.sql ;;
@@ -173,11 +197,13 @@ therefore **not** a safe way to get the table; use one of the procedures below.
     esac
     docker run --rm --entrypoint ls "$img" "$script" ||
       { echo "FAIL: $img does not ship $script; nothing was deleted"; exit 1; }
-    # 3. Record the PostgreSQL data volume (MSSQL mounts none; no db container, no volume)
-    id=$(docker compose -f compose.dev.yaml ps -aq db) ||
-      { echo "FAIL: cannot list the db container; nothing was deleted"; exit 1; }
+    # 3. The one db container must belong to NAME; record its PostgreSQL data volume
+    #    (MSSQL mounts none; no db container, no volume)
+    id=$(dc ps -aq db) || { echo "FAIL: cannot list the db container; nothing was deleted"; exit 1; }
     vol=
     if [ -n "$id" ]; then
+      [ "$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project"}}' "$id")" = "$NAME" ] ||
+        { echo "FAIL: $id is not the one db container of $NAME; nothing was deleted"; exit 1; }
       vol=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
         "$id") || { echo "FAIL: cannot inspect the db container; nothing was deleted"; exit 1; }
     fi
@@ -186,14 +212,15 @@ therefore **not** a safe way to get the table; use one of the procedures below.
         --filter "name=$vol")" != "$vol" ]; then
       vol=
     fi
-    # 4. Only now delete: containers and volumes (a db image this project built may go too;
+    # 4. Only now delete: NAME's containers and volumes (a db image it built may go too;
     #    make start then rebuilds it from the same scripts), then vol
-    make clean || { echo "FAIL: make clean failed; not starting"; exit 1; }
+    echo "Deleting project $NAME on context $ctx (db container ${id:-none}); extra db volume: ${vol:-none}"
+    mk clean || { echo "FAIL: make clean failed; not starting"; exit 1; }
     if [ -n "$vol" ] && docker volume inspect "$vol" > /dev/null 2>&1; then
       docker volume rm "$vol" || { echo "FAIL: $vol still holds the old data; not starting"; exit 1; }
     fi
     # 5. Start on an empty database, initialised by the checked image
-    make start
+    mk start
   )
   ```
 
@@ -593,11 +620,32 @@ done
   `easytrade-pi-postgres`, or another unused name where one of these is taken. Set `NAME`
   and `FILE`, or `NS`, to it: that one name and the dialect select the build, the start, the
   checks (`--project` of the scripts) and the teardown, and no step acts on another name.
+- **One kube context on Helm:** set `CTX` to the disposable cluster's context. Every `helm`
+  command below takes `--kube-context "$CTX"` and every `kubectl` command `--context "$CTX"`,
+  so neither `HELM_KUBECONTEXT` nor a `kubectl config use-context` between steps can send a
+  step to another cluster; keep `KUBECONFIG` unchanged in that shell. Helm also reads the
+  `HELM_KUBE*` variables, such as `HELM_KUBEAPISERVER` and `HELM_KUBETOKEN`, and applies them
+  over the context's own server and credentials, while kubectl reads none of them. The block
+  therefore removes every `HELM_KUBE*` variable from the shell, so both clients take the
+  server and credentials from the same kubeconfig context. Before anything else, it prints
+  `context ok` only when no `HELM_KUBE*` variable is left, `CTX` is exactly one of the
+  kubeconfig's contexts and its cluster answers within 25 s:
+
+  ```bash
+  CTX=my-disposable-cluster   # exactly as `kubectl config get-contexts -o name` lists it
+  unset "${!HELM_KUBE@}"      # Helm's connection overrides; a readonly one stays and stops below
+  if [ -z "${!HELM_KUBE*}" ] && [ -n "$CTX" ] &&
+    kubectl config get-contexts -o name | grep -xF -- "$CTX" > /dev/null &&
+    timeout -k 5 25 kubectl --context "$CTX" version > /dev/null
+  then echo "context ok"
+  else echo "STOP: $CTX is not a kubeconfig context, its cluster did not answer, or a HELM_KUBE* variable is still set"; fi
+  ```
+
 - **Unused name before each start:** a project that still exists, stopped included, starts
   again on its old database, and a matching name does not prove the project is yours. Check
   the exact name you chose; this prints `unused` only when the project list was read and
-  holds no project of that name. On Helm, `kubectl get namespace "$NS"` must fail with
-  `NotFound`:
+  holds no project of that name. On Helm, `kubectl --context "$CTX" get namespace "$NS"` must
+  fail with `NotFound`:
 
   ```bash
   if docker compose ls -a --format json | jq -e --arg n "$NAME" 'all(.[]; .Name != $n)' > /dev/null
@@ -605,8 +653,9 @@ done
   ```
 
   If the name is your own leftover from an earlier run of these checks, remove it with the
-  teardown below (on Helm, `kubectl delete namespace "$NS"`). Otherwise leave it untouched,
-  report the collision and choose another unused name.
+  teardown below. On Helm, the teardown deletes a namespace only when its `easytrade-pi-run`
+  label in `CTX` equals `RUN`, so set `RUN` to the value that run's install printed.
+  Otherwise leave it untouched, report the collision and choose another unused name.
 - **Dialect:** `DB_TYPE` and `DB_URL` in the shell take precedence over `.env`, which stays
   unedited. The first lines below set `DIALECT` to the target's `mssql` or `postgres` and
   build its `DB_URL`, replacing any `DB_URL` already in the shell, because each target needs
@@ -623,7 +672,7 @@ done
 teardown, then run the target's commands:
 
 ```bash
-# Values for this target; NAME and FILE, or NS, are the name chosen under Isolation
+# Values for this target; NAME and FILE, or CTX and NS, are those chosen under Isolation
 DIALECT=mssql   # or postgres
 # The db password Compose resolves for the stack, percent-encoded for the URL and never
 # printed; `compose config` writes each $ as $$, which gsub undoes
@@ -650,10 +699,18 @@ REGISTRY="$REGISTRY" TAG="$TAG" DB_TYPE="$DIALECT" DB_URL="${DB_URL:?}" \
   make DOCKER_COMPOSE_CMD="docker compose -p ${NAME:?}" start-remote
 
 # Helm: push the build-prod images once, then install per dialect on a disposable cluster,
-# adding $PG for PostgreSQL
+# adding $PG for PostgreSQL. `create` fails on a namespace that exists, so the install runs
+# only in a new namespace in CTX, labelled with this run's RUN for the teardown, and only
+# while no HELM_KUBE* variable is set: one exported after the context check moves helm off CTX
 REGISTRY="$REGISTRY" TAG="$TAG" make push
-helm upgrade --install easytrade helm/easytrade --namespace "${NS:?}" --create-namespace \
-  --set global.image.baseRepository="$REGISTRY" --set global.image.tag="$TAG" --wait --timeout 15m
+RUN="pi-$(date +%Y%m%d%H%M%S)-$RANDOM"; echo "RUN=$RUN"
+if [ -z "${!HELM_KUBE*}" ]; then
+  kubectl --context "${CTX:?}" create namespace "${NS:?}" &&
+    kubectl --context "$CTX" label namespace "$NS" "easytrade-pi-run=$RUN" &&
+    helm upgrade --install easytrade helm/easytrade --kube-context "$CTX" \
+      --namespace "${NS:?}" --create-namespace \
+      --set global.image.baseRepository="$REGISTRY" --set global.image.tag="$TAG" --wait --timeout 15m
+else echo "STOP: a HELM_KUBE* variable is set and would override CTX for helm; nothing installed"; fi
 ```
 
 | Target          | Why no stale image or data is used                                                                                                                      |
@@ -662,9 +719,9 @@ helm upgrade --install easytrade helm/easytrade --namespace "${NS:?}" --create-n
 | Compose release | `compose.build.yaml` builds every image under the unique tag, both database images included, and `compose.yaml` runs `db-${DB_TYPE}` under the same tag |
 | Helm            | The unique tag replaces the default `latest`, and persistence is off by default, so each database pod starts empty                                      |
 
-**Runtime checks**, on every target, with the values above and `NAME` and `FILE`, or `NS`,
-still set. Set `BASE` and the helpers first. Every wait is a bounded poll with a 5-minute
-deadline, and any SQL error fails the check. `poll` keeps time with `EPOCHREALTIME`, a
+**Runtime checks**, on every target, with the values above and `NAME` and `FILE`, or `CTX`
+and `NS`, still set. Set the helpers first, then `BASE`. Every wait is a bounded poll with a
+5-minute deadline, and any SQL error fails the check. `poll` keeps time with `EPOCHREALTIME`, a
 microsecond clock that needs bash 5 or later; without it `poll` fails at once. An attempt
 starts only while at least 1 s is left and gets `budget`, the whole seconds left, up to 30 s.
 A success at or after the deadline fails. The pause after a failed attempt is 5 s or the
@@ -676,18 +733,20 @@ to log in and as much for each statement, and the container's `timeout` kills it
 both. With a 30 s budget that is 9 s each and a kill at 20 s, so the client reports its own
 timeout before `bound` sends TERM at 25 s. A helper called outside `poll`, as for the
 catalog, has a 30 s budget. `db` detaches stdin, so Docker never reads the terminal. `mssql`
-runs the image's own client with the container's `SA_PASSWORD`, and its `-b` turns any SQL
-error into a nonzero exit; `pgsql` stops at the first error with `ON_ERROR_STOP=1`.
+runs the image's own client with the container's `SA_PASSWORD`, which reaches the client
+through `SQLCMDPASSWORD`, not its command line, and its `-b` turns any SQL error into a
+nonzero exit; `pgsql` stops at the first error with `ON_ERROR_STOP=1`.
 
 ```bash
-BASE=http://localhost   # Helm: the port-forward below
 bound() { local b=${budget:-30}
   if ((b > 5)); then timeout -k 5 $((b - 5)) "$@"; else timeout -s KILL "$b" "$@"; fi; }
 db() { bound docker compose -p "$NAME" -f "$FILE" exec -T db "$@" < /dev/null; }
 dblog() { bound docker compose -p "$NAME" -f "$FILE" logs db; }
-# Helm instead: POD=easytrade-db-$DIALECT-0 BASE=http://localhost:8080
-#   kubectl -n "$NS" port-forward svc/easytrade-reverse-proxy 8080:8080 & PF=$!
-#   db() { bound kubectl -n "$NS" exec "$POD" -- "$@"; }; dblog() { bound kubectl -n "$NS" logs "$POD"; }
+proxylog() { bound docker compose -p "$NAME" -f "$FILE" logs --no-color --no-log-prefix reverse-proxy; }
+# Helm instead: POD=easytrade-db-$DIALECT-0
+#   db() { bound kubectl --context "$CTX" -n "$NS" exec "$POD" -- "$@"; }
+#   dblog() { bound kubectl --context "$CTX" -n "$NS" logs "$POD"; }
+#   proxylog() { bound kubectl --context "$CTX" -n "$NS" logs deploy/easytrade-reverse-proxy; }
 poll() { local now=${EPOCHREALTIME/[.,]/} end left budget pause
   [[ $now =~ ^[0-9]+$ ]] || { echo "FAIL: poll needs bash 5 or later" >&2; return 1; }
   end=$((now + 300000000))
@@ -697,18 +756,53 @@ poll() { local now=${EPOCHREALTIME/[.,]/} end left budget pause
     printf -v pause '%d.%06d' $((left / 1000000)) $((left % 1000000)); sleep "$pause"; now=${EPOCHREALTIME/[.,]/}
   done; echo "FAIL: $*" >&2; return 1; }
 sqlt() { local b=${budget:-30}; echo $((b > 14 ? (b - 12) / 2 : 1)); }
-mssql() { db sh -c 'timeout -s KILL $(($2 * 2 + 2)) /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -b -l "$2" -t "$2" -W -s "|" -Q "$1"' _ "$1" "$(sqlt)"; }
+mssql() { db sh -c 'SQLCMDPASSWORD="$SA_PASSWORD" timeout -s KILL $(($2 * 2 + 2)) /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -d TradeManagement -b -l "$2" -t "$2" -W -s "|" -Q "$1"' _ "$1" "$(sqlt)"; }
 pgsql() { local t; t=$(sqlt); db timeout -s KILL $((t * 2 + 2)) env PGCONNECT_TIMEOUT="$t" PGOPTIONS="-c statement_timeout=${t}000" psql -v ON_ERROR_STOP=1 -U postgres -d TradeManagement -c "$1"; }
 ```
 
 MSSQL targets run every check but the PostgreSQL schema; PostgreSQL targets skip the two
 MSSQL checks.
 
-**Readiness** through the reverse proxy:
+**Base URL.** `BASE` is the selected target's reverse proxy, never a fixed address. On
+Compose it is the host port that `NAME` publishes for the proxy's port 80. On Helm it is a
+port-forward in `CTX` and `NS` on `PF_PORT`, a free local port you choose; the forward counts
+only while its process runs and once it has printed `Forwarding from 127.0.0.1:$PF_PORT`,
+within 20 s, since a forward that cannot claim its port exits and leaves the port to whatever
+holds it. Otherwise `BASE` stays empty and the block prints `FAIL`:
+
+```bash
+# Compose
+BASE=; PORT=$(bound docker compose -p "${NAME:?}" -f "${FILE:?}" port reverse-proxy 80)
+if [[ $PORT =~ ^([^[:space:]]+):([0-9]{1,5})$ ]]; then
+  case ${BASH_REMATCH[1]} in 0.0.0.0) host=127.0.0.1 ;; '[::]') host='[::1]' ;; *) host=${BASH_REMATCH[1]} ;; esac
+  BASE="http://$host:${BASH_REMATCH[2]}"
+else echo "FAIL: no reverse-proxy port published by $NAME, BASE not set"; fi
+# Helm
+BASE=; PF_PORT=18080   # a free local port of your choice
+PF_LOG=$(mktemp); kubectl --context "${CTX:?}" -n "${NS:?}" port-forward svc/easytrade-reverse-proxy \
+  "${PF_PORT:?}:8080" > "$PF_LOG" 2>&1 & PF=$!
+for _ in {1..20}; do kill -0 "$PF" 2> /dev/null || break
+  if grep -F "Forwarding from 127.0.0.1:$PF_PORT -> " "$PF_LOG" > /dev/null; then BASE="http://127.0.0.1:$PF_PORT"; break; fi
+  sleep 1; done
+[ -n "$BASE" ] || { echo "FAIL: no port-forward on $PF_PORT, BASE not set"; kill "$PF" 2> /dev/null; }
+```
+
+**Readiness** through the reverse proxy, then the **target**. A 200 from `readyz` shows only
+that something answers at `BASE`, not that it is the selected target. `tag` therefore draws
+16 random bytes as `NONCE`, which a request carries as `pi-target=<NONCE>`, and
+`logged METHOD PATH` polls the target's own reverse-proxy log, read with `proxylog`, for that
+request line with status 200. `live` proves `BASE` afresh with such a `readyz` GET, as the
+scripts under `scripts/portfolio-insights/` do. `TARGET` keeps `BASE` only once `live`
+passes, and the runtime path changes nothing without it:
 
 ```bash
 ready() { [ "$(curl -s --max-time "${budget:-30}" -o /dev/null -w '%{http_code}' "$BASE$1")" = 200 ]; }
+tag() { NONCE=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \r\n') && [[ $NONCE =~ ^[0-9a-f]{32}$ ]]; }
+# PATH is a fixed literal; an optional third argument is the query before pi-target, ending in &
+logged() { proxylog | grep -E "\"$1 $2[?]$3pi-target=$NONCE HTTP/[0-9.]+\" 200 " > /dev/null; }
+live() { [ -n "$BASE" ] && tag && ready "/broker-service/readyz?pi-target=$NONCE" && poll logged GET /broker-service/readyz; }
 poll ready /broker-service/readyz && poll ready /feature-flag-service/readyz && echo ready
+TARGET=; if live; then TARGET=$BASE; echo "target ok: $BASE"; else echo "FAIL: $BASE is not shown to serve the selected target"; fi
 ```
 
 **MSSQL initialisation.** `Setup done` is printed even after a failed script, so it only marks
@@ -808,18 +902,39 @@ esac; else echo "FAIL: no preset account id"; fi
 
 **Runtime path to the table.** Record the flag, which must read `true` or `false`, enable it,
 read the same account's alerts, then restore the recorded value, even when the read fails.
-Without an account id from `preset`, the flag is left unchanged. The read must print
-`{"results":[]} 200`, which shows db-adapter reads the new table:
+Each request carries its own `tag` and counts only once `logged` finds it with status 200 in
+the target's proxy log, so no answer from another listener that took over `BASE` is used.
+Each `PUT` goes out only right after `live` has proved `BASE` again, and nothing is sent when
+that fails. Without `TARGET` equal to `BASE`, an account id from `preset` or a readable flag,
+the flag is left unchanged and the block prints `FAIL`. The toggle runs in a subshell whose
+trap, installed before the first `PUT`, runs when the subshell exits, on Ctrl-C or TERM
+included. Once the enable `PUT` may have gone out, the trap restores the recorded value, reads
+the flag back and prints `flag restored` only when the target logged both and holds that value
+again. Otherwise its `FAIL` leaves the restore unresolved: the target's flag may still be
+`true`, so set the recorded value there once the target is reachable. The read must print
+`{"results":[]} 200`, logged by the target, which shows db-adapter reads the new table:
 
 ```bash
-FLAG="$BASE/feature-flag-service/v1/flags/portfolio-insights-enabled"
-put_flag() { curl -fsS --max-time 10 -X PUT "$FLAG" -H 'accept: application/json' -d "{\"enabled\": $1}" > /dev/null; }
-PRIOR=$(curl -fsS --max-time 10 "$FLAG" | jq -r '.enabled | booleans')
-if ! is_id "$ACCOUNT"; then echo "FAIL: no preset account id, flag not changed"
-elif [[ $PRIOR =~ ^(true|false)$ ]]; then
-  put_flag true && curl -sS --max-time 10 -w ' %{http_code}\n' "$BASE/broker-service/v1/alerts?accountId=$ACCOUNT"
-  put_flag "$PRIOR" || echo "FAIL: flag not restored to $PRIOR"
-else echo "FAIL: flag state unreadable, not changed"; fi
+FLAG=/feature-flag-service/v1/flags/portfolio-insights-enabled
+get_flag() { local v; tag && v=$(curl -fsS --max-time 10 "$BASE$FLAG?pi-target=$NONCE" | jq -r '.enabled | booleans') &&
+  poll logged GET "$FLAG" && echo "$v"; }
+put_flag() { live && tag && SENT=1 && curl -fsS --max-time 10 -X PUT "$BASE$FLAG?pi-target=$NONCE" \
+  -H 'accept: application/json' -d "{\"enabled\": $1}" > /dev/null && poll logged PUT "$FLAG"; }
+restore() { trap '' INT TERM; trap - EXIT
+  if [ -z "$SENT" ]; then echo "flag not changed: no PUT was sent"
+  elif put_flag "$PRIOR" && [ "$(get_flag)" = "$PRIOR" ]; then echo "flag restored to $PRIOR"
+  else echo "FAIL: restoring $PRIOR on $TARGET is unresolved; its flag may still be true: PUT $PRIOR there once it is reachable"; fi; }
+if [[ -z $TARGET || $TARGET != "$BASE" ]]; then echo "FAIL: BASE is not the verified target, flag not changed"
+elif ! is_id "$ACCOUNT"; then echo "FAIL: no preset account id, flag not changed"
+elif ! PRIOR=$(get_flag) || [[ ! $PRIOR =~ ^(true|false)$ ]]; then echo "FAIL: flag state unreadable, not changed"
+else SENT=; (
+  trap restore EXIT; trap 'exit 1' INT TERM
+  if put_flag true; then
+    if tag && OUT=$(curl -sS --max-time 10 -w ' %{http_code}' "$BASE/broker-service/v1/alerts?accountId=$ACCOUNT&pi-target=$NONCE") &&
+      poll logged GET /broker-service/v1/alerts "accountId=$ACCOUNT&"; then echo "$OUT"
+    else echo "FAIL: the alerts read was not logged with 200 by the target: $OUT"; fi
+  else echo "FAIL: flag not enabled"; fi
+); fi
 ```
 
 **Full suites**, on each Compose dev project before its teardown:
@@ -843,15 +958,25 @@ if [ -n "$VOL" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.an
   --filter "name=$VOL")" != "$VOL" ]; then VOL=; fi
 docker compose -p "${NAME:?}" -f "${FILE:?}" down --volumes --remove-orphans
 if [ -n "$VOL" ] && docker volume inspect "$VOL" > /dev/null 2>&1; then docker volume rm "$VOL"; fi
-# Helm
-kill "$PF"; helm uninstall easytrade -n "${NS:?}" && kubectl delete namespace "${NS:?}"
+# Helm: only the namespace this run created and labelled, in CTX
+kill "$PF"; rm -f "$PF_LOG"
+LABEL=$(kubectl --context "${CTX:?}" get namespace "${NS:?}" -o jsonpath='{.metadata.labels.easytrade-pi-run}')
+if [ -z "${!HELM_KUBE*}" ] && [ -n "$LABEL" ] && [ "$LABEL" = "${RUN:?}" ]; then
+  helm uninstall easytrade --kube-context "$CTX" -n "$NS" && kubectl --context "$CTX" delete namespace "$NS"
+else echo "STOP: a HELM_KUBE* variable is set, or $NS in $CTX does not carry this run's label $RUN; nothing deleted"; fi
 ```
 
-The teardown acts only on the `NAME`, `FILE` and `NS` you chose and checked before the start.
-`${NAME:?}`, `${FILE:?}` and `${NS:?}` stop the command when that variable is unset or empty,
-since an empty `-p` falls back to Compose's default project and an empty `-n` to the kube
-context's namespace. On Compose, `down --volumes` removes the project's containers, its
-network and the volume created with its current `db` container. After a PostgreSQL `db`
+The teardown acts only on the `NAME`, `FILE`, `CTX` and `NS` you chose and checked before the
+start. `${NAME:?}`, `${FILE:?}`, `${CTX:?}`, `${NS:?}` and `${RUN:?}` stop the command when
+that variable is unset or empty, since an empty `-p` falls back to Compose's default project,
+an empty `--context` to the current context and an empty `-n` to the context's namespace. On
+Helm, every command names `CTX`, and the uninstall and the namespace deletion run only when
+no `HELM_KUBE*` variable is set, so helm cannot uninstall from another cluster than the one
+kubectl deletes the namespace in, and `NS` in `CTX` carries the `easytrade-pi-run` label with
+this run's `RUN`, which the install step set on the namespace it created; otherwise the
+teardown prints `STOP` and deletes nothing.
+On Compose, `down --volumes` removes the project's containers, its network and the
+volume created with its current `db` container. After a PostgreSQL `db`
 recreate, the current container mounts the earlier volume by name, which `down --volumes`
 leaves behind, so the teardown first records the one volume mounted at
 `/var/lib/postgresql/data`, the PostgreSQL data directory, and removes it afterwards, but

@@ -16,16 +16,24 @@ import {
 import {
     type ReactElement,
     type ReactNode,
+    StrictMode,
+    useEffect,
     useLayoutEffect,
     useRef,
 } from "react"
+import { flushSync } from "react-dom"
+import { createRoot } from "react-dom/client"
 import type { Alert, AlertDirection, AlertType } from "../../api/alerts/types"
 import { ApiError } from "../../api/http"
 import type { Instrument } from "../../api/instrument/types"
 import { AlertNotificationWatcher } from "../../components/insights/AlertNotificationWatcher"
 import { SESSION_KEY } from "../../contexts/AuthContext/storage"
+import { useToast } from "../../contexts/ToastContext/context"
 import { UserContextProvider } from "../../contexts/UserContext/context"
-import { useAlertNotificationsQuery } from "../../hooks/useAlerts"
+import {
+    alertNotificationsQuery,
+    useAlertNotificationsQuery,
+} from "../../hooks/useAlerts"
 import { portfolioInsightsFlagQuery } from "../../hooks/useFeatureFlags"
 import {
     NOTIFIED_STORAGE_KEY,
@@ -459,6 +467,198 @@ async function servedPollsSettled(stub: FetchStub): Promise<void> {
     await settle()
 }
 
+/** How long the shared Toast provider keeps a Toast up on its own. */
+const TOAST_LIFETIME_MS = 4_000
+
+/** The Toast another component of the app shows through the same provider. */
+const UNRELATED_TOAST = "Deposit successful"
+
+/**
+ * The Toast text of `triggeredAlert` and `twinAlert`, matched by condition
+ * and values, whatever characters frame the instrument name.
+ */
+const ALERT_TOAST = expect.stringMatching(
+    /^Alert triggered: .+ Price above 10 \(now 10\.5\)$/
+)
+
+/** Another alert of the account, whose Toast reads as `triggeredAlert`'s. */
+const twinAlert: Alert = {
+    ...triggeredAlert,
+    id: "a0000000-0000-4000-8000-000000000004",
+}
+
+/** Another component of the app, which shows its own Toast on demand. */
+function UnrelatedToastButton(): ReactElement {
+    const { showToast } = useToast()
+    return (
+        <button
+            type="button"
+            onClick={() => showToast(UNRELATED_TOAST, "success")}
+        >
+            Show unrelated Toast
+        </button>
+    )
+}
+
+/**
+ * The watcher nested as in the app: the Toast provider above the signed-in
+ * part, as `ProviderLayout` places it, with another component of the app
+ * beside that part. `userId: null` renders what `ProtectedLayout` shows after
+ * a logout: the watcher unmounts and the provider, with its Toasts, stays.
+ */
+function appTree(client: QueryClient, userId: string | null): ReactElement {
+    return (
+        <ToastWrapper>
+            <UnrelatedToastButton />
+            <QueryClientProvider client={client}>
+                {userId !== null && (
+                    <UserContextProvider
+                        userId={userId}
+                        logoutHandler={vi.fn()}
+                    >
+                        <AlertNotificationWatcher />
+                    </UserContextProvider>
+                )}
+            </QueryClientProvider>
+        </ToastWrapper>
+    )
+}
+
+/** Shows `UNRELATED_TOAST` through `UnrelatedToastButton`. */
+function showUnrelatedToast(): void {
+    act(() => {
+        screen.getByRole("button", { name: "Show unrelated Toast" }).click()
+    })
+}
+
+/** The text of every Toast on screen now, oldest first. */
+function visibleToasts(): string[] {
+    return Array.from(
+        document.querySelectorAll(".toast-container .toast-message"),
+        (message) => message.textContent ?? ""
+    )
+}
+
+/**
+ * Signs the tab out of `appTree` as the app does: `AuthProvider` drops the
+ * stored account and renders signed out, then `UserPanel` runs
+ * `invalidateOnLogout`.
+ */
+function logOut(view: RenderResult, target: QueryClient): void {
+    sessionStorage.removeItem(SESSION_KEY)
+    view.rerender(appTree(target, null))
+    invalidateOnLogout(target)
+}
+
+/**
+ * Runs `transition` in an asynchronous `act`, so the Toast dismissals the
+ * watcher makes one microtask after its scope ends have landed and rendered
+ * when it returns.
+ */
+async function inAct(transition: () => void): Promise<void> {
+    await act(() => {
+        transition()
+        return Promise.resolve()
+    })
+}
+
+/** The global React reads to tell whether an update outside `act` warns. */
+const reactActEnvironment = globalThis as typeof globalThis & {
+    IS_REACT_ACT_ENVIRONMENT?: boolean
+}
+
+/**
+ * Node's `setImmediate`, through which React's scheduler queues its renders
+ * in this test environment; the DOM typings the frontend compiles against
+ * do not declare it.
+ */
+declare function setImmediate(callback: () => void): unknown
+
+/**
+ * Queues `end` as a microtask from its mount effect. Mounted before the
+ * watcher, its effect runs first in their commit, so `end` runs once that
+ * commit's effects are done and before every microtask the watcher's effects
+ * queue; mounted after the watcher, `end` runs after those microtasks.
+ */
+function EndScopeOnMount({ end }: { end: () => void }): null {
+    useEffect(() => {
+        queueMicrotask(end)
+    }, [end])
+    return null
+}
+
+/**
+ * Ends the Toast scope of the tab `deliverAsScopeEnds` mounts. `show` renders
+ * that tab signed in as another account, or signed out for `null`, and
+ * commits it at once, as the update of a click is committed.
+ */
+type ScopeEnd = (
+    show: (userId: string | null) => void,
+    target: QueryClient
+) => void
+
+/** Signs the tab out as `logOut` does, with the signed-out render at once. */
+const logOutAtOnce: ScopeEnd = (show, target) => {
+    sessionStorage.removeItem(SESSION_KEY)
+    show(null)
+    invalidateOnLogout(target)
+}
+
+/**
+ * Mounts `appTree` for `ACCOUNT_ID` in a root of its own, outside `act`, so
+ * React schedules the Toast provider's updates as it does in a browser. The
+ * account's triggered arming is cached first, so the effects of the mount
+ * commit deliver it, and `end` runs in a microtask of that commit, before or
+ * after the microtasks the watcher's effects queue. Resolves with the Toasts
+ * on screen as `end` starts, and once every update left pending has
+ * rendered, then unmounts.
+ */
+async function deliverAsScopeEnds(
+    target: QueryClient,
+    stub: FetchStub,
+    endAt: "beforeWatcherMicrotasks" | "afterWatcherMicrotasks",
+    end: ScopeEnd
+): Promise<{ atEnd: string[]; visible: string[] }> {
+    // React schedules its renders through the real `setImmediate` it captured
+    // when it loaded; on real timers, the one awaited below runs after them.
+    vi.useRealTimers()
+    stub.fallback = [triggeredAlert]
+    seedInstruments(target)
+    await target.query(alertNotificationsQuery(ACCOUNT_ID))
+    const actEnvironment = reactActEnvironment.IS_REACT_ACT_ENVIRONMENT
+    // Every update below runs outside `act`, as in a browser.
+    reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = false
+    const container = document.body.appendChild(document.createElement("div"))
+    const root = createRoot(container)
+    try {
+        let atEnd: string[] = []
+        const ended = vi.fn(() => {
+            atEnd = visibleToasts()
+            end(show, target)
+        })
+        const probe = <EndScopeOnMount end={ended} />
+        // The probe keeps its place in every render, so it mounts once.
+        const tab = (userId: string | null): ReactElement => (
+            <>
+                {endAt === "beforeWatcherMicrotasks" && probe}
+                {appTree(target, userId)}
+                {endAt === "afterWatcherMicrotasks" && probe}
+            </>
+        )
+        const show = (userId: string | null): void => {
+            flushSync(() => root.render(tab(userId)))
+        }
+        root.render(tab(ACCOUNT_ID))
+        await waitFor(() => expect(ended).toHaveBeenCalledTimes(1))
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        return { atEnd, visible: visibleToasts() }
+    } finally {
+        root.unmount()
+        container.remove()
+        reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = actEnvironment
+    }
+}
+
 describe("AlertNotificationWatcher", () => {
     let client: QueryClient
     let stub: FetchStub
@@ -557,7 +757,9 @@ describe("AlertNotificationWatcher", () => {
                 .getQueryData<Alert[]>(alertKeys.notifications(ACCOUNT_ID))
                 ?.map((notification) => notification.id),
         }).toEqual({
-            toasts: ["Alert triggered: EasyTravel Price above 10 (now 10.5)"],
+            toasts: [
+                "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)",
+            ],
             delivered: [respelled.id],
         })
     })
@@ -595,12 +797,12 @@ describe("AlertNotificationWatcher", () => {
         expect(shownToastEntries()).toEqual([
             {
                 message:
-                    "Alert triggered: EasyTravel Price above 10 (now 10.5)",
+                    "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)",
                 variant: "info",
             },
             {
                 message:
-                    "Alert triggered: EasyTravel Price below 11 (now 10.75)",
+                    "Alert triggered: \u2068EasyTravel\u2069 Price below 11 (now 10.75)",
                 variant: "info",
             },
         ])
@@ -1119,7 +1321,7 @@ describe("AlertNotificationWatcher", () => {
         await servedPollsSettled(stub)
 
         expect(shownToasts().slice(toastsBeforeResume)).toEqual([
-            "Alert triggered: EasyTravel Price above 10 (now 10.5)",
+            "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)",
         ])
     })
 
@@ -1204,7 +1406,7 @@ describe("AlertNotificationWatcher", () => {
         expect({ beforeFreshPoll, afterFreshPoll: shownToasts() }).toEqual({
             beforeFreshPoll: { toasts: [], recorded: false },
             afterFreshPoll: [
-                "Alert triggered: EasyTravel Price above 10 (now 10.5)",
+                "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)",
             ],
         })
     })
@@ -1217,14 +1419,15 @@ describe("AlertNotificationWatcher", () => {
         {
             cache: "seeded",
             seedCache: seedInstruments,
-            expected: "Alert triggered: EasyTravel Price above 10 (now 10.5)",
+            expected:
+                "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)",
         },
         {
             // The watcher never requests instruments itself.
             cache: "empty",
             seedCache: () => undefined,
             expected:
-                "Alert triggered: instrument c0000000 Price above 10 (now 10.5)",
+                "Alert triggered: \u2068instrument c0000000\u2069 Price above 10 (now 10.5)",
         },
     ])(
         "watcher_instrumentName_resolved ($cache instruments cache)",
@@ -1254,21 +1457,24 @@ describe("AlertNotificationWatcher", () => {
             direction: "ABOVE",
             threshold: 5,
             triggerValue: 5.25,
-            expected: "Alert triggered: EasyTravel P/L above 5 (now 5.25)",
+            expected:
+                "Alert triggered: \u2068EasyTravel\u2069 P/L above 5 (now 5.25)",
         },
         {
             type: "TARGET_PRICE",
             direction: "BELOW",
             threshold: 10,
             triggerValue: 9.75,
-            expected: "Alert triggered: EasyTravel Price below 10 (now 9.75)",
+            expected:
+                "Alert triggered: \u2068EasyTravel\u2069 Price below 10 (now 9.75)",
         },
         {
             type: "PROFIT_LOSS",
             direction: "BELOW",
             threshold: -2.5,
             triggerValue: -3,
-            expected: "Alert triggered: EasyTravel P/L below -2.5 (now -3)",
+            expected:
+                "Alert triggered: \u2068EasyTravel\u2069 P/L below -2.5 (now -3)",
         },
     ])(
         "watcher_typeAndDirection_toastsMatchingMessage ($type $direction)",
@@ -1321,8 +1527,182 @@ describe("AlertNotificationWatcher", () => {
         await servedPollsSettled(stub)
 
         expect(shownToasts()).toEqual([
-            "Alert triggered: EasyTravel Price above 10 (now 10.5)",
-            "Alert triggered: EasyTravel Price below 11 (now 10.75)",
+            "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)",
+            "Alert triggered: \u2068EasyTravel\u2069 Price below 11 (now 10.75)",
         ])
     })
+
+    it.each<{
+        end: string
+        run: (view: RenderResult, target: QueryClient) => void
+    }>([
+        { end: "logout", run: logOut },
+        {
+            end: "feature shutdown",
+            run: (_view, target) => onPortfolioInsightsDisabled(target),
+        },
+        {
+            // The auth provider stores the account, then renders it.
+            end: "account switch",
+            run: (view, target) => {
+                sessionStorage.setItem(SESSION_KEY, OTHER_ACCOUNT_ID)
+                view.rerender(appTree(target, OTHER_ACCOUNT_ID))
+            },
+        },
+    ])("watcher_scopeEnds_dismissesItsToastsOnly ($end)", async ({ run }) => {
+        stub.replies = ["hold"]
+        seedInstruments(client)
+        const view = render(appTree(client, ACCOUNT_ID))
+        await waitFor(() => expect(stub.held).toHaveLength(1))
+        showUnrelatedToast()
+        // Two alerts whose Toasts read the same: both copies must go.
+        releaseHeldPoll(stub, [triggeredAlert, twinAlert])
+        await waitFor(() => expect(visibleToasts()).toHaveLength(3))
+        const delivered = visibleToasts()
+
+        await inAct(() => run(view, client))
+
+        // The unrelated Toast came first and is still up, so no 4 s timer has
+        // fired yet: the end of the scope took the alert Toasts down.
+        expect({ delivered, afterEnd: visibleToasts() }).toEqual({
+            delivered: [UNRELATED_TOAST, ALERT_TOAST, ALERT_TOAST],
+            afterEnd: [UNRELATED_TOAST],
+        })
+    })
+
+    it.each<{ repoll: string; reply: Alert[]; expected: unknown[] }>([
+        {
+            repoll: "an equal poll",
+            reply: [triggeredAlert],
+            expected: [ALERT_TOAST],
+        },
+        {
+            // Another alert of the account triggered meanwhile, so the poll
+            // changes and its Toast joins the first.
+            repoll: "a changed poll",
+            reply: [triggeredAlert, twinAlert],
+            expected: [ALERT_TOAST, ALERT_TOAST],
+        },
+    ])(
+        "watcher_rePollInScope_keepsDeliveredToast ($repoll)",
+        async ({ reply, expected }) => {
+            stub.replies = [[triggeredAlert], reply]
+            seedInstruments(client)
+            render(appTree(client, ACCOUNT_ID))
+            await waitFor(() => expect(visibleToasts()).toEqual([ALERT_TOAST]))
+
+            // The poll the watcher's timer starts, run before the first
+            // Toast's 4 s are up.
+            await act(async () => {
+                await client.refetchQueries({
+                    queryKey: alertKeys.notifications(ACCOUNT_ID),
+                })
+            })
+            await servedPollsSettled(stub)
+
+            expect({
+                polls: stub.notificationRequests,
+                visible: visibleToasts(),
+            }).toEqual({ polls: 2, visible: expected })
+        }
+    )
+
+    it("watcher_strictModeRemount_keepsToastUntilScopeEnds", async () => {
+        stub.fallback = [triggeredAlert]
+        seedInstruments(client)
+        // Cached under the current scope before the watcher mounts, so its
+        // first effect run toasts the arming. StrictMode then runs every
+        // effect's cleanup and the effect again at once.
+        await act(async () => {
+            await client.query(alertNotificationsQuery(ACCOUNT_ID))
+        })
+        const view = render(appTree(client, ACCOUNT_ID), {
+            wrapper: StrictMode,
+        })
+        await waitFor(() => expect(visibleToasts()).toEqual([ALERT_TOAST]))
+        await servedPollsSettled(stub)
+        const mounted = visibleToasts()
+
+        await inAct(() => logOut(view, client))
+
+        expect({ mounted, afterLogout: visibleToasts() }).toEqual({
+            mounted: [ALERT_TOAST],
+            afterLogout: [],
+        })
+    })
+
+    it("watcher_scopeEndsAfterItsToastTimedOut_leavesOtherToasts", async () => {
+        stub.replies = [[triggeredAlert]]
+        seedInstruments(client)
+        const view = render(appTree(client, ACCOUNT_ID))
+        await waitFor(() => expect(visibleToasts()).toEqual([ALERT_TOAST]))
+        // The Toast's own timer ends it, well before the next poll.
+        await advance(TOAST_LIFETIME_MS)
+        showUnrelatedToast()
+        const beforeLogout = visibleToasts()
+
+        await inAct(() => logOut(view, client))
+
+        expect({ beforeLogout, afterLogout: visibleToasts() }).toEqual({
+            beforeLogout: [UNRELATED_TOAST],
+            afterLogout: [UNRELATED_TOAST],
+        })
+    })
+
+    // The scope ends right after the effects that deliver, before any
+    // microtask they queue, as when a logout click's render first runs the
+    // effects still pending and then commits. A Toast requested inside those
+    // effects would reach the provider only after that commit, past the
+    // dismissal, and stay for its 4 s.
+    it.each<{ end: string; run: ScopeEnd }>([
+        { end: "logout", run: logOutAtOnce },
+        {
+            end: "account switch",
+            run: (show) => {
+                sessionStorage.setItem(SESSION_KEY, OTHER_ACCOUNT_ID)
+                show(OTHER_ACCOUNT_ID)
+            },
+        },
+    ])(
+        "watcher_scopeEndsBeforeProviderCommit_requestsNoToast ($end)",
+        async ({ run }) => {
+            await deliverAsScopeEnds(
+                client,
+                stub,
+                "beforeWatcherMicrotasks",
+                run
+            )
+
+            // The delivery marked the arming, and no Toast was ever added,
+            // not even one dismissed at once.
+            expect({
+                recorded: hasBeenShown(notificationKey(triggeredAlert)),
+                shown: shownToasts(),
+            }).toEqual({ recorded: true, shown: [] })
+        }
+    )
+
+    // The scope ends one microtask after the Toast request, ahead of any
+    // update the provider renders later rather than at once. The Toast is
+    // committed with its request, so it is on screen when the scope ends,
+    // and the end of the scope takes it down.
+    it.each<{ end: string; run: ScopeEnd }>([
+        { end: "logout", run: logOutAtOnce },
+        {
+            end: "feature shutdown",
+            run: (_show, target) => onPortfolioInsightsDisabled(target),
+        },
+    ])(
+        "watcher_scopeEndsAfterToastRequest_dismissesCommittedToast ($end)",
+        async ({ run }) => {
+            const outcome = await deliverAsScopeEnds(
+                client,
+                stub,
+                "afterWatcherMicrotasks",
+                run
+            )
+
+            expect(outcome).toEqual({ atEnd: [ALERT_TOAST], visible: [] })
+        }
+    )
 })

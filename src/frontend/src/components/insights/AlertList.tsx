@@ -2,8 +2,10 @@ import type { Alert, AlertDirection, AlertType } from "../../api/alerts/types"
 import type { Instrument } from "../../api/instrument/types"
 import { useFormatter } from "../../contexts/FormatterContext/context"
 import {
+    containBidiText,
     findInstrumentName,
     formatAlertNumber,
+    isolateText,
 } from "../../utils/alertValidation"
 
 type AlertListProps = {
@@ -49,18 +51,30 @@ function instrumentNameOf(alert: Alert, instruments: Instrument[]): string {
 /**
  * A row's summary as one line of text, worded as the row shows it: instrument,
  * type, direction and threshold. Names an alert in feedback that outlives its
- * row.
+ * row. The instrument is a bidirectional isolate (`isolateText`), as the row's
+ * `<bdi>` makes it, so no name reorders the wording after it.
  */
 export function alertSummaryText(
     alert: Alert,
     instruments: Instrument[]
 ): string {
     return [
-        instrumentNameOf(alert, instruments),
+        isolateText(instrumentNameOf(alert, instruments)),
         TYPE_LABELS[alert.type],
         DIRECTION_LABELS[alert.direction],
         formatAlertNumber(alert.threshold),
     ].join(" ")
+}
+
+/**
+ * The name panel feedback gives alert `id`: the summary captured in `labels`
+ * when an action on it started, else "Alert" and the id's first 8 characters.
+ */
+export function alertFeedbackLabel(
+    labels: ReadonlyMap<string, string>,
+    id: string
+): string {
+    return labels.get(id) ?? `Alert ${id.slice(0, 8)}`
 }
 
 /**
@@ -140,7 +154,13 @@ export function AlertList({
                             every row, with or without row errors. */}
                         <div>
                             <div id={summaryId}>
-                                <span>{instrumentNameOf(a, instruments)}</span>{" "}
+                                {/* Isolated, so no name reorders the type,
+                                    direction and threshold after it. */}
+                                <bdi className="insights-instrument-name">
+                                    {containBidiText(
+                                        instrumentNameOf(a, instruments)
+                                    )}
+                                </bdi>{" "}
                                 <span>{TYPE_LABELS[a.type]}</span>{" "}
                                 <span>{DIRECTION_LABELS[a.direction]}</span>{" "}
                                 <span className="font-mono">

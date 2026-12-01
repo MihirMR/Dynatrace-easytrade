@@ -8,14 +8,17 @@ import {
     defineConfig,
 } from "@demoability/loadgen-core/lib/pageActions"
 import { ISelector } from "@demoability/loadgen-core/lib/selectors"
-import type { ClickOptions, ElementHandle, Page } from "puppeteer"
+import type { ClickOptions, ElementHandle, HTTPResponse, Page } from "puppeteer"
 import { Logger, createLogger, format, transports } from "winston"
 import { selectors } from "../selectors"
 import { User } from "../user"
 import {
+    ALERT_DOCUMENT_OFF_ORIGIN,
     BoundedPageActions,
+    CREATE_RESPONSES_UNWATCHED,
     DOCUMENT_ORIGIN_UNVERIFIED,
     DomPresenceSelector,
+    OriginBoundSelector,
     OwnedAlertOutcome,
     PAGE_ACTION_TIMEOUT_MS,
     createAndDeleteOwnedAlert,
@@ -115,6 +118,12 @@ const findOptionsStep = (times: number): string => checkStep(OPTION_KEY, times)
 const READ_OPTIONS_STEP = `read ${OPTION_KEY}`
 
 /**
+ * The Puppeteer page handed over through setupPage, so the page is held to
+ * the origin, and later watched, from here on.
+ */
+const PAGE_STEP = "hand over page"
+
+/**
  * The form as the helper fills it for a marker, a short delay after each
  * field, up to the submit click.
  */
@@ -132,7 +141,9 @@ function submitSteps(marker: string): string[] {
     ]
 }
 
+/** The page handed over, the options found and the form filled and submitted. */
 const SUBMIT_STEPS = [
+    PAGE_STEP,
     findOptionsStep(1),
     READ_OPTIONS_STEP,
     ...submitSteps(MARKER),
@@ -146,6 +157,10 @@ const networkError = new TypeError("fetch failed")
 const checkError = new Error("Target closed")
 /** What releasing a handle throws once its session is gone. */
 const disposeError = new Error("Protocol error (Runtime.releaseObject)")
+/** What reading a response body throws once the browser dropped it. */
+const bodyError = new Error(
+    "Protocol error (Network.getResponseBody): No resource with given identifier found"
+)
 
 /**
  * Names the error objects this suite throws, so a log entry is checked to carry
@@ -157,6 +172,7 @@ const knownErrors = new Map<unknown, string>([
     [networkError, "networkError"],
     [checkError, "checkError"],
     [disposeError, "disposeError"],
+    [bodyError, "bodyError"],
 ])
 
 function describeError(error: unknown): string {
@@ -315,6 +331,23 @@ function cancelProbe(): CancelProbe {
 }
 
 /**
+ * Resolves once a body's cancel starts, or once the call under test settles
+ * without starting one, so a test drives the mocked clock only while a cancel
+ * is really pending, and a call that never cancels fails the test's
+ * assertion instead of leaving it waiting forever.
+ */
+async function cancelStarted(
+    probe: CancelProbe,
+    pending: Promise<unknown>
+): Promise<void> {
+    const settled = pending.then(
+        () => undefined,
+        () => undefined
+    )
+    await Promise.race([probe.started, settled])
+}
+
+/**
  * How a body's cancel ends: resolving at once, rejecting at once, never, or
  * rejecting only once the test calls the probe's failLate.
  */
@@ -380,10 +413,18 @@ const ENABLED_ANSWER = JSON.stringify({
 })
 /** 1 KiB of JSON whitespace, each chunk of an endless body. */
 const KIB_CHUNK = new TextEncoder().encode(" ".repeat(1024))
+/**
+ * The chunks an endless body sends before it ends: four times the helper's
+ * limit, far past the bound that the limit keeps a read within.
+ */
+const ENDLESS_BODY_CHUNKS = (4 * MAX_FLAG_BODY_BYTES) / KIB_CHUNK.byteLength
 
 /**
- * A 200 whose body never ends: each pull sends one more KIB_CHUNK and is
- * counted in pulls. Its cancel is recorded in probe and ends as end says.
+ * A 200 whose body is endless to a read that keeps to the helper's limit:
+ * each pull sends one more KIB_CHUNK and is counted in pulls, and only once
+ * ENDLESS_BODY_CHUNKS have been sent does the body end, so a read that
+ * ignores the limit settles and fails the bound instead of reading forever.
+ * Its cancel is recorded in probe and ends as end says.
  */
 function endlessResponse(
     probe: CancelProbe,
@@ -392,6 +433,10 @@ function endlessResponse(
 ): Promise<Response> {
     const body = new ReadableStream<Uint8Array>({
         pull(controller) {
+            if (pulls.count === ENDLESS_BODY_CHUNKS) {
+                controller.close()
+                return
+            }
             pulls.count++
             controller.enqueue(KIB_CHUNK)
         },
@@ -558,6 +603,329 @@ class FakeOptionHandle implements IHandleWrapper {
     }
 }
 
+/** The alerts collection at the base URL's origin, where a create posts. */
+const CREATE_URL = "http://easytrade.test/broker-service/v1/alerts"
+/** The document of the open Portfolio Insights page, at the base URL's origin. */
+const INSIGHTS_DOCUMENT = "http://easytrade.test/insights"
+/** A document at another origin, as after a redirect or a foreign link. */
+const ELSEWHERE_DOCUMENT = "http://elsewhere.test/insights"
+const ACCOUNT_ID = "9b2e4c6a-1d3f-4a5b-8c7d-0e1f2a3b4c5d"
+
+/**
+ * The create request body the frontend sends for threshold: the other fields
+ * as JSON, then the threshold spliced in as an unquoted number token.
+ */
+function createBody(threshold: string): string {
+    const head = JSON.stringify({
+        accountId: ACCOUNT_ID,
+        type: "TARGET_PRICE",
+        instrumentId: INSTRUMENT_ID,
+        direction: "ABOVE",
+    })
+    return `${head.slice(0, -1)},"threshold":${threshold}}`
+}
+
+/** The broker's 201 body of a created alert with id. */
+function createdBody(id: string): string {
+    return JSON.stringify({
+        id,
+        accountId: ACCOUNT_ID,
+        instrumentId: INSTRUMENT_ID,
+        type: "TARGET_PRICE",
+        direction: "ABOVE",
+        enabled: true,
+    })
+}
+
+/**
+ * A request the fake browser page sends as the submit button is clicked, and
+ * the response it then emits for it.
+ */
+type FakeResponse = {
+    method: string
+    url: string
+    status: number
+    /** the requests redirected before this one */
+    redirects: number
+    /** the frame that sent the request, none for a worker's */
+    frame: "main" | "child" | "none"
+    /** whether the request is a navigation of its frame */
+    navigation: boolean
+    /** whether the page reports the request before its response */
+    seen: boolean
+    /** the main frame's document while the request is sent */
+    document: string
+    /**
+     * the main frame's document while the response arrives, the request's
+     * own when undefined
+     */
+    answerDocument: string | undefined
+    /** the request body, undefined when the request has none */
+    postData: string | undefined
+    /** whether the request only notes its body, which fetchPostData reads */
+    postDataFetched: boolean
+    /** the response body, or the error reading it fails with */
+    body: string | Error
+    /** whether the body arrives only once the next short delay starts */
+    bodyLate: boolean
+}
+
+/**
+ * The response to this visit's own create of marker at the base URL's
+ * origin, with the overrides of a row.
+ */
+function ownCreate(
+    marker: string,
+    overrides: Partial<FakeResponse> = {}
+): FakeResponse {
+    return {
+        method: "POST",
+        url: CREATE_URL,
+        status: 201,
+        redirects: 0,
+        frame: "main",
+        navigation: false,
+        seen: true,
+        document: INSIGHTS_DOCUMENT,
+        answerDocument: undefined,
+        postData: createBody(marker),
+        postDataFetched: false,
+        body: createdBody(OWN_ID),
+        bodyLate: false,
+        ...overrides,
+    }
+}
+
+/** The events of the fake browser page that the alert steps listen to. */
+const PAGE_EVENTS = ["framenavigated", "request", "response"]
+
+type PageListener = (subject: unknown) => void
+
+/** A request of the page, as a response hands it over. */
+type BrowserRequest = ReturnType<HTTPResponse["request"]>
+
+/**
+ * How an element stands to the origin-bound check when it is not simply in
+ * the main frame's document: in a child frame, in a document other than its
+ * frame's, removed from its document, in a frame whose document is at another
+ * origin while the page's URL still shows the configured one, or behind a
+ * check that rejects, as once a navigation destroyed its context.
+ */
+type ElementPlacement =
+    | "childFrame"
+    | "otherDocument"
+    | "disconnected"
+    | "documentElsewhere"
+    | "checkFails"
+
+/**
+ * Runs check with doc as the page's global document, the one a page function
+ * reads, and then restores the global document as it was.
+ */
+function withGlobalDocument<T>(doc: object, check: () => T): T {
+    const previous = Reflect.getOwnPropertyDescriptor(globalThis, "document")
+    Reflect.defineProperty(globalThis, "document", {
+        value: doc,
+        configurable: true,
+        writable: true,
+    })
+    try {
+        return check()
+    } finally {
+        if (previous === undefined) {
+            Reflect.deleteProperty(globalThis, "document")
+        } else {
+            Reflect.defineProperty(globalThis, "document", previous)
+        }
+    }
+}
+
+/**
+ * The Puppeteer page behind the fake page actions, as far as the alert steps
+ * use it: its navigation, request and response listeners, its main frame and
+ * the URL of the main frame's document, which a child frame never shares,
+ * and the elements the selectors select, as the origin-bound check reads
+ * them.
+ */
+class FakeBrowserPage {
+    document = INSIGHTS_DOCUMENT
+    readonly mainFrameStub = { url: (): string => this.document }
+    readonly childFrameStub = { url: (): string => INSIGHTS_DOCUMENT }
+    /** selector key -> how its element stands to the origin-bound check */
+    misplaced: Record<string, ElementPlacement> = {}
+    /** whether releasing an element throws disposeError */
+    failingRelease = false
+    /** the keys of the elements released, in order */
+    readonly released: string[] = []
+    private readonly listeners = new Map<string, Set<PageListener>>(
+        PAGE_EVENTS.map((event) => [event, new Set<PageListener>()])
+    )
+
+    on(event: string, listener: PageListener): this {
+        this.listenersOf(event).add(listener)
+        return this
+    }
+
+    off(event: string, listener: PageListener): this {
+        this.listenersOf(event).delete(listener)
+        return this
+    }
+
+    url(): string {
+        return this.document
+    }
+
+    mainFrame(): unknown {
+        return this.mainFrameStub
+    }
+
+    /** How many listeners are attached, of every event. */
+    listening(): number {
+        return [...this.listeners.values()].reduce(
+            (count, listeners) => count + listeners.size,
+            0
+        )
+    }
+
+    /** Commits a navigation of the main frame to document. */
+    navigate(document: string): void {
+        this.document = document
+        this.dispatch("framenavigated", this.mainFrameStub)
+    }
+
+    /** Commits a navigation of a child frame to document. */
+    navigateChild(document: string): void {
+        this.dispatch("framenavigated", { url: (): string => document })
+    }
+
+    /** The element a selector's visible wait finds, keyed by its XPath. */
+    async waitForSelector(query: string): Promise<ElementHandle> {
+        return this.element(/^::-p-xpath\((.+)\)$/.exec(query)?.[1] ?? query)
+    }
+
+    /**
+     * Sends spec's request while the main frame's document is spec's, unless
+     * the page does not report it, then emits its response while the
+     * document is the answer's, and restores the document once every
+     * listener's work queued so far has run.
+     */
+    async emit(spec: FakeResponse, bodyArrived: Promise<void>): Promise<void> {
+        const restored = this.document
+        this.document = spec.document
+        const request = this.request(spec)
+        if (spec.seen) {
+            this.dispatch("request", request)
+        }
+        this.document = spec.answerDocument ?? spec.document
+        this.dispatch("response", this.response(spec, request, bodyArrived))
+        await drained()
+        this.document = restored
+    }
+
+    asPage(): Page {
+        return this as unknown as Page
+    }
+
+    private listenersOf(event: string): Set<PageListener> {
+        return this.listeners.get(event) ?? unexpected(`listener of ${event}`)
+    }
+
+    private dispatch(event: string, subject: unknown): void {
+        for (const listener of [...this.listenersOf(event)]) {
+            listener(subject)
+        }
+    }
+
+    /**
+     * The element of key: in the main frame's document at its current URL,
+     * unless misplaced places it otherwise. Its evaluate runs the page
+     * function on it with that document as the global one.
+     */
+    private element(key: string): ElementHandle {
+        const placement = this.misplaced[key]
+        const origin =
+            placement === "documentElsewhere"
+                ? new URL(ELSEWHERE_DOCUMENT).origin
+                : (URL.parse(this.document)?.origin ?? "null")
+        const element = {
+            frame:
+                placement === "childFrame"
+                    ? this.childFrameStub
+                    : this.mainFrameStub,
+            evaluate: async (
+                pageFunction: (node: object, ...args: unknown[]) => unknown,
+                ...args: unknown[]
+            ): Promise<unknown> => {
+                if (placement === "checkFails") {
+                    throw pageError
+                }
+                const shown = { location: { origin } }
+                const node = {
+                    isConnected: placement !== "disconnected",
+                    ownerDocument:
+                        placement === "otherDocument"
+                            ? { location: { origin } }
+                            : shown,
+                }
+                return withGlobalDocument(shown, () =>
+                    pageFunction(node, ...args)
+                )
+            },
+            dispose: async () => {
+                this.released.push(key)
+                if (this.failingRelease) {
+                    throw disposeError
+                }
+            },
+        }
+        return element as unknown as ElementHandle
+    }
+
+    private request(spec: FakeResponse): BrowserRequest {
+        const frames = {
+            main: this.mainFrameStub,
+            child: this.childFrameStub,
+            none: null,
+        }
+        const request = {
+            method: () => spec.method,
+            url: () => spec.url,
+            isNavigationRequest: () => spec.navigation,
+            frame: () => frames[spec.frame],
+            postData: () => (spec.postDataFetched ? undefined : spec.postData),
+            hasPostData: () => spec.postData !== undefined,
+            // Only a body the request merely notes is fetched from the browser.
+            fetchPostData: async () =>
+                spec.postDataFetched
+                    ? spec.postData
+                    : unexpected("fetchPostData of a request without one"),
+            redirectChain: () =>
+                Array.from({ length: spec.redirects }, () => ({})),
+        }
+        return request as unknown as BrowserRequest
+    }
+
+    private response(
+        spec: FakeResponse,
+        request: BrowserRequest,
+        bodyArrived: Promise<void>
+    ): HTTPResponse {
+        const response = {
+            url: () => spec.url,
+            status: () => spec.status,
+            request: () => request,
+            text: async (): Promise<string> => {
+                await bodyArrived
+                if (spec.body instanceof Error) {
+                    throw spec.body
+                }
+                return spec.body
+            },
+        }
+        return response as unknown as HTTPResponse
+    }
+}
+
 /** A fake page's elements, each keyed by its XPath as xpathOf gives it. */
 type FakePage = {
     /**
@@ -578,6 +946,30 @@ type FakePage = {
     failingNavigate?: string
     /** selector key -> property reads that fail before it answers */
     failingReads?: Record<string, number>
+    /** the responses the browser page emits as the submit button is clicked */
+    createResponses?: FakeResponse[]
+    /**
+     * selector key whose action or presence check moves the page's document
+     * to ELSEWHERE_DOCUMENT, as a navigation it starts would
+     */
+    leavesOriginAfter?: string
+    /**
+     * selector key whose action or presence check navigates the page's
+     * document to ELSEWHERE_DOCUMENT and back, so that only the navigation
+     * shows the page left the origin
+     */
+    roundTripOn?: string
+    /**
+     * selector key -> the navigation its action or presence check commits,
+     * of the main frame or of a child frame, to the document to
+     */
+    navigatesOn?: Record<string, { frame: "main" | "child"; to: string }>
+    /** the page's document as the steps start, INSIGHTS_DOCUMENT by default */
+    document?: string
+    /** selector key -> how its element stands to the origin-bound check */
+    misplaced?: Record<string, ElementPlacement>
+    /** whether releasing an element throws disposeError */
+    failingRelease?: boolean
 }
 
 type PageCall = {
@@ -592,13 +984,20 @@ class FakePageActions implements IPageActions {
     readonly calls: PageCall[] = []
     /** the handles of the options getAllHandles returned */
     readonly handles = new HandleLedger()
+    /** the Puppeteer page setupPage hands over */
+    readonly browser = new FakeBrowserPage()
     private readonly page: FakePage
     private readonly failedChecks = new Map<string, number>()
     /** the short delays started and not yet ended */
     private pendingDelays = 0
+    /** the late response bodies that arrive as the next short delay starts */
+    private lateBodies: (() => void)[] = []
 
     constructor(page: FakePage) {
         this.page = page
+        this.browser.document = page.document ?? INSIGHTS_DOCUMENT
+        this.browser.misplaced = page.misplaced ?? {}
+        this.browser.failingRelease = page.failingRelease ?? false
     }
 
     count(action: string, target: string): number {
@@ -618,6 +1017,7 @@ class FakePageActions implements IPageActions {
 
     async isSelectorPresent(selector: ISelector): Promise<boolean> {
         const key = this.record("isSelectorPresent", selector)
+        this.leaveOriginOn(key)
         if (key === this.page.failingCheck) {
             throw checkError
         }
@@ -683,26 +1083,51 @@ class FakePageActions implements IPageActions {
         return value as Type
     }
 
+    /**
+     * A click of the submit button answers once every create request of the
+     * page was sent, its response emitted and the listeners' work queued so
+     * far has run.
+     */
     async click(selector: ISelector): Promise<void> {
+        await this.acquire(selector)
         const key = this.record("click", selector)
+        this.leaveOriginOn(key)
         if (key === this.page.failingClick) {
             throw pageError
+        }
+        if (key !== SUBMIT_KEY) {
+            return
+        }
+        for (const response of this.page.createResponses ?? []) {
+            await this.browser.emit(
+                response,
+                response.bodyLate
+                    ? new Promise<void>((arrive) =>
+                          this.lateBodies.push(arrive)
+                      )
+                    : Promise.resolve()
+            )
         }
     }
 
     async input(selector: ISelector, value: string): Promise<void> {
+        await this.acquire(selector)
         const key = this.record("input", selector, value)
+        this.leaveOriginOn(key)
         if (key === this.page.failingInput) {
             throw pageError
         }
     }
 
     async selectOption(selector: ISelector, option: string): Promise<void> {
-        this.record("selectOption", selector, option)
+        await this.acquire(selector)
+        const key = this.record("selectOption", selector, option)
+        this.leaveOriginOn(key)
     }
 
     async navigate(selector: ISelector): Promise<void> {
         const key = this.record("navigate", selector)
+        this.leaveOriginOn(key)
         if (key === this.page.failingNavigate) {
             throw pageError
         }
@@ -722,6 +1147,9 @@ class FakePageActions implements IPageActions {
      */
     async shortDelay(): Promise<void> {
         this.push({ action: "shortDelay", target: "" })
+        for (const arrive of this.lateBodies.splice(0)) {
+            arrive()
+        }
         this.pendingDelays++
         await drained()
         this.pendingDelays--
@@ -731,8 +1159,10 @@ class FakePageActions implements IPageActions {
         return unexpected("longDelay")
     }
 
-    async setupPage(): Promise<void> {
-        return unexpected("setupPage")
+    /** Hands the fake browser page to setup, as PageActions does its page. */
+    async setupPage(setup: PageSetup): Promise<void> {
+        this.push({ action: "setupPage", target: "" })
+        await setup(this.browser.asPage())
     }
 
     async getHandle(): Promise<IHandleWrapper> {
@@ -803,16 +1233,54 @@ class FakePageActions implements IPageActions {
             this.pendingDelays > 0 ? { ...call, duringDelay: true } : call
         )
     }
+
+    /**
+     * Acquires the element of selector as PageActions.getHandle does, through
+     * the selector's own select on the browser page, so an origin-bound
+     * selector checks the element before the action is recorded.
+     */
+    private async acquire(selector: ISelector): Promise<void> {
+        const handle = await selector.select(this.browser.asPage())
+        if (handle === null) {
+            unexpected(`no element of ${selector.toString()}`)
+        }
+    }
+
+    /**
+     * Navigates the document elsewhere when key is the page's
+     * leavesOriginAfter, elsewhere and back when it is its roundTripOn, and
+     * commits the navigation navigatesOn holds for key.
+     */
+    private leaveOriginOn(key: string): void {
+        if (key === this.page.leavesOriginAfter) {
+            this.browser.navigate(ELSEWHERE_DOCUMENT)
+        }
+        if (key === this.page.roundTripOn) {
+            const document = this.browser.document
+            this.browser.navigate(ELSEWHERE_DOCUMENT)
+            this.browser.navigate(document)
+        }
+        const navigation = this.page.navigatesOn?.[key]
+        if (navigation?.frame === "main") {
+            this.browser.navigate(navigation.to)
+        } else if (navigation?.frame === "child") {
+            this.browser.navigateChild(navigation.to)
+        }
+    }
 }
 
 /**
  * A page of the enabled feature, whose navigation stays shown with its home
  * and Portfolio Insights links, and whose options, the created output of the
- * marker, the own row and the deleted output appear at once.
+ * marker, the own row and the deleted output appear at once. Its submit click
+ * brings the 201 of this visit's own create of marker, carrying OWN_ID.
  */
 function ownAlertPage(overrides: FakePage = {}, marker = MARKER): FakePage {
     return {
-        options: { emptyPolls: 0, values: [INSTRUMENT_ID] },
+        options: overrides.options ?? {
+            emptyPolls: 0,
+            values: [INSTRUMENT_ID],
+        },
         present: {
             [HOME_NAV_KEY]: 0,
             [NAV_KEY]: 0,
@@ -830,6 +1298,13 @@ function ownAlertPage(overrides: FakePage = {}, marker = MARKER): FakePage {
         failingInput: overrides.failingInput,
         failingNavigate: overrides.failingNavigate,
         failingReads: overrides.failingReads,
+        createResponses: overrides.createResponses ?? [ownCreate(marker)],
+        leavesOriginAfter: overrides.leavesOriginAfter,
+        roundTripOn: overrides.roundTripOn,
+        navigatesOn: overrides.navigatesOn,
+        document: overrides.document,
+        misplaced: overrides.misplaced,
+        failingRelease: overrides.failingRelease,
     }
 }
 
@@ -846,6 +1321,7 @@ const STEP_VERBS = new Map<string, string>([
     ["click", "click"],
     ["navigate", "navigate"],
     ["shortDelay", DELAY_STEP],
+    ["setupPage", PAGE_STEP],
 ])
 const POLL_VERBS = new Set(["check"])
 
@@ -1938,8 +2414,8 @@ test("isPortfolioInsightsEnabled_unreadStatusBody_cancelledBeforeResolving", asy
             let settled: { before: boolean; at: boolean } | undefined
             if (row.heldUntil !== undefined) {
                 await (row.heldUntil === "cancelStarted"
-                    ? probe.started
-                    : firstCall)
+                    ? cancelStarted(probe, pending)
+                    : requestSent(firstCall, pending))
                 settled = await settledAroundDeadline(st, probe, 2000)
             }
             const enabled =
@@ -2022,7 +2498,7 @@ test("isPortfolioInsightsEnabled_oversizedBody_cancelledBeforeResolving", async 
             })
             let settled: { before: boolean; at: boolean } | undefined
             if (row.heldToDeadline === true) {
-                await probe.started
+                await cancelStarted(probe, pending)
                 settled = await settledAroundDeadline(st, probe, 2000)
             }
             const enabled =
@@ -2134,7 +2610,7 @@ test("createAndDeleteOwnedAlert_unreadDeleteBody_cancelledBeforeOutcome", async 
             })
             let settled: { before: boolean; at: boolean } | undefined
             if (row.heldToDeadline === true) {
-                await probe.started
+                await cancelStarted(probe, pending)
                 settled = await settledAroundDeadline(st, probe, 5000)
             }
             const outcome =
@@ -3070,14 +3546,189 @@ test("DomPresenceSelector_otherMembers_delegateToWrapped", async () => {
     )
 })
 
+/** The string form of the selector an OriginBoundSelector test wraps. */
+const WRAPPED_TEXT = "XPATH::wrapped::stub"
+
+/**
+ * Stands in for the selector an OriginBoundSelector wraps: its select hands
+ * out element, or nothing, its selectAll one handle of element, and it
+ * records each member called with the page it was given.
+ */
+class StubSelector implements ISelector {
+    readonly called: { member: string; page: Page }[] = []
+    private readonly element: ElementHandle | null
+
+    constructor(element: ElementHandle | null) {
+        this.element = element
+    }
+
+    async isPresent(page: Page): Promise<boolean> {
+        this.called.push({ member: "isPresent", page })
+        return true
+    }
+
+    async select(page: Page): Promise<IHandleWrapper | null> {
+        this.called.push({ member: "select", page })
+        return this.element === null ? null : this.handle(this.element)
+    }
+
+    async selectAll(page: Page): Promise<IHandleWrapper[]> {
+        this.called.push({ member: "selectAll", page })
+        return this.element === null ? [] : [this.handle(this.element)]
+    }
+
+    toString(): string {
+        return WRAPPED_TEXT
+    }
+
+    private handle(element: ElementHandle): IHandleWrapper {
+        return { getHandle: () => element, toString: () => WRAPPED_TEXT }
+    }
+}
+
+/**
+ * A page whose main frame is mainFrame, and a pin; each records the checks
+ * an OriginBoundSelector asks of them.
+ */
+function boundChecks(atOrigin: boolean): {
+    page: Page
+    pin: { atOrigin(): boolean }
+    mainFrame: object
+    checks: string[]
+} {
+    const checks: string[] = []
+    const mainFrame = {}
+    const page = {
+        mainFrame: () => {
+            checks.push("mainFrame")
+            return mainFrame
+        },
+    }
+    const pin = {
+        atOrigin: () => {
+            checks.push("atOrigin")
+            return atOrigin
+        },
+    }
+    return { page: page as unknown as Page, pin, mainFrame, checks }
+}
+
+test("OriginBoundSelector_wrappedFindsNothing_answersNullUnchecked", async () => {
+    const wrapped = new StubSelector(null)
+    const { page, pin, checks } = boundChecks(true)
+    const { logger, records } = recordingLogger()
+    const bound = new OriginBoundSelector(wrapped, BASE_URL.origin, pin, logger)
+
+    const selected = await bound.select(page)
+
+    assert.deepEqual(
+        {
+            selected,
+            called: wrapped.called.map(({ member }) => member),
+            pageGiven: wrapped.called.every((call) => call.page === page),
+            checks,
+            records,
+        },
+        {
+            selected: null,
+            called: ["select"],
+            pageGiven: true,
+            checks: [],
+            records: [],
+        }
+    )
+})
+
+test("OriginBoundSelector_otherMembers_delegateToWrappedUnchecked", async () => {
+    const element = {
+        dispose: async () => unexpected("dispose of a handle handed out"),
+    }
+    const wrapped = new StubSelector(element as unknown as ElementHandle)
+    // A pin that fails, so a member that checked would refuse.
+    const { page, pin, checks } = boundChecks(false)
+    const { logger, records } = recordingLogger()
+    const bound = new OriginBoundSelector(wrapped, BASE_URL.origin, pin, logger)
+
+    const text = bound.toString()
+    const present = await bound.isPresent(page)
+    const all = (await bound.selectAll(page)).map(String)
+
+    assert.deepEqual(
+        {
+            text,
+            present,
+            all,
+            called: wrapped.called.map(({ member }) => member),
+            pageGiven: wrapped.called.every((call) => call.page === page),
+            checks,
+            records,
+        },
+        {
+            text: WRAPPED_TEXT,
+            present: true,
+            all: [WRAPPED_TEXT],
+            called: ["isPresent", "selectAll"],
+            pageGiven: true,
+            checks: [],
+            records: [],
+        }
+    )
+})
+
+test("OriginBoundSelector_releaseThrowsSynchronously_refusesAndLogsAtDebug", async () => {
+    // In a child frame, so the check refuses before any in-page step.
+    const element = {
+        frame: {},
+        evaluate: async () => unexpected("in-page check of a child frame"),
+        dispose: () => {
+            throw disposeError
+        },
+    }
+    const wrapped = new StubSelector(element as unknown as ElementHandle)
+    const { page, pin, checks } = boundChecks(true)
+    const { logger, records } = recordingLogger()
+    const bound = new OriginBoundSelector(wrapped, BASE_URL.origin, pin, logger)
+
+    const thrown = await bound.select(page).then(
+        () => "resolved",
+        (error: unknown) =>
+            error instanceof Error ? error.message : String(error)
+    )
+    await drained()
+
+    assert.deepEqual(
+        {
+            thrown,
+            checks,
+            messages: records.map(
+                ({ level, message }) => `${level}: ${message}`
+            ),
+            errors: records.map(({ error }) => describeError(error)),
+        },
+        {
+            thrown: ALERT_DOCUMENT_OFF_ORIGIN,
+            checks: ["mainFrame"],
+            messages: [
+                `debug: Refused element [${WRAPPED_TEXT}] handle not disposed: error [Error]`,
+            ],
+            errors: ["disposeError"],
+        }
+    )
+})
+
 type AlertRow = {
     name: string
     page: FakePage
+    /** the EasyTrade base url the lifecycle is given, BASE_URL by default */
+    url?: URL
     respond?: (call: FetchCall) => Promise<Response>
     /** drives the mocked clock once the API DELETE is pending */
     whileDeletePending?: (t: TestContext, call: FetchCall) => void
-    /** the error the lifecycle must propagate */
-    rejects?: Error
+    /**
+     * the error the lifecycle must propagate, or the message of the error
+     * object the helper creates for it
+     */
+    rejects?: Error | string
     expected: {
         outcome?: OwnedAlertOutcome
         /** the ordered page trace of steps() */
@@ -3085,6 +3736,8 @@ type AlertRow = {
         requests: string[]
         messages: string[]
         errors: string[]
+        /** the keys of the elements released, none when omitted */
+        released?: string[]
     }
 }
 
@@ -3147,6 +3800,358 @@ const uiDeleteThrowsRows: {
     },
 ]
 
+/** Why the created-id output last read stayed unconfirmed, at debug. */
+const notConfirmed = (reason: string): string =>
+    `debug: Created alert output for threshold [${MARKER}] not confirmed: ${reason}`
+const NO_OWN_CREATE = notConfirmed(
+    "no create response of this visit carries its id"
+)
+const READ_OFF_ORIGIN = notConfirmed("page not at the configured origin")
+const UI_DELETE_OFF_ORIGIN = `warn: UI deletion of alert [${OWN_ID}] stopped, page not at the configured origin, using the api`
+
+/**
+ * The output shows the own id, but no response of the submit click is this
+ * visit's own create carrying it, so the id is never confirmed: the visit
+ * ends unconfirmed after the whole poll, with neither a UI nor an API delete.
+ */
+const unownedCreateRows: {
+    name: string
+    responses: FakeResponse[]
+    /** the lines logged before the poll's own, as each response is read */
+    readLines?: string[]
+    errors?: string[]
+}[] = [
+    {
+        name: "createdIdDiffers_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { body: createdBody(STALE_ID) })],
+    },
+    { name: "noCreateResponse_unconfirmedNoDelete", responses: [] },
+    {
+        name: "createStatus200_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { status: 200 })],
+    },
+    {
+        name: "createAtOtherOrigin_unconfirmedNoDelete",
+        responses: [
+            ownCreate(MARKER, {
+                url: "http://elsewhere.test/broker-service/v1/alerts",
+            }),
+        ],
+    },
+    {
+        name: "createUrlWithQuery_unconfirmedNoDelete",
+        responses: [
+            ownCreate(MARKER, { url: `${CREATE_URL}?accountId=${ACCOUNT_ID}` }),
+        ],
+    },
+    {
+        name: "createUrlOtherPath_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { url: `${CREATE_URL}/${OWN_ID}` })],
+    },
+    {
+        name: "createMethodPut_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { method: "PUT" })],
+    },
+    {
+        name: "createRedirected_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { redirects: 1 })],
+    },
+    {
+        name: "createFromChildFrame_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { frame: "child" })],
+    },
+    {
+        name: "createWithoutFrame_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { frame: "none" })],
+    },
+    {
+        name: "createWhileDocumentElsewhere_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { document: ELSEWHERE_DOCUMENT })],
+    },
+    // The request left a document elsewhere; that its 201 arrives once the
+    // page is back at the origin does not make it this visit's own.
+    {
+        name: "createSentElsewhereAnsweredAtOrigin_unconfirmedNoDelete",
+        responses: [
+            ownCreate(MARKER, {
+                document: ELSEWHERE_DOCUMENT,
+                answerDocument: INSIGHTS_DOCUMENT,
+            }),
+        ],
+    },
+    {
+        name: "createRequestNeverReported_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { seen: false })],
+    },
+    {
+        name: "createAsNavigation_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { navigation: true })],
+    },
+    {
+        name: "createOtherMarker_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { postData: createBody(STALE_MARKER) })],
+    },
+    // The same number written otherwise is another submission's text.
+    {
+        name: "createMarkerWrittenOtherwise_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { postData: createBody(`${MARKER}0`) })],
+    },
+    {
+        name: "createMarkerQuoted_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { postData: createBody(`"${MARKER}"`) })],
+    },
+    // Only the body's own threshold member counts, not one nested deeper.
+    {
+        name: "createMarkerNestedOnly_unconfirmedNoDelete",
+        responses: [
+            ownCreate(MARKER, {
+                postData: `{"alert":{"threshold":${MARKER}}}`,
+            }),
+        ],
+    },
+    // A body whose JSON value is not an object has no threshold member of its
+    // own, even when its value is the marker or holds an object with it.
+    ...[
+        { name: "createBodyMarkerNumber_unconfirmedNoDelete", body: MARKER },
+        { name: "createBodyNull_unconfirmedNoDelete", body: "null" },
+        {
+            name: "createBodyMarkerString_unconfirmedNoDelete",
+            body: JSON.stringify(MARKER),
+        },
+        { name: "createBodyTrue_unconfirmedNoDelete", body: "true" },
+        {
+            name: "createBodyArrayOfCreate_unconfirmedNoDelete",
+            body: `[${createBody(MARKER)}]`,
+        },
+    ].map((row) => ({
+        name: row.name,
+        responses: [ownCreate(MARKER, { postData: row.body })],
+    })),
+    {
+        name: "createWithoutBody_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { postData: undefined })],
+    },
+    {
+        name: "createBodyNotJson_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { postData: `threshold=${MARKER}` })],
+    },
+    {
+        name: "createdIdNotUuid_unconfirmedNoDelete",
+        responses: [
+            ownCreate(MARKER, { body: JSON.stringify({ id: "alert-1" }) }),
+        ],
+    },
+    {
+        name: "createdBodyWithoutId_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { body: "{}" })],
+    },
+    // A body that is not JSON is no create, and no parser message about it
+    // is logged.
+    {
+        name: "createdBodyNotJson_unconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { body: `<html>${OWN_ID}</html>` })],
+    },
+    {
+        name: "createdBodyReadRejects_loggedUnconfirmedNoDelete",
+        responses: [ownCreate(MARKER, { body: bodyError })],
+        readLines: [
+            `debug: Create response for threshold [${MARKER}] unreadable, not counted: error [Error]`,
+        ],
+        errors: ["bodyError"],
+    },
+]
+
+/**
+ * Created-id outputs whose value property carries the id in a form the read
+ * still accepts; the visit's own 201 carries the id as read.
+ */
+const shownIdRows: { name: string; value: string; id: string }[] = [
+    {
+        name: "valueUppercaseUuid_acceptedDeletedViaUi",
+        value: OWN_ID.toUpperCase(),
+        id: OWN_ID.toUpperCase(),
+    },
+    {
+        name: "valueWhitespacePadded_trimmedDeletedViaUi",
+        value: `\n  ${OWN_ID}\t `,
+        id: OWN_ID,
+    },
+]
+
+/**
+ * Created-id outputs that show no id: neither the value property nor a value
+ * attribute of the output's own is a whole UUID, so the visit ends
+ * unconfirmed although the own 201 carries OWN_ID.
+ */
+const shownNoIdRows: { name: string; value: string; outerHTML: string }[] = [
+    {
+        name: "valueWithPrefix_rejectedUnconfirmed",
+        value: `id:${OWN_ID}`,
+        outerHTML: `<output id="alert-created-id" data-threshold="${MARKER}">id:${OWN_ID}</output>`,
+    },
+    {
+        name: "dataValueAttributeOnly_rejectedUnconfirmed",
+        value: "",
+        outerHTML: `<output id="alert-created-id" data-threshold="${MARKER}" data-value="${OWN_ID}"></output>`,
+    },
+    {
+        name: "valueAttributeNotUuid_rejectedUnconfirmed",
+        value: "Alert created",
+        outerHTML: `<output id="alert-created-id" data-threshold="${MARKER}" value="pending">Alert created</output>`,
+    },
+]
+
+/** The steps up to the first form field, the options found and read. */
+const OPTIONS_STEPS = [PAGE_STEP, findOptionsStep(1), READ_OPTIONS_STEP]
+
+/** The form fields in the order they are filled, then the submit button. */
+const FORM_KEYS = [TYPE_KEY, INSTRUMENT_KEY, DIRECTION_KEY, THRESHOLD_KEY]
+
+/**
+ * A lifecycle refused for a page off the configured origin before its submit
+ * click: it rejects with ALERT_DOCUMENT_OFF_ORIGIN once steps have run,
+ * releasing the refused element when there is one, with no request, no
+ * outcome line and no feature check, though each page shows the feature
+ * lost.
+ */
+function refusedRow(
+    name: string,
+    overrides: FakePage,
+    steps: string[],
+    {
+        refusedKey,
+        url,
+        messages = [],
+        errors = [],
+    }: {
+        /** the key of the element refused, none when the start refuses */
+        refusedKey?: string
+        url?: URL
+        messages?: string[]
+        errors?: string[]
+    } = {}
+): AlertRow {
+    return {
+        name,
+        page: ownAlertPage({ present: FEATURE_LOST, ...overrides }),
+        url,
+        rejects: ALERT_DOCUMENT_OFF_ORIGIN,
+        expected: {
+            steps,
+            requests: [],
+            messages,
+            errors,
+            released: refusedKey === undefined ? [] : [refusedKey],
+        },
+    }
+}
+
+/** The steps before the submit click, the form filled. */
+const FILLED_STEPS = SUBMIT_STEPS.slice(0, -1)
+const SUBMIT_TEXT = selectors.portfolioInsightsPage_alertSubmit.toString()
+
+const originRefusedRows: AlertRow[] = [
+    refusedRow(
+        "documentOffOriginAtStart_rejectsBeforeAnyStep",
+        { document: ELSEWHERE_DOCUMENT },
+        [PAGE_STEP]
+    ),
+    // about:blank and data: documents all share the opaque origin, so it
+    // holds no page to anything.
+    refusedRow(
+        "configuredOriginOpaque_rejectsBeforeAnyStep",
+        { document: "about:blank" },
+        [PAGE_STEP],
+        { url: new URL("about:blank") }
+    ),
+    refusedRow(
+        "documentLeavesBeforeFill_rejectsNothingFilled",
+        { leavesOriginAfter: OPTION_KEY },
+        OPTIONS_STEPS,
+        { refusedKey: TYPE_KEY }
+    ),
+    // A document elsewhere shows none of the options it waits for.
+    refusedRow(
+        "documentLeavesWhileOptionsAwaited_rejectsNothingFilled",
+        {
+            options: {
+                emptyPolls: Number.POSITIVE_INFINITY,
+                values: [INSTRUMENT_ID],
+            },
+            leavesOriginAfter: OPTION_KEY,
+        },
+        [PAGE_STEP, findOptionsStep(20)]
+    ),
+    refusedRow(
+        "documentLeavesBetweenFillAndSubmit_rejectsNoSubmit",
+        { leavesOriginAfter: THRESHOLD_KEY },
+        FILLED_STEPS,
+        { refusedKey: SUBMIT_KEY }
+    ),
+    // The page went elsewhere and came back: its URL is at the origin again,
+    // but the navigation shows it left.
+    refusedRow(
+        "originLeftAndReturnedBeforeFill_rejectsNothingFilled",
+        { roundTripOn: OPTION_KEY },
+        OPTIONS_STEPS,
+        { refusedKey: TYPE_KEY }
+    ),
+    refusedRow(
+        "originLeftAndReturnedBeforeSubmit_rejectsNoSubmit",
+        { roundTripOn: THRESHOLD_KEY },
+        FILLED_STEPS,
+        { refusedKey: SUBMIT_KEY }
+    ),
+    // Each form field and the submit button is acted on only once verified.
+    ...[...FORM_KEYS, SUBMIT_KEY].map((key, index) =>
+        refusedRow(
+            `elementInChildFrame_rejectsBeforeActing (${key})`,
+            { misplaced: { [key]: "childFrame" } },
+            [...OPTIONS_STEPS, ...submitSteps(MARKER).slice(0, 2 * index)],
+            { refusedKey: key }
+        )
+    ),
+    ...(
+        [
+            ["otherDocument", "submitInOtherDocument_rejectsNoSubmit"],
+            ["disconnected", "submitDisconnected_rejectsNoSubmit"],
+            ["documentElsewhere", "submitDocumentElsewhere_rejectsNoSubmit"],
+        ] as const
+    ).map(([placement, name]) =>
+        refusedRow(
+            name,
+            { misplaced: { [SUBMIT_KEY]: placement } },
+            FILLED_STEPS,
+            { refusedKey: SUBMIT_KEY }
+        )
+    ),
+    // A check that rejects verifies nothing.
+    refusedRow(
+        "submitCheckFails_loggedRejectsNoSubmit",
+        { misplaced: { [SUBMIT_KEY]: "checkFails" } },
+        FILLED_STEPS,
+        {
+            refusedKey: SUBMIT_KEY,
+            messages: [
+                `debug: Element [${SUBMIT_TEXT}] not verified at the configured origin: error [Error]`,
+            ],
+            errors: ["pageError"],
+        }
+    ),
+    refusedRow(
+        "refusedReleaseFails_loggedRejectsNoSubmit",
+        { misplaced: { [SUBMIT_KEY]: "childFrame" }, failingRelease: true },
+        FILLED_STEPS,
+        {
+            refusedKey: SUBMIT_KEY,
+            messages: [
+                `debug: Refused element [${SUBMIT_TEXT}] handle not disposed: error [Error]`,
+            ],
+            errors: ["disposeError"],
+        }
+    ),
+]
+
 const alertRows: AlertRow[] = [
     {
         name: "success_deletedViaUi",
@@ -3184,6 +4189,7 @@ const alertRows: AlertRow[] = [
         expected: {
             outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
             steps: [
+                PAGE_STEP,
                 findOptionsStep(5),
                 READ_OPTIONS_STEP,
                 ...submitSteps(MARKER),
@@ -3286,6 +4292,47 @@ const alertRows: AlertRow[] = [
             errors: [],
         },
     },
+    ...shownIdRows.map((row): AlertRow => ({
+        name: row.name,
+        page: ownAlertPage({
+            present: { [rowKey(row.id)]: 0, [deletedKey(row.id)]: 0 },
+            properties: { [createdKey(MARKER)]: { value: row.value } },
+            createResponses: [ownCreate(MARKER, { body: createdBody(row.id) })],
+        }),
+        expected: {
+            outcome: { kind: "deleted", id: row.id, via: "ui" },
+            steps: [
+                ...CONFIRMED_STEPS,
+                checkStep(rowKey(row.id), 1),
+                clickStep(rowDeleteKey(row.id)),
+                checkStep(deletedKey(row.id), 1),
+            ],
+            requests: [],
+            messages: [
+                `info: Created alert [${row.id}] threshold [${MARKER}]`,
+                `info: Deleted alert [${row.id}] via ui`,
+            ],
+            errors: [],
+        },
+    })),
+    ...shownNoIdRows.map((row): AlertRow => ({
+        name: row.name,
+        page: ownAlertPage({
+            properties: {
+                [createdKey(MARKER)]: {
+                    value: row.value,
+                    outerHTML: row.outerHTML,
+                },
+            },
+        }),
+        expected: {
+            outcome: { kind: "unconfirmed", marker: MARKER },
+            steps: [...SUBMIT_STEPS, checkStep(createdKey(MARKER), 20)],
+            requests: [],
+            messages: [UNCONFIRMED],
+            errors: [],
+        },
+    })),
     {
         name: "createdReadThrows_retriedThenConfirmed",
         page: ownAlertPage({ failingReads: { [createdKey(MARKER)]: 1 } }),
@@ -3304,6 +4351,216 @@ const alertRows: AlertRow[] = [
             errors: ["readError"],
         },
     },
+    ...unownedCreateRows.map((row): AlertRow => ({
+        name: row.name,
+        page: ownAlertPage({ createResponses: row.responses }),
+        expected: {
+            outcome: { kind: "unconfirmed", marker: MARKER },
+            steps: [...SUBMIT_STEPS, checkStep(createdKey(MARKER), 20)],
+            requests: [],
+            messages: [...(row.readLines ?? []), NO_OWN_CREATE, UNCONFIRMED],
+            errors: row.errors ?? [],
+        },
+    })),
+    // The threshold member need not come last: only its own text counts.
+    {
+        name: "createThresholdFirst_confirmedDeletedViaUi",
+        page: ownAlertPage({
+            createResponses: [
+                ownCreate(MARKER, {
+                    postData: `{"threshold":${MARKER},"accountId":"${ACCOUNT_ID}"}`,
+                }),
+            ],
+        }),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
+            steps: [...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            requests: [],
+            messages: DELETED_VIA_UI,
+            errors: [],
+        },
+    },
+    // The browser reports only that the create request has a body, which is
+    // then fetched from it.
+    {
+        name: "createBodyFetched_confirmedDeletedViaUi",
+        page: ownAlertPage({
+            createResponses: [ownCreate(MARKER, { postDataFetched: true })],
+        }),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
+            steps: [...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            requests: [],
+            messages: DELETED_VIA_UI,
+            errors: [],
+        },
+    },
+    // The created body arrives after the output shows: the poll goes on until
+    // the id is confirmed.
+    {
+        name: "createdBodyLate_confirmedOnSecondCheck",
+        page: ownAlertPage({
+            createResponses: [ownCreate(MARKER, { bodyLate: true })],
+        }),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
+            steps: [
+                ...SUBMIT_STEPS,
+                checkStep(createdKey(MARKER), 2),
+                ...UI_DELETE_STEPS,
+            ],
+            requests: [],
+            messages: DELETED_VIA_UI,
+            errors: [],
+        },
+    },
+    // Another create's 201 comes first; the visit's own still confirms it.
+    {
+        name: "foreignCreateThenOwn_ownConfirmedDeletedViaUi",
+        page: ownAlertPage({
+            createResponses: [
+                ownCreate(STALE_MARKER, { body: createdBody(STALE_ID) }),
+                ownCreate(MARKER),
+            ],
+        }),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
+            steps: [...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            requests: [],
+            messages: DELETED_VIA_UI,
+            errors: [],
+        },
+    },
+    // The own create's 201 arrived at the configured origin, but the page's
+    // document is elsewhere once the output is read.
+    {
+        name: "documentElsewhereAtRead_unconfirmedNoDelete",
+        page: ownAlertPage({ leavesOriginAfter: SUBMIT_KEY }),
+        expected: {
+            outcome: { kind: "unconfirmed", marker: MARKER },
+            steps: [...SUBMIT_STEPS, checkStep(createdKey(MARKER), 20)],
+            requests: [],
+            messages: [READ_OFF_ORIGIN, UNCONFIRMED],
+            errors: [],
+        },
+    },
+    // The page's document leaves the configured origin before the row is
+    // clicked, or once it is: the UI deletion stops and the API deletes.
+    {
+        name: "documentLeavesBeforeRowDelete_noClickDeletedViaApi",
+        page: ownAlertPage({ leavesOriginAfter: rowKey(OWN_ID) }),
+        respond: () => statusResponse(204),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "api" },
+            steps: [...CONFIRMED_STEPS, checkStep(rowKey(OWN_ID), 1)],
+            requests: [DELETE_OWN],
+            messages: [
+                CREATED_OWN,
+                UI_DELETE_OFF_ORIGIN,
+                `info: Deleted alert [${OWN_ID}] via api`,
+            ],
+            errors: ["Error"],
+            released: [rowDeleteKey(OWN_ID)],
+        },
+    },
+    {
+        name: "documentLeavesOnRowDelete_deletedViaApi",
+        page: ownAlertPage({ leavesOriginAfter: rowDeleteKey(OWN_ID) }),
+        respond: () => statusResponse(204),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "api" },
+            steps: [...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            requests: [DELETE_OWN],
+            messages: [
+                CREATED_OWN,
+                UI_DELETE_OFF_ORIGIN,
+                `info: Deleted alert [${OWN_ID}] via api`,
+            ],
+            errors: [],
+        },
+    },
+    // Only a navigation of the main frame to another origin lets the page go:
+    // a child frame's, or one of the main frame within the origin, keeps it.
+    ...(
+        [
+            ["child", ELSEWHERE_DOCUMENT, "childFrameNavigatesElsewhere"],
+            [
+                "main",
+                `${INSIGHTS_DOCUMENT}?view=alerts`,
+                "navigatesWithinOrigin",
+            ],
+        ] as const
+    ).map(([frame, to, scenario]): AlertRow => ({
+        name: `${scenario}_stillHeldDeletedViaUi`,
+        page: ownAlertPage({
+            navigatesOn: { [SUBMIT_KEY]: { frame, to } },
+        }),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
+            steps: [...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            requests: [],
+            messages: DELETED_VIA_UI,
+            errors: [],
+        },
+    })),
+    // The row's click navigates elsewhere and back before the deleted output
+    // shows: only the navigation shows it, and the output no longer counts.
+    {
+        name: "originLeftAndReturnedOnRowDelete_stoppedDeletedViaApi",
+        page: ownAlertPage({ roundTripOn: rowDeleteKey(OWN_ID) }),
+        respond: () => statusResponse(204),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "api" },
+            steps: [...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            requests: [DELETE_OWN],
+            messages: [
+                CREATED_OWN,
+                UI_DELETE_OFF_ORIGIN,
+                `info: Deleted alert [${OWN_ID}] via api`,
+            ],
+            errors: [],
+        },
+    },
+    {
+        name: "rowDeleteInChildFrame_notClickedDeletedViaApi",
+        page: ownAlertPage({
+            misplaced: { [rowDeleteKey(OWN_ID)]: "childFrame" },
+        }),
+        respond: () => statusResponse(204),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "api" },
+            steps: [...CONFIRMED_STEPS, checkStep(rowKey(OWN_ID), 1)],
+            requests: [DELETE_OWN],
+            messages: [
+                CREATED_OWN,
+                UI_DELETE_OFF_ORIGIN,
+                `info: Deleted alert [${OWN_ID}] via api`,
+            ],
+            errors: ["Error"],
+            released: [rowDeleteKey(OWN_ID)],
+        },
+    },
+    // The document leaves while the own row is awaited and never shows it.
+    {
+        name: "documentLeavesWhileRowAbsent_stoppedDeletedViaApi",
+        page: ownAlertPage({
+            leavesOriginAfter: rowKey(OWN_ID),
+            present: { [rowKey(OWN_ID)]: Number.POSITIVE_INFINITY },
+        }),
+        respond: () => statusResponse(204),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "api" },
+            steps: [...CONFIRMED_STEPS, checkStep(rowKey(OWN_ID), 20)],
+            requests: [DELETE_OWN],
+            messages: [
+                CREATED_OWN,
+                UI_DELETE_OFF_ORIGIN,
+                `info: Deleted alert [${OWN_ID}] via api`,
+            ],
+            errors: [],
+        },
+    },
+    ...originRefusedRows,
     {
         name: "uiDeleteUnconfirmed_apiDelete204_deletedViaApi",
         page: ownAlertPage({
@@ -3514,6 +4771,39 @@ const alertRows: AlertRow[] = [
             errors: ["pageError", "checkError"],
         },
     },
+    // A page step fails once the page has left the origin: a document
+    // elsewhere can show any navigation, so the loss it shows is never
+    // checked and the step's own error propagates.
+    {
+        name: "submitClickThrowsOffOrigin_featureLostShown_logsOutcomeUnknownAndRejects",
+        page: ownAlertPage({
+            failingClick: SUBMIT_KEY,
+            leavesOriginAfter: SUBMIT_KEY,
+            present: FEATURE_LOST,
+        }),
+        rejects: pageError,
+        expected: {
+            steps: SUBMIT_STEPS,
+            requests: [],
+            messages: [UNCONFIRMED],
+            errors: ["pageError"],
+        },
+    },
+    {
+        name: "optionsCheckThrowsOffOrigin_featureLostShown_rejectsWithoutOutcomeLine",
+        page: ownAlertPage({
+            failingCheck: OPTION_KEY,
+            leavesOriginAfter: OPTION_KEY,
+            present: FEATURE_LOST,
+        }),
+        rejects: checkError,
+        expected: {
+            steps: [PAGE_STEP, findOptionsStep(1)],
+            requests: [],
+            messages: [],
+            errors: [],
+        },
+    },
     // The threshold input throws, so the steps end with it: neither the delay
     // after it nor the submit click follows.
     {
@@ -3582,7 +4872,7 @@ const alertRows: AlertRow[] = [
         },
         expected: {
             outcome: { kind: "not_submitted" },
-            steps: [findOptionsStep(20)],
+            steps: [PAGE_STEP, findOptionsStep(20)],
             requests: [],
             messages: [
                 "warn: Alert instrument options did not load, no alert created",
@@ -3602,11 +4892,14 @@ const alertRows: AlertRow[] = [
         page: { options: { emptyPolls: 0, values: row.values } },
         expected: {
             outcome: { kind: "not_submitted" },
-            steps: Array.from({ length: 20 }, (_probe, index) => [
-                ...(index === 0 ? [] : [DELAY_STEP]),
-                findOptionsStep(1),
-                READ_OPTIONS_STEP,
-            ]).flat(),
+            steps: [
+                PAGE_STEP,
+                ...Array.from({ length: 20 }, (_probe, index) => [
+                    ...(index === 0 ? [] : [DELAY_STEP]),
+                    findOptionsStep(1),
+                    READ_OPTIONS_STEP,
+                ]).flat(),
+            ],
             requests: [],
             messages: [
                 "warn: Alert instrument options did not load, no alert created",
@@ -3618,7 +4911,9 @@ const alertRows: AlertRow[] = [
 
 /**
  * Runs one row through lifecycle on a mocked clock, and checks its outcome or
- * rejection, its page trace, requests, log lines and logged errors.
+ * rejection, its page trace, requests, log lines and logged errors once the
+ * work it left queued has run, the elements it released, and that no
+ * listener is left on the page.
  */
 async function runAlertRow(
     t: TestContext,
@@ -3635,7 +4930,7 @@ async function runAlertRow(
     const page = new FakePageActions(row.page)
 
     // random 0.5 yields MARKER, 1000000.55555555.
-    const pending = lifecycle(page, BASE_URL, logger, {
+    const pending = lifecycle(page, row.url ?? BASE_URL, logger, {
         fetchFn,
         random: () => 0.5,
     })
@@ -3646,17 +4941,28 @@ async function runAlertRow(
         }
     }
     let outcome: OwnedAlertOutcome | undefined
-    if (row.rejects === undefined) {
+    const thrown = row.rejects
+    if (thrown === undefined) {
         outcome = await pending
     } else {
-        const thrown = row.rejects
-        await assert.rejects(pending, (error) => error === thrown)
+        await assert.rejects(pending, (error) =>
+            typeof thrown === "string"
+                ? error instanceof Error && error.message === thrown
+                : error === thrown
+        )
     }
+    await drained()
 
+    const { released, ...expected } = row.expected
     assert.deepEqual(
-        { outcome, ...observed(page, calls, records) },
-        { outcome: undefined, ...row.expected }
+        {
+            outcome,
+            ...observed(page, calls, records),
+            released: page.browser.released,
+        },
+        { outcome: undefined, ...expected, released: released ?? [] }
     )
+    assert.equal(page.browser.listening(), 0, "page listener left attached")
 }
 
 test("createAndDeleteOwnedAlert_scenario_outcome", async (t) => {
@@ -3664,6 +4970,61 @@ test("createAndDeleteOwnedAlert_scenario_outcome", async (t) => {
         await t.test(row.name, (st) =>
             runAlertRow(st, row, createAndDeleteOwnedAlert)
         )
+    }
+})
+
+/** Page actions whose setupPage returns without handing over a page. */
+class PagelessSetupActions extends FakePageActions {
+    override async setupPage(): Promise<void> {
+        this.calls.push({ action: "setupPage", target: "" })
+    }
+}
+
+// Without a page, neither the page's origin nor a create response can be
+// watched, so nothing is filled or submitted and the error propagates first,
+// also when the page shows the feature lost: nothing holds that page to the
+// origin.
+test("createAndDeleteOwnedAlert_setupHandsNoPage_neverSubmits", async (t) => {
+    const rows = [
+        { name: "featureKept_rejects", present: {} },
+        {
+            name: "featureLost_rejectsWithoutFeatureCheck",
+            present: FEATURE_LOST,
+        },
+    ]
+    const lifecycles = [createAndDeleteOwnedAlert, openPageAndRunOwnedAlert]
+    for (const lifecycle of lifecycles) {
+        for (const row of rows) {
+            await t.test(`${row.name} (${lifecycle.name})`, async () => {
+                const { fetchFn, calls } = recordingFetch(() =>
+                    Promise.reject(new Error("Unexpected request"))
+                )
+                const { logger, records } = recordingLogger()
+                const page = new PagelessSetupActions(
+                    ownAlertPage({ present: row.present })
+                )
+
+                const settled = await lifecycle(page, BASE_URL, logger, {
+                    fetchFn,
+                    random: () => 0.5,
+                }).then(
+                    (outcome) => outcome.kind,
+                    (error: unknown) =>
+                        `rejects ${error instanceof Error ? error.message : String(error)}`
+                )
+
+                assert.deepEqual(
+                    { settled, ...observed(page, calls, records) },
+                    {
+                        settled: `rejects ${CREATE_RESPONSES_UNWATCHED}`,
+                        steps: [PAGE_STEP],
+                        requests: [],
+                        messages: [],
+                        errors: [],
+                    }
+                )
+            })
+        }
     }
 })
 
@@ -3886,7 +5247,12 @@ const openPageRows: AlertRow[] = [
         page: ownAlertPage(),
         expected: {
             outcome: { kind: "deleted", id: OWN_ID, via: "ui" },
-            steps: [NAVIGATE_STEP, ...CONFIRMED_STEPS, ...UI_DELETE_STEPS],
+            steps: [
+                PAGE_STEP,
+                NAVIGATE_STEP,
+                ...CONFIRMED_STEPS,
+                ...UI_DELETE_STEPS,
+            ],
             requests: [],
             messages: DELETED_VIA_UI,
             errors: [],
@@ -3897,7 +5263,7 @@ const openPageRows: AlertRow[] = [
         page: ownAlertPage({ failingNavigate: NAV_KEY, present: FEATURE_LOST }),
         expected: {
             outcome: { kind: "not_submitted" },
-            steps: [NAVIGATE_STEP, FEATURE_CHECK],
+            steps: [PAGE_STEP, NAVIGATE_STEP, FEATURE_CHECK],
             requests: [],
             messages: [
                 "warn: Portfolio insights page unavailable, no alert created",
@@ -3910,7 +5276,7 @@ const openPageRows: AlertRow[] = [
         page: ownAlertPage({ failingNavigate: NAV_KEY }),
         rejects: pageError,
         expected: {
-            steps: [NAVIGATE_STEP, FEATURE_CHECK],
+            steps: [PAGE_STEP, NAVIGATE_STEP, FEATURE_CHECK],
             requests: [],
             messages: [],
             errors: [],
@@ -3927,7 +5293,7 @@ const openPageRows: AlertRow[] = [
         }),
         rejects: pageError,
         expected: {
-            steps: [NAVIGATE_STEP, FEATURE_CHECK],
+            steps: [PAGE_STEP, NAVIGATE_STEP, FEATURE_CHECK],
             requests: [],
             messages: [],
             errors: [],
@@ -3941,10 +5307,41 @@ const openPageRows: AlertRow[] = [
         }),
         rejects: pageError,
         expected: {
-            steps: [NAVIGATE_STEP, FEATURE_CHECK],
+            steps: [PAGE_STEP, NAVIGATE_STEP, FEATURE_CHECK],
             requests: [],
             messages: [CHECK_FAILED],
             errors: ["checkError"],
+        },
+    },
+    // The browser shows a document of another origin before the page is
+    // opened: its navigation is never clicked.
+    {
+        name: "documentOffOrigin_rejectsWithoutNavigating",
+        page: ownAlertPage({ document: ELSEWHERE_DOCUMENT }),
+        rejects: ALERT_DOCUMENT_OFF_ORIGIN,
+        expected: {
+            steps: [PAGE_STEP],
+            requests: [],
+            messages: [],
+            errors: [],
+        },
+    },
+    // The navigation left the origin and failed there: the document
+    // elsewhere shows a navigation without the link, which proves nothing,
+    // so the navigation error propagates without a feature check.
+    {
+        name: "navigationThrowsOffOrigin_featureLostShown_rejectsWithoutFeatureCheck",
+        page: ownAlertPage({
+            failingNavigate: NAV_KEY,
+            leavesOriginAfter: NAV_KEY,
+            present: FEATURE_LOST,
+        }),
+        rejects: pageError,
+        expected: {
+            steps: [PAGE_STEP, NAVIGATE_STEP],
+            requests: [],
+            messages: [],
+            errors: [],
         },
     },
 ]
@@ -3966,7 +5363,8 @@ type DomState = Record<string, number | Error>
  * order: each DOM query reads the current state, after which the page moves
  * on to the next one, staying at the last. A query rejects with its entry
  * when that is an error, or else finds that many matching elements. It fakes
- * only the two page members the real navigation and the feature check call.
+ * only the two page members the real navigation and the feature check call,
+ * and the URL of its document, which is at the base URL's origin.
  */
 class NavigationFailurePage {
     readonly waitedFor: string[] = []
@@ -3978,6 +5376,10 @@ class NavigationFailurePage {
     constructor(waitError: Error, states: DomState[]) {
         this.waitError = waitError
         this.states = states
+    }
+
+    url(): string {
+        return INSIGHTS_DOCUMENT
     }
 
     async waitForSelector(selector: string): Promise<never> {
@@ -5538,7 +6940,7 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
             deleteStatus: 204,
             expected: {
                 settled: { kind: "deleted", id: OWN_ID, via: "api" },
-                actions: submitSteps(MARKER),
+                actions: [PAGE_STEP, ...submitSteps(MARKER)],
                 requests: [DELETE_OWN],
                 messages: [
                     CREATED_OWN,
@@ -5553,7 +6955,7 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
             stalledKey: TYPE_KEY,
             expected: {
                 settled: `TimeoutError: Page action [selectOption] on [${selectors.portfolioInsightsPage_alertType}] did not finish within [${PAGE_ACTION_TIMEOUT_MS}] ms`,
-                actions: [],
+                actions: [PAGE_STEP],
                 requests: [],
                 messages: [],
                 errors: [],
@@ -5564,7 +6966,7 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
             stalledKey: SUBMIT_KEY,
             expected: {
                 settled: `TimeoutError: Page action [click] on [${selectors.portfolioInsightsPage_alertSubmit}] did not finish within [${PAGE_ACTION_TIMEOUT_MS}] ms`,
-                actions: submitSteps(MARKER).slice(0, -1),
+                actions: [PAGE_STEP, ...submitSteps(MARKER).slice(0, -1)],
                 requests: [],
                 messages: [UNCONFIRMED],
                 errors: ["TimeoutError"],
@@ -5630,7 +7032,8 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
 
 test("createAndDeleteOwnedAlert_randomBounds_submitsNormalisedMarker", async (t) => {
     // Each marker is `1000000.` and 8 digits whose last one is non-zero, the
-    // normalised threshold form; random 1 is clamped to the highest digits.
+    // normalised threshold form; random 1 is clamped to the highest digits and
+    // a negative random to the lowest.
     const rows = [
         { name: "random0_lowestMarker", random: 0, marker: "1000000.00000001" },
         {
@@ -5642,6 +7045,11 @@ test("createAndDeleteOwnedAlert_randomBounds_submitsNormalisedMarker", async (t)
             name: "random1_clampedToHighestMarker",
             random: 1,
             marker: "1000000.99999999",
+        },
+        {
+            name: "randomNegative_clampedToLowestMarker",
+            random: -0.5,
+            marker: "1000000.00000001",
         },
     ]
     for (const row of rows) {

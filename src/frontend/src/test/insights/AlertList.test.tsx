@@ -5,6 +5,7 @@ import userEvent from "@testing-library/user-event"
 import {
     AlertList,
     DeletedAlertOutput,
+    alertFeedbackLabel,
     alertSummaryText,
 } from "../../components/insights/AlertList"
 import { AlertNotifications } from "../../components/insights/AlertNotifications"
@@ -343,8 +344,48 @@ it("alertSummaryText_alert_matchesRowWording", () => {
             }),
             instruments
         ),
-    ]).toEqual(["EasyTravel Price Above 10", "9f3c2b1a P/L % Below 2.5"])
+        // The instrument is isolated between FSI U+2068 and PDI U+2069.
+    ]).toEqual([
+        "\u2068EasyTravel\u2069 Price Above 10",
+        "\u20689f3c2b1a\u2069 P/L % Below 2.5",
+    ])
 })
+
+const CAPTURED_LABEL = "\u2068EasyTravel\u2069 Price Above 10"
+
+// A full UUID, so its first 8 characters differ from the whole id.
+const UNLABELLED_ID = "d4e5f6a7-0000-4000-8000-000000000008"
+
+it.each<{
+    scenario: string
+    labels: ReadonlyMap<string, string>
+    id: string
+    label: string
+}>([
+    {
+        scenario: "label captured",
+        labels: new Map([[armed.id, CAPTURED_LABEL]]),
+        id: armed.id,
+        label: CAPTURED_LABEL,
+    },
+    {
+        scenario: "nothing captured",
+        labels: new Map<string, string>(),
+        id: UNLABELLED_ID,
+        label: "Alert d4e5f6a7",
+    },
+    {
+        scenario: "only another alert's label captured",
+        labels: new Map([[armed.id, CAPTURED_LABEL]]),
+        id: UNLABELLED_ID,
+        label: "Alert d4e5f6a7",
+    },
+])(
+    "alertFeedbackLabel_labels_returnsCapturedLabelOrShortId ($scenario)",
+    ({ labels, id, label }) => {
+        expect(alertFeedbackLabel(labels, id)).toBe(label)
+    }
+)
 
 it("alertList_noAlerts_showsEmpty", () => {
     renderList({ alerts: [] })
@@ -417,6 +458,91 @@ it.each<{ scenario: string; alert: Alert; name: string }>([
     expect(within(row(alert.id)).getByText(name)).toBeInTheDocument()
 })
 
+// An override (RLO U+202E) after a stray PDI (U+2069): that PDI would end a
+// bare isolate early and let the override reverse the text after the name.
+const HOSTILE_NAME = "Acme\u2069 \u202eCorp"
+const hostileInstruments: Instrument[] = [
+    { ...instruments[0], name: HOSTILE_NAME },
+]
+
+function renderRowOf(catalog: Instrument[]): void {
+    renderList({ alerts: [armed], instruments: catalog })
+}
+
+function renderNotificationOf(catalog: Instrument[]): void {
+    renderNotifications({ instruments: catalog })
+}
+
+// A plain name keeps its exact text; a hostile one gains the FSI (U+2068)
+// that closes its stray PDI inside the isolate.
+it.each<{
+    sink: string
+    name: string
+    renderSink: (catalog: Instrument[]) => void
+    catalog: Instrument[]
+    textId: string
+    expected: { isolates: string[]; text: string }
+}>([
+    {
+        sink: "alert row",
+        name: "plain",
+        renderSink: renderRowOf,
+        catalog: instruments,
+        textId: `alert-summary-${armed.id}`,
+        expected: {
+            isolates: ["EasyTravel"],
+            text: "EasyTravel Price Above 10",
+        },
+    },
+    {
+        sink: "alert row",
+        name: "hostile",
+        renderSink: renderRowOf,
+        catalog: hostileInstruments,
+        textId: `alert-summary-${armed.id}`,
+        expected: {
+            isolates: [`\u2068${HOSTILE_NAME}`],
+            text: `\u2068${HOSTILE_NAME} Price Above 10`,
+        },
+    },
+    {
+        sink: "notification",
+        name: "plain",
+        renderSink: renderNotificationOf,
+        catalog: instruments,
+        textId: `alert-notification-text-${triggered.id}`,
+        expected: {
+            isolates: ["EasyTravel"],
+            text: "EasyTravel Price above 10 (now 10.5)",
+        },
+    },
+    {
+        sink: "notification",
+        name: "hostile",
+        renderSink: renderNotificationOf,
+        catalog: hostileInstruments,
+        textId: `alert-notification-text-${triggered.id}`,
+        expected: {
+            isolates: [`\u2068${HOSTILE_NAME}`],
+            text: `\u2068${HOSTILE_NAME} Price above 10 (now 10.5)`,
+        },
+    },
+])(
+    "alertInstrumentName_rendered_isolatedInBdi ($sink, $name name)",
+    ({ renderSink, catalog, textId, expected }) => {
+        renderSink(catalog)
+
+        const text = document.getElementById(textId)
+        expect({
+            isolates: Array.from(
+                text?.querySelectorAll("bdi.insights-instrument-name") ?? [],
+                (isolate) => isolate.textContent
+            ),
+            text: text?.textContent,
+        }).toEqual(expected)
+    }
+)
+
 it("alertNotifications_acknowledge_callsHandler", async () => {
     const user = userEvent.setup({ delay: null })
     const onAcknowledge = vi.fn<AlertNotificationsProps["onAcknowledge"]>()
@@ -426,6 +552,39 @@ it("alertNotifications_acknowledge_callsHandler", async () => {
 
     expect(onAcknowledge.mock.calls).toEqual([[triggered.id]])
 })
+
+// The trigger value differs from the threshold, so the item shows which one
+// it prints where.
+it.each<{ type: string; notification: Alert; text: RegExp }>([
+    {
+        type: "TARGET_PRICE",
+        notification: triggered,
+        text: /^EasyTravel Price above 10 \(now 10\.5\)$/,
+    },
+    {
+        type: "PROFIT_LOSS",
+        notification: makeAlert({
+            id: "a1000000-0000-4000-8000-000000000008",
+            type: "PROFIT_LOSS",
+            direction: "BELOW",
+            threshold: -2.5,
+            triggeredAt: "2026-01-01T10:00:00Z",
+            triggerValue: -3.75,
+        }),
+        text: /^EasyTravel P\/L below -2\.5 \(now -3\.75\)$/,
+    },
+])(
+    "alertNotifications_item_showsTypeDirectionThresholdAndTriggerValue ($type)",
+    ({ notification, text }) => {
+        renderNotifications({ notifications: [notification] })
+
+        expect(
+            document.getElementById(
+                `alert-notification-text-${notification.id}`
+            )
+        ).toHaveTextContent(text)
+    }
+)
 
 it("alertNotifications_error_showsMessageInsideItem", () => {
     renderNotifications({

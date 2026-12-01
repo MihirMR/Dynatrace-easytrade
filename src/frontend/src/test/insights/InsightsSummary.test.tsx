@@ -237,6 +237,49 @@ describe("InsightsSummary", () => {
         ).not.toBeInTheDocument()
     })
 
+    /** The text of the value of the figure card labelled `label`. */
+    function figureValueText(label: string): string | null | undefined {
+        const figure = Array.from(
+            document.querySelectorAll(".insights-summary > .insights-figure")
+        ).find(
+            (card) => card.querySelector(".form-label")?.textContent === label
+        )
+        return figure?.lastElementChild?.textContent
+    }
+
+    // Each field is null on its own, so each case pins its own placeholder,
+    // and the risk badge is shown only for a risk level.
+    it.each<{
+        field: string
+        insights: PortfolioInsights
+        value: () => string | null | undefined
+        badge: boolean
+    }>([
+        {
+            field: "largestPosition",
+            insights: { ...twoHoldings, largestPosition: null },
+            value: () => textOf("insights-largest-position"),
+            badge: true,
+        },
+        {
+            field: "riskLevel",
+            insights: { ...twoHoldings, riskLevel: null },
+            value: () => figureValueText("Risk"),
+            badge: false,
+        },
+    ])(
+        "insightsSummary_nullField_showsDashPlaceholder ($field)",
+        ({ insights, value, badge }) => {
+            renderSummary(insights)
+
+            // U+2014, the em dash.
+            expect({
+                value: value(),
+                badge: document.getElementById("insights-risk-badge") !== null,
+            }).toEqual({ value: "\u2014", badge })
+        }
+    )
+
     it.each(responses)(
         "insightsSummary_response_showsFormattedEndpointFigures ($label)",
         ({ insights }) => {
@@ -321,6 +364,44 @@ describe("InsightsSummary", () => {
             formatPercent(easyTravel.percent / 100)
         )
     })
+
+    // RLO U+202E after a stray PDI U+2069, which would end a bare isolate
+    // early; the FSI U+2068 put before it closes that PDI inside the isolate.
+    it.each<{ scenario: string; name: string; isolated: string }>([
+        { scenario: "plain name", name: "EasyTravel", isolated: "EasyTravel" },
+        {
+            scenario: "hostile name",
+            name: "Acme\u2069 \u202eCorp",
+            isolated: "\u2068Acme\u2069 \u202eCorp",
+        },
+    ])(
+        "insightsSummary_largestPosition_isolatesName ($scenario)",
+        ({ name, isolated }) => {
+            const { formatPercent } = productionFormatter()
+            const largest: Allocation = { ...easyTravel, name }
+
+            renderSummary({
+                ...twoHoldings,
+                allocations: [largest, easyPlanes],
+                largestPosition: largest,
+            })
+
+            // The browser check reads the text "<name> (<percent>)".
+            const largestPosition = getById("insights-largest-position")
+            expect({
+                isolates: Array.from(
+                    largestPosition.querySelectorAll(
+                        "bdi.insights-instrument-name"
+                    ),
+                    (isolate) => isolate.textContent
+                ),
+                text: largestPosition.textContent,
+            }).toEqual({
+                isolates: [isolated],
+                text: `${isolated} (${formatPercent(easyTravel.percent / 100)})`,
+            })
+        }
+    )
 })
 
 /** The markup that sets a summary's size, which the placeholder must repeat. */

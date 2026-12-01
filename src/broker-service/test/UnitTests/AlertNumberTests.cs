@@ -51,7 +51,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         // Bound as MVC binds a request body. A null literal binds null; a quoted number, an
-        // exponent and an over-precision token fail binding instead of being rounded.
+        // exponent after an integer or a fraction (either case, signed or not) and an
+        // over-precision token fail binding instead of being rounded.
         [Theory]
         [InlineData("0.00000001", true, "0.00000001")]
         [InlineData("9999999999.99999999", true, "9999999999.99999999")]
@@ -60,6 +61,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData("null", true, null)]
         [InlineData("\"1.5\"", false, null)]
         [InlineData("1e5", false, null)]
+        [InlineData("1.5e3", false, null)]
+        [InlineData("1.5E+3", false, null)]
+        [InlineData("0.25e-2", false, null)]
         [InlineData("0.000000010000000000000000000001", false, null)]
         public void Converter_ThresholdToken_ShouldBindExactly(
             string token,
@@ -154,6 +158,34 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
         }
 
+        // de-DE reads a period as its group separator, which the wire styles do not allow, so
+        // only the invariant culture reads these strings back as the exact decimals.
+        [Theory]
+        [InlineData("1.5")]
+        [InlineData("-9999999999.99999999")]
+        [InlineData("99999999999999999999.99999999")]
+        [InlineData("0.00000001")]
+        public void FromWire_WireText_ShouldParseUnderNonInvariantCulture(string wire)
+        {
+            // Arrange
+            decimal expected = decimal.Parse(wire, CultureInfo.InvariantCulture);
+            CultureInfo original = CultureInfo.CurrentCulture;
+            CultureInfo.CurrentCulture = new CultureInfo("de-DE");
+
+            try
+            {
+                // Act
+                decimal value = AlertNumber.FromWire(wire);
+
+                // Assert
+                Assert.Equal(expected, value);
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = original;
+            }
+        }
+
         // Each row follows an observed value as the evaluator handles it: rounded to 8 places
         // with midpoints away from zero, checked against the 20-integer-digit domain, and sent
         // through the wire format, which returns the identical decimal.
@@ -198,7 +230,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.False(valid);
         }
 
-        // Called directly, because the JSON reader rejects each of these before the converter runs.
+        // Called directly. The JSON reader rejects the malformed numbers before the converter runs.
+        // The exponent rows are valid JSON numbers that do reach the converter, so
+        // Converter_ThresholdToken_ShouldBindExactly binds them as well.
         [Theory]
         [InlineData("")]
         [InlineData("-")]
@@ -210,6 +244,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData("0.")]
         [InlineData(".5")]
         [InlineData("-.5")]
+        [InlineData("1.5e3")]
+        [InlineData("1.5E+3")]
+        [InlineData("0.25e-2")]
         public void TryParseThresholdToken_MalformedToken_ShouldReject(string token)
         {
             // Arrange
@@ -357,6 +394,100 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             });
         }
 
+        // Each row gives the token's segments, so a rule can break at, inside or right after a
+        // cut; empty segments are skipped. A rejected token leaves the value 0.
+        [Theory]
+        [InlineData(new[] { "9999999999", ".", "99999999" }, true, "9999999999.99999999")]
+        [InlineData(new[] { "-", "9999999999.9999999", "9" }, true, "-9999999999.99999999")]
+        [InlineData(new[] { "0.0000", "0001" }, true, "0.00000001")]
+        [InlineData(new[] { "1.5", "00000", "0000" }, true, "1.5")]
+        [InlineData(new[] { "", "1", "", ".5", "" }, true, "1.5")]
+        [InlineData(new[] { "1000000", "0000" }, false, null)]
+        [InlineData(new[] { "0.00000000", "1" }, false, null)]
+        [InlineData(new[] { "1.", "5e", "3" }, false, null)]
+        [InlineData(new[] { "1.5", "E+3" }, false, null)]
+        [InlineData(new[] { "0.2", "5e-2" }, false, null)]
+        [InlineData(new[] { "0", "1" }, false, null)]
+        [InlineData(new[] { "1", "." }, false, null)]
+        [InlineData(new[] { "-" }, false, null)]
+        [InlineData(new[] { "", "" }, false, null)]
+        [InlineData(new string[0], false, null)]
+        public void TryParseThresholdToken_SegmentedToken_ShouldMatchDomain(
+            string[] segments,
+            bool expectedOk,
+            string? expectedValue
+        )
+        {
+            // Arrange
+            ReadOnlySequence<byte> utf8Token = Segments(segments);
+            decimal expected = ParseOrNull(expectedValue) ?? 0m;
+
+            // Act
+            bool accepted = AlertNumber.TryParseThresholdToken(utf8Token, out decimal value);
+
+            // Assert
+            Assert.Equal((expectedOk, expected), (accepted, value));
+        }
+
+        // A fractional tail of 200,000 zeros, cut into many segments: zeros past the eighth place
+        // are skipped wherever the cuts fall, and any other byte after them still rejects.
+        [Theory]
+        [InlineData("1.5", "", 7, true, "1.5")]
+        [InlineData("9999999999.99999999", "", 4096, true, "9999999999.99999999")]
+        [InlineData("-0.", "", 13, true, "0")]
+        [InlineData("1.5", "1", 7, false, null)]
+        [InlineData("0.", "1", 4096, false, null)]
+        [InlineData("1.5", "e3", 7, false, null)]
+        public void TryParseThresholdToken_LongZeroTailAcrossSegments_ShouldMatchDomain(
+            string head,
+            string tail,
+            int segmentLength,
+            bool expectedOk,
+            string? expectedValue
+        )
+        {
+            // Arrange
+            string token = head + new string('0', 200_000) + tail;
+            ReadOnlySequence<byte> utf8Token = Segments(
+                token.Chunk(segmentLength).Select(part => new string(part))
+            );
+            decimal expected = ParseOrNull(expectedValue) ?? 0m;
+
+            // Act
+            bool accepted = AlertNumber.TryParseThresholdToken(utf8Token, out decimal value);
+
+            // Assert
+            Assert.True(utf8Token.Length > 200_000 && !utf8Token.IsSingleSegment);
+            Assert.Equal((expectedOk, expected), (accepted, value));
+        }
+
+        // The converter reads a long token in the reader's own segments: binding it allocates
+        // nothing near the token's 200,003 bytes, which copying it into one array would.
+        [Fact]
+        public void Read_SegmentedLongZeroTail_ShouldBindWithoutCopyingToken()
+        {
+            // Arrange
+            string body = "{\"threshold\":1.5" + new string('0', 200_000) + "}";
+            ReadOnlySequence<byte> utf8Body = Segments(
+                body.Chunk(4096).Select(part => new string(part))
+            );
+            Utf8JsonReader reader = new(utf8Body);
+            Assert.True(reader.Read() && reader.Read() && reader.Read());
+            Assert.True(reader.HasValueSequence);
+            // Run the read path once, so the measured call allocates nothing of its first run.
+            Utf8JsonReader warmUp = reader;
+            _ = Converter.Read(ref warmUp, typeof(decimal?), WireOptions);
+
+            // Act
+            long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+            decimal? value = Converter.Read(ref reader, typeof(decimal?), WireOptions);
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+            // Assert
+            Assert.Equal(1.5m, value);
+            Assert.InRange(allocated, 0, 1024);
+        }
+
         // The serializer never hands a null token to this converter, so only a direct call
         // reaches its null branch.
         [Fact]
@@ -454,6 +585,31 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
 
             return body;
+        }
+
+        // The parts as consecutive segments of one sequence, empty parts included; no parts give
+        // the empty sequence.
+        private static ReadOnlySequence<byte> Segments(IEnumerable<string> parts)
+        {
+            BufferSegment? first = null;
+            BufferSegment? last = null;
+            foreach (string part in parts)
+            {
+                byte[] bytes = Encoding.UTF8.GetBytes(part);
+                if (last is null)
+                {
+                    first = new BufferSegment(bytes);
+                    last = first;
+                }
+                else
+                {
+                    last = last.Append(bytes);
+                }
+            }
+
+            return first is null || last is null
+                ? ReadOnlySequence<byte>.Empty
+                : new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
         }
 
         private sealed class BufferSegment : ReadOnlySequenceSegment<byte>
