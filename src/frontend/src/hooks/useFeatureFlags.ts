@@ -164,9 +164,9 @@ function scheduleNextFlagPoll(client: QueryClient): void {
  * does run, it joins the read started here while that is in flight, or else
  * starts one more read after the event.
  *
- * Returns the read's `refetchQueries` promise, which settles once the read
- * has answered, failed or been cancelled, and never rejects. While a later
- * refetch replaces the read in flight, it follows that replacing read.
+ * Returns a promise for this invocation's read alone, which never rejects: it
+ * settles once that read has answered, failed or been explicitly cancelled,
+ * as the next revalidation does before starting its own read and promise.
  */
 function revalidateFlagAfterEvent(client: QueryClient): Promise<void> {
     const state = client.getQueryState(featureFlagKeys.portfolioInsights)
@@ -288,35 +288,16 @@ function subscribeFlagRevalidation(client: QueryClient): () => void {
 /**
  * The shared Portfolio Insights flag state, revalidated on every mount, on
  * every focus gain (the tab becoming visible or its window regaining focus)
- * and reconnect, and every 15 s while the tab is visible. A `false` read shuts
- * the feature down. A `true` read publishes `true` only if no shutdown ran
- * between its start and its cache write, so a read started before a shutdown
- * never revives the feature: the activation is checked when the read returns
- * and again by `structuralSharing` when query-core writes the result, which a
- * shutdown landing in between can no longer cancel. Until that write, a
- * manual `true` after a shutdown is rejected too.
+ * and reconnect, and every 15 s while the tab is visible, so a toggle shows
+ * within 15 s plus the read's 2 s deadline. A hidden tab polls nothing.
  *
- * `networkMode: "always"` runs every read while the browser reports offline
- * instead of pausing it: the read fails, `getPortfolioInsightsFlag` answers
- * `false` and the shutdown runs, so an outage fails closed rather than
- * keeping a cached `true`. Reconnecting still revalidates.
- *
- * On a focus gain and on reconnect, `usePortfolioInsightsFlag` starts the
- * read itself, replacing one in flight, so the answer comes from a read
- * started after the event, within its 2 s deadline, even while a resumed
- * mutation holds back query-core's own `refetchOnWindowFocus` and
- * `refetchOnReconnect`, and also when a visible window regains focus, which
- * `refetchOnWindowFocus` does not follow. A tab switch reports a visibility
- * change and a window focus, in either order: the second report shares the
- * read the first one started while that read is in flight, and any focus
- * report after it has settled starts a read of its own.
- *
- * Visible polls run start to start: every read arms the next poll 15 s after
- * it starts, however long it takes (at most its 2 s deadline), so a toggle
- * shows within 15 s plus that deadline. `refetchInterval` stays as a
- * backstop: query-core re-arms it on every cache update, the read's start at
- * the earliest, so it never comes due before that poll, and whichever of the
- * two fires starts a read that re-arms the other. A hidden tab polls nothing.
+ * A `false` read shuts the feature down, and every failed read is `false`,
+ * offline included, because `networkMode: "always"` runs the read instead of
+ * pausing it: the feature fails closed. A `true` read publishes only if no
+ * shutdown ran between its start and its cache write, so a stale answer
+ * never revives the feature. The poll, the focus and reconnect reads and that
+ * write check belong to `scheduleNextFlagPoll`, `subscribeFlagRevalidation`
+ * and `publishedFlagValue`.
  */
 export function portfolioInsightsFlagQuery(client: QueryClient = queryClient) {
     return queryOptions({
@@ -347,6 +328,8 @@ export function portfolioInsightsFlagQuery(client: QueryClient = queryClient) {
             publishedFlagValue(client, next),
         networkMode: "always",
         staleTime: 0,
+        // Backstop to `scheduleNextFlagPoll`: query-core re-arms it on every
+        // cache update, so it never fires first; its read re-arms the poll.
         refetchInterval: FLAG_POLL_INTERVAL_MS,
         refetchIntervalInBackground: false,
         refetchOnWindowFocus: "always",

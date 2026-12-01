@@ -1229,6 +1229,41 @@ describe("Portfolio Insights route and flag query", () => {
         }
     )
 
+    // Called with no route or page mounted, so only the loader's own
+    // prefetches can send the insights and instruments reads.
+    it("portfolioInsightsLoader_entryAccepted_prefetchesInsightsAndInstruments", async () => {
+        const url = new URL("/insights", window.location.href)
+        const loadEntry = createPortfolioInsightsLoader(client)
+
+        let decision: unknown
+        await act(async () => {
+            decision = await loadEntry({
+                request: new Request(url),
+                url,
+                pattern: "/insights",
+                params: {},
+                context: undefined,
+            })
+        })
+
+        await waitFor(() =>
+            expect({
+                decision,
+                featureRequests: featureRequests().sort(),
+                featureCacheEntries: featureCacheEntries(),
+                pageMounts,
+            }).toEqual({
+                decision: null,
+                featureRequests: [INSIGHTS_REQUEST, INSTRUMENTS_REQUEST].sort(),
+                featureCacheEntries: [
+                    portfolioKeys.insights(ACCOUNT_ID).join("/"),
+                    instrumentKeys.byUser(ACCOUNT_ID).join("/"),
+                ],
+                pageMounts: 0,
+            })
+        )
+    })
+
     /** A feature read the shutdown must cancel and then remove. */
     type FeatureRead = {
         read: string
@@ -1833,6 +1868,50 @@ describe("Portfolio Insights route and flag query", () => {
             await advance(100)
 
             expect(flagReadsAbortedSince(readsBefore)).toEqual([])
+        }
+    )
+
+    // A browser fires a `blur` that does not bubble at the element itself; a
+    // widget may dispatch one that bubbles, which reaches the window. Neither
+    // ends the focus gain of a tab switch back, so the switch's second report
+    // shares the read its first report started.
+    it.each([
+        {
+            via: "the browser's own element blur",
+            blurElement: (element: HTMLElement) => {
+                element.focus()
+                element.blur()
+            },
+        },
+        {
+            via: "a bubbling blur event from an element",
+            blurElement: (element: HTMLElement) => {
+                element.dispatchEvent(new FocusEvent("blur", { bubbles: true }))
+            },
+        },
+    ])(
+        "flagQuery_elementBlurDuringFocusRead_keepsFocusGain ($via)",
+        async ({ blurElement }) => {
+            const { readsBefore } = await mountFlagObservers(
+                1,
+                <input aria-label="Threshold" />
+            )
+            fireWindowFocusEvent("blur")
+            setTabVisibility("hidden")
+            await advance(0)
+            // Held, so the visibility report's read is still in flight when
+            // the element blurs and the window's own `focus` comes.
+            flagMode = "held"
+
+            setTabVisibility("visible")
+            await advance(5)
+            blurElement(screen.getByRole("textbox"))
+            fireWindowFocusEvent("focus")
+            await advance(100)
+            releaseHeldFlagReads(true)
+            await advance(100)
+
+            expect(flagReadsAbortedSince(readsBefore)).toEqual([false])
         }
     )
 

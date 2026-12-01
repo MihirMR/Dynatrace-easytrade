@@ -313,7 +313,6 @@ func (nilBackend) Product() repository.ProductRepository            { return nil
 func (nilBackend) Trade() repository.TradeRepository                { return nil }
 func (nilBackend) Alert() repository.AlertRepository                { return nil }
 
-// alertBackend is nilBackend with an Alert accessor that returns alert
 type alertBackend struct {
 	nilBackend
 	alert repository.AlertRepository
@@ -338,14 +337,12 @@ func armedAlert() *pb.AlertMessage {
 	}
 }
 
-// alertWith is armedAlert changed by set
 func alertWith(set func(*pb.AlertMessage)) *pb.AlertMessage {
 	a := armedAlert()
 	set(a)
 	return a
 }
 
-// markTriggered records a trigger of a's current arming at the value 2
 func markTriggered(a *pb.AlertMessage) {
 	a.TriggeredAt = timestamppb.New(fakeTime)
 	a.TriggerValue = "2"
@@ -511,6 +508,9 @@ func TestAlertRPCs_invalidInput_invalidArgument(t *testing.T) {
 		}},
 		withValue(triggerValueField, "empty", ""),
 		withValue(triggerValueField, "twentyOneIntegerDigits", "1"+strings.Repeat("0", 20)),
+		withValue(triggerValueField, "exponent", "1e5"),
+		withValue(triggerValueField, "notNormalised", "1.50"),
+		withValue(triggerValueField, "nineFractionalDigits", "0."+strings.Repeat("0", 8)+"1"),
 	}
 	for _, id := range nonUUIDs {
 		for _, field := range uuidFields {
@@ -586,7 +586,6 @@ func TestAlertRPCs_validInput_delegated(t *testing.T) {
 		}
 	}
 	otherAccountAlert := alertWith(func(a *pb.AlertMessage) { a.Id = testOtherAlertID; a.AccountId = testOtherAccountID })
-	// hoursLater is fakeTime plus n hours
 	hoursLater := func(n int) *timestamppb.Timestamp { return timestamppb.New(fakeTime.Add(time.Duration(n) * time.Hour)) }
 	// Ids differing only in the last hex digit order alike on PostgreSQL and SQL Server
 	lowerID, higherID := "8b5e2f9c-4d1a-4e7b-9c3d-2a6f7e8d9c10", "8b5e2f9c-4d1a-4e7b-9c3d-2a6f7e8d9c1f"

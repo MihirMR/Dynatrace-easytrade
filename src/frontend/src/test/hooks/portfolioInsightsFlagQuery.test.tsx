@@ -13,7 +13,10 @@ import {
     portfolioInsightsFlagQuery,
     usePortfolioInsightsFlag,
 } from "../../hooks/useFeatureFlags"
-import { onPortfolioInsightsDisabled } from "../../utils/portfolioInsightsFeature"
+import {
+    currentActivation,
+    onPortfolioInsightsDisabled,
+} from "../../utils/portfolioInsightsFeature"
 import { featureFlagKeys } from "../../utils/queryKeys"
 
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void }
@@ -255,6 +258,89 @@ it.each(withObserverCounts(REVALIDATING_EVENTS))(
             preEventAborted: fetchMock.mock.calls[0][1]?.signal?.aborted,
             enabled: result.current,
         }).toEqual({ reads: 2, preEventAborted: true, enabled: false })
+    }
+)
+
+/**
+ * Never answers, and rejects with `AbortError` once `signal` aborts, as
+ * `fetch` does.
+ */
+function abortableRead(
+    signal: AbortSignal | null | undefined
+): Promise<Response> {
+    return new Promise<Response>((_resolve, reject) => {
+        const abort = (): void =>
+            reject(new DOMException("Aborted", "AbortError"))
+        if (signal?.aborted) {
+            abort()
+        } else {
+            signal?.addEventListener("abort", abort, { once: true })
+        }
+    })
+}
+
+/**
+ * The three ways a flag read in flight is cancelled: an event whose read
+ * replaces it, a shutdown that already ran, and its last observer leaving.
+ * The cancelled read answers `false`, which runs no shutdown of its own.
+ */
+const READ_CANCELLATIONS: {
+    cancelledBy: string
+    observers: number
+    cancel: (client: QueryClient, unmount: () => void) => void
+    expected: { shutdowns: number; cached: boolean }
+}[] = [
+    ...withObserverCounts(REVALIDATING_EVENTS).map(
+        ({ event, fire, observers }) => ({
+            cancelledBy: event,
+            observers,
+            cancel: fire,
+            // The post-event read answers `true` and publishes it.
+            expected: { shutdowns: 0, cached: true },
+        })
+    ),
+    {
+        cancelledBy: "shutdown",
+        observers: 1,
+        cancel: (client) => onPortfolioInsightsDisabled(client),
+        // Only the shutdown that cancelled the read advances the activation.
+        expected: { shutdowns: 1, cached: false },
+    },
+    {
+        cancelledBy: "last observer leaving",
+        observers: 1,
+        cancel: (_client, unmount) => unmount(),
+        // Cancelled with `revert`, the query keeps the `true` it held.
+        expected: { shutdowns: 0, cached: true },
+    },
+]
+
+it.each(READ_CANCELLATIONS)(
+    "portfolioInsightsFlagQuery_readCancelled_runsNoShutdownOfItsOwn ($cancelledBy, $observers observers)",
+    async ({ cancel, observers, expected }) => {
+        vi.useFakeTimers()
+        // The cancelled read logs its abort at debug level.
+        vi.spyOn(console, "debug").mockImplementation(() => undefined)
+        const client = newClient()
+        client.setQueryData<boolean>(featureFlagKeys.portfolioInsights, true)
+        const fetchMock = vi
+            .spyOn(window, "fetch")
+            .mockImplementationOnce((_input, init) =>
+                abortableRead(init?.signal)
+            )
+            .mockImplementation(() => Promise.resolve(flagResponse(true)))
+        const { unmount } = renderFlags(client, observers)
+        await advance(0)
+        const activationBefore = currentActivation()
+
+        cancel(client, unmount)
+        await advance(0)
+
+        expect({
+            readAborted: fetchMock.mock.calls[0][1]?.signal?.aborted,
+            shutdowns: currentActivation() - activationBefore,
+            cached: client.getQueryData(featureFlagKeys.portfolioInsights),
+        }).toEqual({ readAborted: true, ...expected })
     }
 )
 

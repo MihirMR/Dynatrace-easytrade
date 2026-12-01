@@ -15,8 +15,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Only the normalised decimal form is admitted: no exponent, no leading "+" or integer zeros and no
-// trailing fractional zeros. An empty string fails both, so an omitted proto3 scalar never reads as 0
+// A decimal is an optional "-", an integer part that is "0" or has no leading zero, then optionally
+// "." and one to eight digits ending in a non-zero digit: no exponent, "+", leading integer zeros or
+// trailing fractional zeros. "-0" is the one non-normalised spelling both admit; it is stored and
+// replied as "0", and the TARGET_PRICE positivity check rejects it for that alert type only. An
+// empty string fails both, so an omitted proto3 scalar never reads as 0
 var (
 	// At most 10 integer and 8 fractional digits, the DECIMAL(18, 8) Threshold column
 	thresholdPattern = regexp.MustCompile(`^-?(0|[1-9][0-9]{0,9})(\.[0-9]{0,7}[1-9])?$`)
@@ -35,7 +38,11 @@ func NewAlertServer(repo repository.AlertRepository) *AlertServer {
 	return &AlertServer{repo: repo}
 }
 
-// The repository binds the parsed account and instrument ids, so the request passes on as sent
+// CreateAlert validates the request and inserts the alert armed: enabled, arming revision 1, not
+// acknowledged and with no trigger. A non-UUID account or instrument id, a type or direction other
+// than its exact constants, a threshold that fails thresholdPattern or a TARGET_PRICE threshold that
+// is not positive is InvalidArgument; an account or instrument id that names no row is NotFound. The
+// repository binds the parsed account and instrument ids, so the request passes on as sent
 func (s *AlertServer) CreateAlert(ctx context.Context, req *pb.CreateAlertRequest) (*pb.AlertMessage, error) {
 	if _, err := alertUUID("account_id", req.AccountId); err != nil {
 		return nil, err
@@ -61,7 +68,9 @@ func (s *AlertServer) CreateAlert(ctx context.Context, req *pb.CreateAlertReques
 	return alertReply(s.repo.Create(ctx, req))
 }
 
-// An empty account id lists every account's alerts, as the broker evaluator does with ArmedOnly
+// ListAlerts returns the alerts the request's account id and filters select. An empty account id
+// lists every account's alerts, as the broker evaluator does with ArmedOnly; any other account id
+// that is not a UUID is InvalidArgument
 func (s *AlertServer) ListAlerts(ctx context.Context, req *pb.ListAlertsRequest) (*pb.AlertsResponse, error) {
 	if req.AccountId != "" {
 		accountID, err := alertUUID("account_id", req.AccountId)
@@ -83,8 +92,10 @@ func (s *AlertServer) GetAlert(ctx context.Context, req *pb.AlertIdRequest) (*pb
 	return alertReply(fetchOrNotFound(s.repo.GetByID(ctx, id)))
 }
 
-// The repository returns the snapshot it read inside the update's transaction; reading the row again
-// here could show another update's revision or a later trigger
+// UpdateAlertEnabled enables the alert, which re-arms it, or disables it, and replies with the row as
+// this update wrote it: the snapshot the repository read inside the update's transaction. Reading the
+// row again here could show another update's revision or a later trigger. A non-UUID id or an omitted
+// enabled is InvalidArgument, and an unknown id is NotFound
 func (s *AlertServer) UpdateAlertEnabled(ctx context.Context, req *pb.UpdateAlertEnabledRequest) (*pb.AlertMessage, error) {
 	id, err := alertUUID("id", req.Id)
 	if err != nil {
@@ -104,8 +115,10 @@ func (s *AlertServer) DeleteAlert(ctx context.Context, req *pb.AlertIdRequest) (
 	return alertReply(batchResponse(fetchOrNotFound(s.repo.Delete(ctx, id))))
 }
 
-// Zero matching rows is triggered = false, not NotFound: another evaluator won, or the alert was
-// disabled, deleted or re-armed since it was listed
+// TriggerAlert records a trigger of the request's arming through the repository's one conditional
+// write and replies whether it matched. Zero matching rows is triggered = false, not NotFound: another
+// evaluator won, or the alert was disabled, deleted or re-armed since it was listed. A non-UUID id, an
+// arming revision below 1 or a trigger value that fails triggerValuePattern is InvalidArgument
 func (s *AlertServer) TriggerAlert(ctx context.Context, req *pb.TriggerAlertRequest) (*pb.TriggerAlertResponse, error) {
 	id, err := alertUUID("id", req.Id)
 	if err != nil {
@@ -124,8 +137,9 @@ func (s *AlertServer) TriggerAlert(ctx context.Context, req *pb.TriggerAlertRequ
 	return &pb.TriggerAlertResponse{Triggered: triggered}, nil
 }
 
-// An alert whose current arming has not triggered reports Affected: 0, so a later trigger is never
-// acknowledged in advance
+// AcknowledgeAlert sets acknowledged on an alert whose current arming has triggered. An alert whose
+// current arming has not triggered reports Affected: 0, so a later trigger is never acknowledged in
+// advance; an unknown id is NotFound, and a non-UUID id is InvalidArgument
 func (s *AlertServer) AcknowledgeAlert(ctx context.Context, req *pb.AlertIdRequest) (*pb.BatchResponse, error) {
 	id, err := alertUUID("id", req.Id)
 	if err != nil {

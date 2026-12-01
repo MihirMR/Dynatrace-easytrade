@@ -205,7 +205,10 @@ function refuseEntry(request: Request): Response {
 
 /**
  * The entry decision of `createPortfolioInsightsLoader` for `userId`, made
- * for the navigation `request`.
+ * for the navigation `request`. A `true` that arrives after a logout, an
+ * account switch or a shutdown still refuses the entry, so the read can
+ * neither revive the feature nor refill the caches a logout cleared with the
+ * previous account's data.
  */
 async function decidePortfolioInsightsEntry(
     client: QueryClient,
@@ -242,29 +245,15 @@ async function decidePortfolioInsightsEntry(
 }
 
 /**
- * The `/insights` entry loader for `client`. It blocks only on its own flag
- * read and redirects to `/home` unless that read answers `true` for an entry
- * that is still current. It never rejects with a data error: insights and
- * instruments are only prefetched, so an ordinary failure reaches the mounted
- * page's own error state and a 403 the feature shutdown, never the router's
- * error page.
- *
- * The redirect replaces the tab's current history entry when that entry is
- * already the refused `/insights` address or `/home`, so Back never enters
- * the loader again and no second `/home` is stacked. After a link followed
- * from any other page it is pushed after that page, so Back returns there.
- *
- * The read carries the navigation's abort signal, and the account, its
- * session and the activation are captured before it. When the read returns:
- * - an abandoned navigation (the user left, or a newer navigation replaced
- *   it) ends with no side effect, whatever the read answered: it neither
- *   shuts down a view that is still current nor publishes or prefetches;
- * - a `false` runs the shutdown and redirects;
- * - a `true` publishes the flag and prefetches only while the captured
- *   account, session and activation all still hold. After a logout, an
- *   account switch or a shutdown during the read it redirects instead, so
- *   the read can neither revive the feature nor refill the caches a logout
- *   cleared with the previous account's data.
+ * The `/insights` entry loader for `client`. It blocks only on a fresh flag
+ * read of its own, never the shared or cached flag, and redirects to `/home`
+ * (history handling in `refuseEntry`) unless that read answers `true` while
+ * the account, session and activation are unchanged. A navigation abandoned
+ * during the read, by leaving or by a newer one, changes nothing. It never
+ * rejects with a data error: an accepted entry publishes the flag and
+ * prefetches insights and instruments without waiting, so an ordinary failure
+ * reaches the mounted page's error state and a 403 the feature shutdown,
+ * never the router's error page.
  */
 export function createPortfolioInsightsLoader(client: QueryClient) {
     // `requireUser` passes no router arguments to its callback, so it wraps
