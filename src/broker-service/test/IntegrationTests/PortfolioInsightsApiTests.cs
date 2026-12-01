@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using EasyTrade.BrokerService.Connectors;
 using EasyTrade.BrokerService.Entities.Alerts.Repository;
@@ -313,6 +314,43 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             );
         }
 
+        [Fact]
+        public async Task GetInsights_PricingTransportFailure_ShouldLogNoUpstreamOrigin()
+        {
+            // Arrange: the transport error names the pricing service's internal origin, as a
+            // failed name lookup reports it.
+            string marker = $"pricing-origin-{Guid.NewGuid():N}";
+            Mock<IPriceServiceConnector> prices = new();
+            prices
+                .Setup(connector => connector.GetLatestPrices())
+                .ThrowsAsync(
+                    new HttpRequestException(
+                        HttpRequestError.NameResolutionError,
+                        $"Name does not resolve ({marker}:8080)",
+                        new SocketException((int)SocketError.HostNotFound)
+                    )
+                );
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
+                options.PriceServiceConnectorOverride = prices.Object
+            );
+            host.Flag.SetEnabled(true);
+            SeededAccount account = SeedAccount(host, (AlphaName, 3m));
+
+            // Act
+            using HttpResponseMessage response = await GetInsightsAsync(host, account.AccountId);
+
+            // Assert: the handled 503 line keeps the error's category and types; no entry's
+            // message, field or exception holds the origin.
+            LogEntry handled = Assert.Single(host.Logs.ByCategory<BrokerExceptionFilter>());
+            Assert.Equal(
+                "Exception handled with status [503]: (PricingUnavailableException: Latest "
+                    + "prices are unavailable ---> HttpRequestException: request error "
+                    + "[NameResolutionError] ---> SocketException: message withheld)",
+                handled.Message
+            );
+            AssertNoEntryContains(host.Logs, marker);
+        }
+
         [Theory]
         [InlineData(LegacyRead.Balance, nameof(IBalanceRepository.GetBalanceOfAccountAsync))]
         [InlineData(
@@ -504,6 +542,52 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Equal(0, host.Flag.CallCount);
         }
 
+        [Fact]
+        public async Task GetInsights_UnexpectedFailureInDevelopment_ShouldReturnGeneric500()
+        {
+            // Arrange: the holdings read fails with an exception no status maps, on a host that
+            // installs the developer exception page as the broker image does.
+            InvalidOperationException failure = new($"internal-detail-{Guid.NewGuid():N}");
+            await using BrokerTestHost host = await StartDevelopmentHostAsync(failure);
+            host.Flag.SetEnabled(true);
+            SeededAccount account = SeedAccount(host, (AlphaName, 3m));
+
+            // Act
+            using HttpResponseMessage response = await GetInsightsAsync(host, account.AccountId);
+
+            // Assert
+            await BrokerTestHost.AssertInternalErrorAsync(response, failure);
+        }
+
+        [Fact]
+        public async Task GetPortfolioHistory_UnexpectedFailureInDevelopment_ShouldStayUnhandled()
+        {
+            // Arrange: the same failing holdings read the history action makes too.
+            InvalidOperationException failure = new($"internal-detail-{Guid.NewGuid():N}");
+            await using BrokerTestHost host = await StartDevelopmentHostAsync(failure);
+            SeededAccount account = SeedAccount(host, (AlphaName, 3m));
+
+            // Act
+            using HttpResponseMessage response = await host.Client.GetAsync(
+                $"{HistoryPath}{account.AccountId}"
+            );
+            string body = await response.Content.ReadAsStringAsync();
+
+            // Assert: the ungated endpoint leaves it unhandled, so the developer page answers
+            // with the exception itself, not the feature's generic body.
+            Assert.Equal(
+                (HttpStatusCode.InternalServerError, "text/plain", true),
+                (
+                    response.StatusCode,
+                    response.Content.Headers.ContentType?.MediaType,
+                    body.StartsWith(
+                        $"{typeof(InvalidOperationException).FullName}: {failure.Message}",
+                        StringComparison.Ordinal
+                    )
+                )
+            );
+        }
+
         [Theory]
         [InlineData("Portfolio", "GetPortfolioInsights")]
         [InlineData("Alert", "CreateAlert")]
@@ -572,6 +656,21 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 instrumentIds.Add(instrumentId);
             }
             return new SeededAccount(accountId, instrumentIds);
+        }
+
+        // A composed host in the Development environment whose holdings read, the existing call
+        // the insights and history actions both make, fails with the given exception.
+        private static Task<BrokerTestHost> StartDevelopmentHostAsync(Exception holdingsFailure)
+        {
+            Mock<IInstrumentRepository> instruments = new();
+            instruments
+                .Setup(repository => repository.GetOwnedInstrumentsOfAccountAsync(It.IsAny<Guid>()))
+                .ThrowsAsync(holdingsFailure);
+            return BrokerTestHost.StartComposedAsync(options =>
+            {
+                options.DevelopmentEnvironment = true;
+                options.ConfigureServices = services => services.AddSingleton(instruments.Object);
+            });
         }
 
         private static Mock<IPriceServiceConnector> UnreachablePricing()

@@ -613,16 +613,28 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         WaitBound
                     );
                     Assert.Equal(LogLevel.Error, error.Level);
-                    Assert.Same(cycleFault, error.Exception);
+                    // The exception object is never passed to the logger, so a structured
+                    // provider cannot record the fault's chain, message or stack.
+                    Assert.Null(error.Exception);
                     // The console logger prints only the message, so the message carries the
-                    // exception's type and text.
+                    // exception's type; the fault's own text is withheld from it and from every
+                    // field.
                     Assert.Equal(
                         scenario == LoopScenario.ThrowingCycleLoggedAndNextRuns
                             ? "Error running alert evaluation cycle (InvalidOperationException: "
-                                + "Cycle 1 failed on purpose.)"
+                                + "message withheld)"
                             : "Error running alert evaluation cycle (OperationCanceledException: "
-                                + "Cycle 1 timed out on purpose.)",
+                                + "message withheld)",
                         error.Message
+                    );
+                    Assert.All(
+                        error.State,
+                        pair =>
+                            Assert.DoesNotContain(
+                                cycleFault!.Message,
+                                pair.Value?.ToString() ?? string.Empty,
+                                StringComparison.Ordinal
+                            )
                     );
                     harness.ReleaseTick();
                     Assert.True(

@@ -895,6 +895,44 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Equal(1, host.Alerts.CallCount(failingMethod));
         }
 
+        [Theory]
+        [InlineData(AlertEndpoint.Create, FakeAlertRepositoryMethod.Create)]
+        [InlineData(AlertEndpoint.List, FakeAlertRepositoryMethod.List)]
+        [InlineData(AlertEndpoint.Notifications, FakeAlertRepositoryMethod.List)]
+        [InlineData(AlertEndpoint.UpdateEnabled, FakeAlertRepositoryMethod.UpdateEnabled)]
+        [InlineData(AlertEndpoint.Delete, FakeAlertRepositoryMethod.Delete)]
+        [InlineData(AlertEndpoint.Acknowledge, FakeAlertRepositoryMethod.Acknowledge)]
+        public async Task AlertEndpoints_UnexpectedFailureInDevelopment_ShouldReturnGeneric500(
+            AlertEndpoint endpoint,
+            FakeAlertRepositoryMethod failingMethod
+        )
+        {
+            // Arrange: every reference exists, so the injected failure, an exception no status
+            // maps, is the only fault, on a host that installs the developer exception page as
+            // the broker image does.
+            InvalidOperationException failure = new($"internal-detail-{Guid.NewGuid():N}");
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
+                options.DevelopmentEnvironment = true
+            );
+            host.Flag.SetEnabled(true);
+            AccountFixture fixture = SeedAccount(host, HeldQuantity);
+            Alert seeded = ArmedAlert(fixture.AccountId, fixture.InstrumentId, CreatedTime);
+            host.Alerts.Seed(seeded);
+            host.Alerts.ThrowOnNext(failingMethod, failure);
+
+            // Act
+            using HttpResponseMessage response = await SendToEndpointAsync(
+                host,
+                endpoint,
+                fixture.AccountId,
+                fixture.InstrumentId,
+                seeded.Id
+            );
+
+            // Assert
+            await BrokerTestHost.AssertInternalErrorAsync(response, failure);
+        }
+
         [Fact]
         public async Task CreateAlert_BalanceReadFails_ShouldReturn503WithoutLoggingDriverDetail()
         {

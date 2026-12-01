@@ -95,6 +95,10 @@ budget has passed rather than holding the request.
 - Rule violations return the existing `ErrorResponse` `{"statusCode": n, "message": "..."}`.
   A body or query that cannot bind returns ASP.NET Core's automatic 400 problem response.
   The 403 body is exactly `{"error":"feature_disabled"}`.
+- An exception no status maps answers `500` with exactly
+  `{"statusCode":500,"message":"Internal server error"}` in every environment, so neither its
+  message nor its stack reaches the client, the Development image's developer exception page
+  included. The broker's other endpoints leave such an exception to the host's error handling.
 - `POST /v1/alerts` checks run in this order, and the first failure answers: gate, binding,
   fields, account, instrument, holding.
 - "Unknown account" means the account has no balance row.

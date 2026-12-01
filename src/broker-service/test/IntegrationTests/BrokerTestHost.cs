@@ -103,6 +103,14 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         public bool KeepRealRepositories { get; set; }
 
         /// <summary>
+        /// Runs the host in the Development environment, as the broker image does, and installs
+        /// the developer exception page first, as Program.cs does there, so an exception left
+        /// unhandled is answered with its type, message and stack. Unset, the environment is
+        /// Production and no developer page is installed.
+        /// </summary>
+        public bool DevelopmentEnvironment { get; set; }
+
+        /// <summary>
         /// Applied after every other registration, so it can replace any of them. The host's
         /// fakes are also registered under their own concrete types, so a replacement can
         /// resolve them, for example
@@ -136,6 +144,12 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     {
         /// <summary>The exact body of the Portfolio Insights gate's 403.</summary>
         public const string FeatureDisabledBody = "{\"error\":\"feature_disabled\"}";
+
+        /// <summary>
+        /// The exact body a Portfolio Insights endpoint answers an exception no status maps with.
+        /// </summary>
+        public const string InternalErrorBody =
+            "{\"statusCode\":500,\"message\":\"Internal server error\"}";
 
         /// <summary>
         /// The Debug line <see cref="AlertEvaluationService"/> logs when the flag is off or
@@ -740,6 +754,29 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         /// <summary>
+        /// Asserts a Portfolio Insights endpoint's answer to an exception no status maps: 500,
+        /// media type <c>application/json</c> and a body equal to
+        /// <see cref="InternalErrorBody"/>, which names neither <paramref name="thrown"/>'s
+        /// message nor its type, and holds no stack frame or source path.
+        /// </summary>
+        public static async Task AssertInternalErrorAsync(
+            HttpResponseMessage response,
+            Exception thrown
+        )
+        {
+            ArgumentNullException.ThrowIfNull(response);
+            ArgumentNullException.ThrowIfNull(thrown);
+            string body = await response.Content.ReadAsStringAsync();
+            AssertStatus(response, HttpStatusCode.InternalServerError, body);
+            Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(InternalErrorBody, body);
+            Assert.DoesNotContain(thrown.Message, body, StringComparison.Ordinal);
+            Assert.DoesNotContain(thrown.GetType().Name, body, StringComparison.Ordinal);
+            Assert.DoesNotContain(" at ", body, StringComparison.Ordinal);
+            Assert.DoesNotContain(".cs:line", body, StringComparison.Ordinal);
+        }
+
+        /// <summary>
         /// Asserts <paramref name="expected"/> and an <c>ErrorResponse</c> body: a
         /// <c>statusCode</c> equal to it and a non-empty <c>message</c>.
         /// </summary>
@@ -1090,8 +1127,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             WebApplicationBuilder builder = WebApplication.CreateBuilder(
                 new WebApplicationOptions
                 {
-                    // Fixed, so ValidateOnBuild and developer pages never follow the machine.
-                    EnvironmentName = Environments.Production,
+                    // Set by the options, so ValidateOnBuild and developer pages never follow the
+                    // machine.
+                    EnvironmentName = options.DevelopmentEnvironment
+                        ? Environments.Development
+                        : Environments.Production,
                     ContentRootPath = AppContext.BaseDirectory,
                 }
             );
@@ -1135,6 +1175,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             options.ConfigureServices?.Invoke(builder.Services);
 
             WebApplication app = builder.Build();
+            // Program.cs's first middleware, installed under the same condition in both modes.
+            if (app.Environment.IsDevelopment())
+            {
+                app.UseDeveloperExceptionPage();
+            }
             if (Mode == BrokerHostMode.ProductionRegistrations)
             {
                 // Program.cs's middleware, in its order. As there, the automatic routing runs
@@ -1145,8 +1190,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 app.UseMiddleware<HighCpuUsageMiddleware>();
                 app.UseMiddleware<CreditCardValidationMiddleware>();
             }
-            // No health checks, and in composed mode no middleware: the tests reach the
-            // controllers only.
+            // No health checks, and in composed mode no middleware but a Development host's
+            // developer page: the tests reach the controllers only.
             app.MapControllers();
             app.Urls.Add(LoopbackUrl);
             return app;

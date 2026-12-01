@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
 using EasyTrade.BrokerService.ExceptionHandling.Exceptions;
@@ -16,6 +17,11 @@ public class BrokerExceptionFilter(ILogger<BrokerExceptionFilter> logger) : IExc
     // database driver's own diagnostic: on these endpoints neither the response body nor the
     // handled-exception log line carries it (see DescribeForLog).
     private const string DatabaseUnavailableMessage = "Database is unavailable";
+
+    // Public message of an unmapped exception on a Portfolio Insights endpoint. Its message and
+    // stack can name internal state, so these endpoints answer it with this fixed text rather
+    // than leave it to the host's error handling, whose developer exception page shows both.
+    private const string InternalErrorMessage = "Internal server error";
 
     // The most exceptions one DescribeForLog rendering walks, so a long chain stays bounded.
     private const int MaxDescribedExceptions = 16;
@@ -46,12 +52,9 @@ public class BrokerExceptionFilter(ILogger<BrokerExceptionFilter> logger) : IExc
     /// </summary>
     /// <remarks>
     /// <para>
-    /// A chain holding a <see cref="DbException"/> or an <see cref="RpcException"/> is a
-    /// db-adapter failure. Their messages carry driver and RPC diagnostics, such as a database
-    /// login or endpoint, and an outer message can repeat an inner one, as an
-    /// <see cref="AggregateException"/>'s does, so no message in such a chain is rendered. A
-    /// chain longer than sixteen exceptions renders no message either, because the exceptions
-    /// past the bound are never classified and a rendered message could repeat one of theirs:
+    /// The detail depends on the exception's type alone, so no upstream text reaches the log:
+    /// a dependency failure renders only bounded fields, and the only message ever rendered is
+    /// that of a broker domain exception, which is the public message the filter answers with.
     /// </para>
     /// <list type="bullet">
     /// <item><description>
@@ -67,14 +70,31 @@ public class BrokerExceptionFilter(ILogger<BrokerExceptionFilter> logger) : IExc
     /// An <see cref="RpcException"/> renders as <c>RpcException: status [code]</c>.
     /// </description></item>
     /// <item><description>
-    /// Any other exception renders as <c>Type: message withheld</c>.
+    /// An <see cref="HttpRequestException"/> renders as
+    /// <c>HttpRequestException: request error [error]</c>, naming its
+    /// <see cref="HttpRequestException.HttpRequestError"/>, followed by
+    /// <c> status [code]</c>, the numeric HTTP status, when it carries one.
+    /// </description></item>
+    /// <item><description>
+    /// A domain exception the filter answers with 400, 404 or 503, other than a
+    /// <see cref="DbException"/>, renders as <c>Type: message</c>. Each run of control
+    /// characters and line or paragraph separators becomes one space, so the record stays on
+    /// one line, and a message that cannot be read renders as <c>message unavailable</c>.
+    /// </description></item>
+    /// <item><description>
+    /// Any other exception renders as <c>Type: message withheld</c>, because its message can
+    /// carry a transport, parser or driver diagnostic, such as an internal host name.
     /// </description></item>
     /// </list>
     /// <para>
-    /// Every other chain, one of at most sixteen exceptions with neither, renders each exception
-    /// as <c>Type: message</c>. Each run of control characters and line or paragraph separators
-    /// becomes one space, so the record stays on one line. A message that cannot be read renders
-    /// as <c>message unavailable</c>, and a null exception as an empty string.
+    /// A chain holding a <see cref="DbException"/> or an <see cref="RpcException"/> is a
+    /// db-adapter failure. Their messages carry driver and RPC diagnostics, such as a database
+    /// login or endpoint, and an outer message can repeat an inner one, as an
+    /// <see cref="AggregateException"/>'s does, so a domain exception in such a chain renders
+    /// as <c>Type: message withheld</c> too. So does one in a chain longer than sixteen
+    /// exceptions, because the exceptions past the bound are never classified and a rendered
+    /// message could repeat one of theirs. The bounded fields above are rendered in every
+    /// chain. A null exception renders as an empty string.
     /// </para>
     /// </remarks>
     public static string DescribeForLog(Exception? exception) => Describe(exception, true);
@@ -98,22 +118,43 @@ public class BrokerExceptionFilter(ILogger<BrokerExceptionFilter> logger) : IExc
     private void UpdateContext(ExceptionContext context, int statusCode)
     {
         var typeName = context.Exception.GetType().ToString();
+        bool portfolioInsightsEndpoint = IsPortfolioInsightsEndpoint(context);
         // A Portfolio Insights endpoint logs the safe rendering, because a db-adapter failure's
         // message carries driver and RPC diagnostics. The type stays in its own field, so the
         // rendering drops its outermost label. Every other endpoint logs the raw message.
-        string message = IsPortfolioInsightsEndpoint(context)
+        string message = portfolioInsightsEndpoint
             ? Describe(context.Exception, false)
             : context.Exception.Message;
 
-        if (statusCode == StatusCodes.Status500InternalServerError)
+        // Any other endpoint leaves an unmapped exception unhandled, to the host's error handling.
+        if ((statusCode == StatusCodes.Status500InternalServerError) && !portfolioInsightsEndpoint)
         {
             _logger.LogError("Exception not handled: ({type}: {message})", typeName, message);
             return;
         }
 
-        ErrorResponse response = new(statusCode, GetPublicMessage(context));
+        ErrorResponse response = new(
+            statusCode,
+            GetPublicMessage(context.Exception, statusCode, portfolioInsightsEndpoint)
+        );
         context.Result = new ObjectResult(response) { StatusCode = statusCode };
         context.ExceptionHandled = true;
+
+        // A Portfolio Insights endpoint answers an unmapped exception here, with the fixed
+        // InternalErrorMessage, and logs it as an error.
+        if (statusCode == StatusCodes.Status500InternalServerError)
+        {
+            if (_logger.IsEnabled(LogLevel.Error))
+            {
+                _logger.LogError(
+                    "Exception handled with status [{status}]: ({type}: {message})",
+                    statusCode,
+                    typeName.Split('.').Last(),
+                    message
+                );
+            }
+            return;
+        }
 
         _logger.LogInformation(
             "Exception handled with status [{status}]: ({type}: {message})",
@@ -123,16 +164,25 @@ public class BrokerExceptionFilter(ILogger<BrokerExceptionFilter> logger) : IExc
         );
     }
 
-    // Only the Portfolio Insights endpoints get the stable message; every other endpoint answers
-    // with the exception's own message.
-    private static string GetPublicMessage(ExceptionContext context)
+    // On a Portfolio Insights endpoint a DbException answers with DatabaseUnavailableMessage, and
+    // an unmapped exception, answered with status 500, with InternalErrorMessage. Every other
+    // exception there, and every exception another endpoint answers, keeps its own message.
+    private static string GetPublicMessage(
+        Exception exception,
+        int statusCode,
+        bool portfolioInsightsEndpoint
+    )
     {
-        if (context.Exception is DbException && IsPortfolioInsightsEndpoint(context))
+        if (portfolioInsightsEndpoint && (exception is DbException))
         {
             return DatabaseUnavailableMessage;
         }
+        if (portfolioInsightsEndpoint && (statusCode == StatusCodes.Status500InternalServerError))
+        {
+            return InternalErrorMessage;
+        }
 
-        return context.Exception.Message;
+        return exception.Message;
     }
 
     // An endpoint is a Portfolio Insights endpoint when PortfolioInsightsFeatureGate is attached
@@ -241,13 +291,36 @@ public class BrokerExceptionFilter(ILogger<BrokerExceptionFilter> logger) : IExc
         {
             text.Append("status [").Append(rpcException.StatusCode.ToString()).Append(']');
         }
-        else if (withholdMessages)
+        else if (exception is HttpRequestException httpException)
+        {
+            AppendHttpRequestDetail(text, httpException);
+        }
+        else if (withholdMessages || !IsMappedException(exception))
         {
             text.Append(WithheldMessage);
         }
         else
         {
             AppendSingleLine(text, ReadMessage(exception));
+        }
+    }
+
+    // Whether the filter answers the exception with 400, 404 or 503. Each such exception that
+    // reaches this check is a domain exception, whose message is the public message of that
+    // answer; DbException, which also answers 503, is rendered before it.
+    private static bool IsMappedException(Exception exception) =>
+        GetStatusCode(exception) != StatusCodes.Status500InternalServerError;
+
+    // Its message can name the requested host and port, so only the error category and the
+    // response status are rendered; both are enum values, never upstream text.
+    private static void AppendHttpRequestDetail(StringBuilder text, HttpRequestException exception)
+    {
+        text.Append("request error [").Append(exception.HttpRequestError.ToString()).Append(']');
+        if (exception.StatusCode is HttpStatusCode statusCode)
+        {
+            text.Append(" status [")
+                .Append(((int)statusCode).ToString(CultureInfo.InvariantCulture))
+                .Append(']');
         }
     }
 

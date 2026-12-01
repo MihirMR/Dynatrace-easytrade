@@ -214,12 +214,14 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Scheduler
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
             {
                 // The console logger prints only the rendered message, so the exception is
-                // carried as text, which never includes a db-adapter driver or RPC diagnostic.
-                // The guard skips rendering it while Error is off (CA1873).
+                // carried as text in the exception field, as BrokerExceptionFilter.DescribeForLog
+                // renders it: types, statuses and domain messages, never an upstream message.
+                // The exception object itself is not attached, so a structured provider cannot
+                // record its original chain, messages or stack. The guard skips rendering it
+                // while Error is off (CA1873).
                 if (logger.IsEnabled(LogLevel.Error))
                 {
                     logger.LogError(
-                        exception,
                         "Error running alert evaluation cycle ({exception})",
                         BrokerExceptionFilter.DescribeForLog(exception)
                     );

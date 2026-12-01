@@ -1321,6 +1321,66 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
+        // The 404 body message BrokerExceptionFilter returns for an alert id that does not exist.
+        [Fact]
+        public void AlertNotFoundException_AlertId_ShouldNameAlertInMessage()
+        {
+            // Arrange
+            Guid alertId = new("0b3e6f7a-2c41-4d8e-9f10-5a6b7c8d9e0f");
+
+            // Act
+            AlertNotFoundException exception = new(alertId);
+
+            // Assert
+            Assert.Equal(
+                "Alert with id 0b3e6f7a-2c41-4d8e-9f10-5a6b7c8d9e0f doesn't exist",
+                exception.Message
+            );
+        }
+
+        // Without arguments each alert exception leaves its message to the runtime, which names
+        // the exception type, and carries no inner exception.
+        [Theory]
+        [InlineData(typeof(AlertNotFoundException))]
+        [InlineData(typeof(InvalidAlertException))]
+        public void AlertExceptionConstructor_NoArguments_ShouldUseDefaultMessageWithoutInner(
+            Type exceptionType
+        )
+        {
+            // Act
+            Exception exception = (Exception)Activator.CreateInstance(exceptionType)!;
+
+            // Assert
+            Assert.Equal(
+                ($"Exception of type '{exceptionType.FullName}' was thrown.", true),
+                (exception.Message, exception.InnerException is null)
+            );
+        }
+
+        // Built from a message and an underlying failure, each alert exception keeps the message
+        // and that very failure instance as its inner exception.
+        [Theory]
+        [InlineData(typeof(AlertNotFoundException))]
+        [InlineData(typeof(InvalidAlertException))]
+        public void AlertExceptionConstructor_MessageAndInner_ShouldKeepMessageAndSameInner(
+            Type exceptionType
+        )
+        {
+            // Arrange
+            string message = $"{exceptionType.Name} wraps an underlying failure";
+            InvalidOperationException inner = new("Underlying failure.");
+
+            // Act
+            Exception exception = (Exception)
+                Activator.CreateInstance(exceptionType, message, inner)!;
+
+            // Assert
+            Assert.Equal(
+                (message, true),
+                (exception.Message, ReferenceEquals(inner, exception.InnerException))
+            );
+        }
+
         // Waits until the code under test has started its bound, moves the clock to one tick
         // short of the alert call budget and notes whether the request is still pending with that
         // bound scheduled, then moves the last tick and returns the request's exception.

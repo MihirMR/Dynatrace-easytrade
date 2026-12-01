@@ -48,9 +48,11 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
             "Alert [{alertId}] of account [{accountId}] evaluation failed: reason [{reason}]";
 
         // The console logger prints only the rendered message, so a failure caused by an
-        // exception carries it as text, rendered by BrokerExceptionFilter.DescribeForLog, which
-        // never includes a db-adapter driver or RPC diagnostic. Failures without an exception
-        // keep the templates above.
+        // exception carries it as text in the exception field, rendered by
+        // BrokerExceptionFilter.DescribeForLog, which keeps types, statuses and domain messages
+        // and withholds every upstream message. The exception object itself is never passed to
+        // the logger, so a structured provider cannot record its original chain, messages or
+        // stack. Failures without an exception keep the templates above.
         private const string CycleFailedWithExceptionTemplate =
             CycleFailedTemplate + " ({exception})";
         private const string AlertFailedWithExceptionTemplate =
@@ -492,11 +494,11 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
                 else
                 {
                     // Rendered before the gate is taken, so only the log call is held under it.
+                    // Only the rendering is logged; the exception object is not attached.
                     string description = BrokerExceptionFilter.DescribeForLog(exception);
                     lock (LogGate)
                     {
                         logger.LogError(
-                            exception,
                             AlertFailedWithExceptionTemplate,
                             alert.Id,
                             alert.AccountId,
@@ -522,18 +524,14 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
             }
 
             // The guard skips rendering the exception while Error is off (CA1873); it is rendered
-            // before the gate is taken, so only the log call is held under it.
+            // before the gate is taken, so only the log call is held under it. Only the
+            // rendering is logged; the exception object is not attached.
             if (logger.IsEnabled(LogLevel.Error))
             {
                 string description = BrokerExceptionFilter.DescribeForLog(exception);
                 lock (LogGate)
                 {
-                    logger.LogError(
-                        exception,
-                        CycleFailedWithExceptionTemplate,
-                        reason,
-                        description
-                    );
+                    logger.LogError(CycleFailedWithExceptionTemplate, reason, description);
                 }
             }
         }

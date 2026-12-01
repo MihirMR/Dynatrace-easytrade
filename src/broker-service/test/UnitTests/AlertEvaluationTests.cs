@@ -715,9 +715,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             string profitLossTag = MetricCapture.StringTag(AlertTypeTag, "PROFIT_LOSS");
             string undefinedTypeTag = MetricCapture.StringTag(AlertTypeTag, "99");
             string counterKind = typeof(LongCounter).ToString();
-            string? dbException = typeof(DbException).FullName;
-            string? overflow = typeof(OverflowException).FullName;
-            string? argumentOutOfRange = typeof(ArgumentOutOfRangeException).FullName;
+            const string dbException = "DbException: db-adapter call failed";
+            const string overflow = "OverflowException: message withheld";
+            const string argumentOutOfRange = "ArgumentOutOfRangeException: message withheld";
             string writtenAlerts = Join(written.Select(alert => alert.Id.ToString()));
             IReadOnlyList<AlertTriggerCall> writes = harness.Alerts.TriggerCalls;
             Alert[] threw =
@@ -777,7 +777,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     FailedMetricKinds: counterKind,
                     FailedMetricUnits: AlertUnit,
                     FailedMetricMeters: MeterName,
-                    FailureLines: DescribeFailures(failing, ReasonOutOfRange, exceptionType: null),
+                    FailureLines: DescribeFailures(failing, ReasonOutOfRange, exception: null),
                     WrittenAlerts: writtenAlerts
                 ),
                 AlertFailureScenario.UndefinedType => new FailureEffects(
@@ -910,8 +910,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         )]
         [InlineData(
             FailureLogScenario.PricesThrowHttpRequestException,
-            "reason [prices_failed] (HttpRequestException: Name does not resolve "
-                + "(pricing-service:8080))"
+            "reason [prices_failed] (HttpRequestException: request error [NameResolutionError])"
         )]
         [InlineData(FailureLogScenario.PricesEmpty, "reason [prices_empty]")]
         public async Task RunCycle_FailureLogged_ShouldRenderExceptionWithoutDriverDetail(
@@ -920,7 +919,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         )
         {
             // Arrange: one armed alert; a db-adapter failure carries a driver diagnostic that
-            // names a database login, as GrpcHelper reports it.
+            // names a database login, as GrpcHelper reports it, and a pricing failure a
+            // transport message that names the pricing service's internal origin.
             using CycleHarness harness = new();
             string marker = $"driver-diagnostic-{Guid.NewGuid():N}";
             Alert alert;
@@ -946,7 +946,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 case FailureLogScenario.PricesThrowHttpRequestException:
                     alert = harness.SeedTargetPriceAlert(harness.InstrumentA);
                     thrown = new HttpRequestException(
-                        "Name does not resolve (pricing-service:8080)"
+                        HttpRequestError.NameResolutionError,
+                        $"Name does not resolve ({marker}:8080)"
                     );
                     Mock<IPriceServiceConnector> failing = new(MockBehavior.Strict);
                     failing.Setup(connector => connector.GetLatestPrices()).ThrowsAsync(thrown);
@@ -965,8 +966,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             _ = await harness.RunAsync(evaluator);
 
             // Assert: the console logger prints only the message, so the message carries the
-            // exception when there is one, never its driver detail; the exception object is
-            // still passed to the logger. A failure without an exception keeps its line.
+            // exception when there is one, never its upstream detail; the exception object is
+            // never passed to the logger, so a structured provider cannot record its chain. A
+            // failure without an exception keeps its line.
             bool perAlert =
                 scenario
                     is FailureLogScenario.TriggerThrowsDbException
@@ -980,7 +982,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 entry => entry.Level == LogLevel.Error
             );
             Assert.Equal(expectedMessage, error.Message);
-            Assert.Same(thrown, error.Exception);
+            Assert.Null(error.Exception);
             Assert.Equal(thrown is not null, error.HasField("exception"));
             Assert.All(
                 harness.Logs.Entries,
@@ -1443,29 +1445,30 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         private static string DescribeFailures(
             IEnumerable<Alert> alerts,
             string reason,
-            string? exceptionType
+            string? exception
         )
         {
             return Join(
                 alerts.Select(alert =>
-                    DescribeFailureLine(alert.Id, alert.AccountId, reason, exceptionType)
+                    DescribeFailureLine(alert.Id, alert.AccountId, reason, exception)
                 )
             );
         }
 
-        // One Error line as its alert id, account id and reason fields, then the full name of
-        // its logged exception's type, or "none" when it logged none. The fields stay as logged:
-        // an id that is not a boxed Guid, or a reason that is not a string, renders with its
-        // type, so it compares unequal.
+        // One Error line as its alert id, account id and reason fields, then its exception
+        // field, the exception as DescribeForLog renders it, or "none" when it logged none. The
+        // fields stay as logged: an id that is not a boxed Guid, or a reason or exception that
+        // is not a string, renders with its type, so it compares unequal.
         private static string DescribeFailureLine(
             object? alertId,
             object? accountId,
             object? reason,
-            string? exceptionType
+            object? exception
         )
         {
             return $"{RenderLogged<Guid>(alertId)} {RenderLogged<Guid>(accountId)} "
-                + $"{RenderLogged<string>(reason)} {exceptionType ?? "none"}";
+                + $"{RenderLogged<string>(reason)} "
+                + $"{(exception is null ? "none" : RenderLogged<string>(exception))}";
         }
 
         private static string RenderLogged<T>(object? value)
@@ -2427,10 +2430,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
 
             /// <summary>
-            /// Every Error line of the evaluator, one rendering each from its alertId, accountId
-            /// and reason fields and its logged exception, as
-            /// <see cref="DescribeFailureLine"/> renders them, sorted. A cycle failure line has
-            /// no alert id, so it renders unlike every per-alert failure line.
+            /// Every Error line of the evaluator, one rendering each from its alertId, accountId,
+            /// reason and exception fields, as <see cref="DescribeFailureLine"/> renders them,
+            /// sorted. A cycle failure line has no alert id, so it renders unlike every
+            /// per-alert failure line.
             /// </summary>
             public string ErrorLines()
             {
@@ -2442,7 +2445,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                                 entry.GetField("alertId"),
                                 entry.GetField("accountId"),
                                 entry.GetField("reason"),
-                                entry.Exception?.GetType().FullName
+                                entry.GetField("exception")
                             )
                         )
                 );

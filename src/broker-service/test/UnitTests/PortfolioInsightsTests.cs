@@ -888,6 +888,27 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
+        // Without arguments PricingUnavailableException leaves its message to the runtime, which
+        // names the exception type, and carries no inner exception. Its (message, inner)
+        // constructor, which the insights service builds on a pricing failure, is checked by
+        // GetInsights_PricesNeverAnswer_ShouldFailAtCallTimeoutWithoutDuration above and by the
+        // PricingUnavailableException rows of BrokerExceptionFilterTests.
+        [Fact]
+        public void PricingUnavailableException_NoArguments_ShouldUseDefaultMessageWithoutInner()
+        {
+            // Arrange
+            Type exceptionType = typeof(PricingUnavailableException);
+
+            // Act
+            PricingUnavailableException exception = new();
+
+            // Assert
+            Assert.Equal(
+                ($"Exception of type '{exceptionType.FullName}' was thrown.", true),
+                (exception.Message, exception.InnerException is null)
+            );
+        }
+
         // An account with holdings has its names, trades and latest prices read together: the
         // three replies are held, and all three reads are under way while none has answered, so
         // a load that awaits one read before starting the next never starts the others and fails

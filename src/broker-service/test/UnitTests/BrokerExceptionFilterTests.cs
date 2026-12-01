@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using EasyTrade.BrokerService.ExceptionHandling;
 using EasyTrade.BrokerService.ExceptionHandling.Exceptions;
@@ -51,12 +53,18 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             DbExceptionWithoutInner,
             DbExceptionWithNonRpcInner,
             DbExceptionWithNonIdentifierOperation,
+            DbExceptionWithPrefixAfterOtherText,
+            DbExceptionWithNestedRpcException,
             BareRpcException,
             AggregateWithDbException,
             AggregateWithRepeatedEntry,
             PlainException,
             PricingUnavailableWithHttpInner,
+            PricingUnavailableWithJsonInner,
+            HttpRequestWithStatusCode,
+            HttpRequestWithoutStatusCode,
             MessageWithLineBreaks,
+            MessageWithParagraphSeparator,
             UnreadableMessage,
             NullMessage,
         }
@@ -141,13 +149,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         [Theory]
-        [InlineData(Endpoint.InsightsAction, true)]
-        [InlineData(Endpoint.AlertController, true)]
-        [InlineData(Endpoint.UngatedController, false)]
-        [InlineData(Endpoint.NoFilters, false)]
-        public void OnException_UnmappedExceptionWrappingRpcError_ShouldLogSafelyOnFeatureEndpoint(
-            Endpoint endpoint,
-            bool featureEndpoint
+        [InlineData(Endpoint.InsightsAction)]
+        [InlineData(Endpoint.AlertController)]
+        public void OnException_UnmappedExceptionOnFeatureEndpoint_ShouldAnswerGeneric500(
+            Endpoint endpoint
         )
         {
             // Arrange: an unmapped exception whose message repeats the RPC detail it wraps.
@@ -161,16 +166,102 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             filter.OnException(context);
 
-            // Assert: left unhandled with no result on every endpoint, as before.
+            // Assert: answered with the fixed body, so no host error page shows the exception.
+            ObjectResult result = Assert.IsType<ObjectResult>(context.Result);
+            string body = JsonSerializer.Serialize(result.Value, WireOptions);
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.Equal("{\"statusCode\":500,\"message\":\"Internal server error\"}", body);
+            Assert.DoesNotContain(marker, body, StringComparison.Ordinal);
+            Assert.True(context.ExceptionHandled);
+            // Still an error in the log, rendered safely: the RPC status, never its detail.
+            LogEntry entry = Assert.Single(logger.Entries);
+            Assert.Equal(LogLevel.Error, entry.Level);
+            Assert.Equal(
+                "Exception handled with status [500]: (InvalidOperationException: message "
+                    + "withheld ---> RpcException: status [Unknown])",
+                entry.Message
+            );
+            Assert.All(
+                entry.State,
+                pair =>
+                    Assert.DoesNotContain(
+                        marker,
+                        pair.Value?.ToString() ?? string.Empty,
+                        StringComparison.Ordinal
+                    )
+            );
+        }
+
+        [Theory]
+        [InlineData(Endpoint.UngatedController)]
+        [InlineData(Endpoint.NoFilters)]
+        [InlineData(Endpoint.OtherServiceFilter)]
+        public void OnException_UnmappedExceptionOnOtherEndpoint_ShouldLeaveUnhandled(
+            Endpoint endpoint
+        )
+        {
+            // Arrange
+            RpcException rpcError = new(new Status(StatusCode.Unknown, UniqueMarker()));
+            InvalidOperationException exception = new($"Wrapped: {rpcError.Message}", rpcError);
+            RecordingLogger<BrokerExceptionFilter> logger = new();
+            BrokerExceptionFilter filter = new(logger);
+            ExceptionContext context = CreateContext(endpoint, exception);
+
+            // Act
+            filter.OnException(context);
+
+            // Assert: no result, left to the host's error handling, and the existing log line
+            // byte for byte, full type name and raw message included.
             Assert.Null(context.Result);
             Assert.False(context.ExceptionHandled);
             LogEntry entry = Assert.Single(logger.Entries);
             Assert.Equal(LogLevel.Error, entry.Level);
-            string expected = featureEndpoint
-                ? "Exception not handled: (System.InvalidOperationException: message withheld "
-                    + "---> RpcException: status [Unknown])"
-                : $"Exception not handled: (System.InvalidOperationException: {exception.Message})";
-            Assert.Equal(expected, entry.Message);
+            Assert.Equal(
+                $"Exception not handled: (System.InvalidOperationException: {exception.Message})",
+                entry.Message
+            );
+        }
+
+        [Fact]
+        public void OnException_UnmappedExceptionWithErrorLogDisabled_ShouldStillAnswerGeneric500()
+        {
+            // Arrange: a logger that declines every level, as a host filtering Error out does.
+            Mock<ILogger<BrokerExceptionFilter>> logger = new();
+            logger.Setup(sink => sink.IsEnabled(It.IsAny<LogLevel>())).Returns(false);
+            BrokerExceptionFilter filter = new(logger.Object);
+            ExceptionContext context = CreateContext(
+                Endpoint.AlertController,
+                new InvalidOperationException(UniqueMarker())
+            );
+
+            // Act
+            filter.OnException(context);
+
+            // Assert: the disabled level skips only the log line, never the answer.
+            ObjectResult result = Assert.IsType<ObjectResult>(context.Result);
+            Assert.Equal(
+                (
+                    StatusCodes.Status500InternalServerError,
+                    "{\"statusCode\":500,\"message\":\"Internal server error\"}",
+                    true
+                ),
+                (
+                    result.StatusCode,
+                    JsonSerializer.Serialize(result.Value, WireOptions),
+                    context.ExceptionHandled
+                )
+            );
+            logger.Verify(
+                sink =>
+                    sink.Log(
+                        It.IsAny<LogLevel>(),
+                        It.IsAny<EventId>(),
+                        It.IsAny<It.IsAnyType>(),
+                        It.IsAny<Exception?>(),
+                        It.IsAny<Func<It.IsAnyType, Exception?, string>>()
+                    ),
+                Times.Never
+            );
         }
 
         [Theory]
@@ -191,27 +282,52 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             DescribeCase.DbExceptionWithNonIdentifierOperation,
             "DbException: db-adapter call failed with status [Unknown]"
         )]
+        [InlineData(
+            DescribeCase.DbExceptionWithPrefixAfterOtherText,
+            "DbException: db-adapter call failed with status [Unknown]"
+        )]
+        [InlineData(
+            DescribeCase.DbExceptionWithNestedRpcException,
+            "DbException: db-adapter call [GetAlertAsync] failed with status [Unknown]"
+        )]
         [InlineData(DescribeCase.BareRpcException, "RpcException: status [Unknown]")]
         [InlineData(
             DescribeCase.AggregateWithDbException,
-            "AggregateException: message withheld ---> InvalidOperationException: message "
-                + "withheld ---> DbException: db-adapter call [CallDbAdapterAsync] failed with "
-                + "status [Unavailable]"
+            "AggregateException: message withheld ---> InvalidAlertException: message withheld "
+                + "---> DbException: db-adapter call [CallDbAdapterAsync] failed with status "
+                + "[Unavailable]"
         )]
         [InlineData(
             DescribeCase.AggregateWithRepeatedEntry,
-            "AggregateException: One or more errors occurred. (Repeated failure.) (Repeated "
-                + "failure.) ---> InvalidOperationException: Repeated failure."
+            "AggregateException: message withheld ---> InvalidAlertException: Repeated failure."
         )]
-        [InlineData(DescribeCase.PlainException, "InvalidOperationException: Plain failure.")]
+        [InlineData(DescribeCase.PlainException, "InvalidOperationException: message withheld")]
         [InlineData(
             DescribeCase.PricingUnavailableWithHttpInner,
             "PricingUnavailableException: Latest prices are unavailable ---> "
-                + "HttpRequestException: Name does not resolve (pricing-service:8080)"
+                + "HttpRequestException: request error [NameResolutionError] ---> "
+                + "SocketException: message withheld"
+        )]
+        [InlineData(
+            DescribeCase.PricingUnavailableWithJsonInner,
+            "PricingUnavailableException: Latest prices are unavailable ---> "
+                + "JsonException: message withheld"
+        )]
+        [InlineData(
+            DescribeCase.HttpRequestWithStatusCode,
+            "HttpRequestException: request error [Unknown] status [502]"
+        )]
+        [InlineData(
+            DescribeCase.HttpRequestWithoutStatusCode,
+            "HttpRequestException: request error [ConnectionError]"
         )]
         [InlineData(
             DescribeCase.MessageWithLineBreaks,
-            "InvalidOperationException: first [12:00:00 | Error] forged line end "
+            "InvalidAlertException: first [12:00:00 | Error] forged line end "
+        )]
+        [InlineData(
+            DescribeCase.MessageWithParagraphSeparator,
+            "InvalidAlertException: first [12:00:00 | Error] forged"
         )]
         [InlineData(DescribeCase.UnreadableMessage, "MessageProbeException: message unavailable")]
         [InlineData(DescribeCase.NullMessage, "MessageProbeException: ")]
@@ -239,11 +355,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData(40)]
         public void DescribeForLog_ChainLength_ShouldRenderAtMostSixteen(int length)
         {
-            // Arrange: e0 is the outermost exception, e{length - 1} the innermost.
-            Exception exception = new InvalidOperationException($"e{length - 1}");
+            // Arrange: e0 is the outermost exception, e{length - 1} the innermost; each is a
+            // domain exception, whose message renders in a chain within the bound.
+            Exception exception = new InvalidAlertException($"e{length - 1}");
             for (int depth = length - 2; depth >= 0; depth--)
             {
-                exception = new InvalidOperationException($"e{depth}", exception);
+                exception = new InvalidAlertException($"e{depth}", exception);
             }
             // A chain longer than the bound renders no message, because the exceptions past
             // it are never classified.
@@ -254,8 +371,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     .Range(0, Math.Min(length, 16))
                     .Select(depth =>
                         truncated
-                            ? "InvalidOperationException: message withheld"
-                            : $"InvalidOperationException: e{depth}"
+                            ? "InvalidAlertException: message withheld"
+                            : $"InvalidAlertException: e{depth}"
                     )
             );
             if (truncated)
@@ -268,6 +385,32 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Assert
             Assert.Equal(expected, rendered);
+        }
+
+        // Every exception the filter answers with 400, 404 or 503, other than DbException: its
+        // message is the public message of that answer, so it is the one message rendered.
+        [Theory]
+        [InlineData(typeof(BalanceNotFoundException))]
+        [InlineData(typeof(InstrumentNotFoundException))]
+        [InlineData(typeof(ProductNotFoundException))]
+        [InlineData(typeof(PriceNotFoundException))]
+        [InlineData(typeof(AlertNotFoundException))]
+        [InlineData(typeof(NotEnoughMoneyException))]
+        [InlineData(typeof(NotEnoughAssetsException))]
+        [InlineData(typeof(NegativeAmountException))]
+        [InlineData(typeof(InvalidAlertException))]
+        [InlineData(typeof(PricingUnavailableException))]
+        public void DescribeForLog_MappedDomainException_ShouldRenderOwnMessage(Type exceptionType)
+        {
+            // Arrange
+            string message = $"{exceptionType.Name} public message.";
+            Exception exception = (Exception)Activator.CreateInstance(exceptionType, message)!;
+
+            // Act
+            string rendered = BrokerExceptionFilter.DescribeForLog(exception);
+
+            // Assert
+            Assert.Equal($"{exceptionType.Name}: {message}", rendered);
         }
 
         [Fact]
@@ -299,7 +442,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [Theory]
         [InlineData(Endpoint.InsightsAction)]
         [InlineData(Endpoint.AlertController)]
-        public async Task OnException_DbExceptionPastBound_ShouldLogNoDiagnostic(Endpoint endpoint)
+        public async Task OnException_DbExceptionPastBound_ShouldDiscloseNoDiagnostic(
+            Endpoint endpoint
+        )
         {
             // Arrange
             string marker = UniqueMarker();
@@ -311,9 +456,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             filter.OnException(context);
 
-            // Assert: unmapped, so it is left unhandled and logged as not handled.
-            Assert.Null(context.Result);
-            Assert.False(context.ExceptionHandled);
+            // Assert: unmapped, so answered with the fixed 500 body and logged as an error.
+            ObjectResult result = Assert.IsType<ObjectResult>(context.Result);
+            string body = JsonSerializer.Serialize(result.Value, WireOptions);
+            Assert.Equal(StatusCodes.Status500InternalServerError, result.StatusCode);
+            Assert.Equal("{\"statusCode\":500,\"message\":\"Internal server error\"}", body);
+            Assert.DoesNotContain(marker, body, StringComparison.Ordinal);
+            Assert.True(context.ExceptionHandled);
             LogEntry entry = Assert.Single(logger.Entries);
             Assert.Equal(LogLevel.Error, entry.Level);
             Assert.DoesNotContain(marker, entry.Message, StringComparison.Ordinal);
@@ -327,7 +476,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     )
             );
             Assert.StartsWith(
-                "Exception not handled: (System.AggregateException: message withheld ---> ",
+                "Exception handled with status [500]: (AggregateException: message withheld ---> ",
                 entry.Message,
                 StringComparison.Ordinal
             );
@@ -410,14 +559,15 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             return new AggregateException(entries);
         }
 
-        // Every db-adapter row carries the marker where a driver or RPC diagnostic would be.
+        // Every dependency row carries the marker where a driver, RPC, transport or parser
+        // diagnostic would be, such as the internal origin a failed name lookup reports.
         private static async Task<Exception?> BuildDescribedExceptionAsync(
             DescribeCase describeCase,
             string marker
         )
         {
             RpcException rpcError = new(new Status(StatusCode.Unknown, marker));
-            InvalidOperationException repeated = new("Repeated failure.");
+            InvalidAlertException repeated = new("Repeated failure.");
             return describeCase switch
             {
                 DescribeCase.Null => null,
@@ -434,23 +584,60 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     $"Db Adapter call error in \"Get\r\n[Error] {marker}\" method: {marker}",
                     rpcError
                 ),
+                // The prefix only counts at the start, so upstream text that repeats it later in
+                // the message never names the operation.
+                DescribeCase.DbExceptionWithPrefixAfterOtherText => new DbException(
+                    $"upstream: Db Adapter call error in \"Forged\" method: {marker}",
+                    rpcError
+                ),
+                // The status comes from the first RpcException anywhere below the DbException,
+                // not only from its direct inner exception.
+                DescribeCase.DbExceptionWithNestedRpcException => new DbException(
+                    $"Db Adapter call error in \"GetAlertAsync\" method: {marker}",
+                    new InvalidOperationException(marker, rpcError)
+                ),
                 DescribeCase.BareRpcException => rpcError,
-                // AggregateException's own message repeats both inner messages.
+                // AggregateException's own message repeats both inner messages, so in a
+                // db-adapter chain even the domain exception's message is withheld.
                 DescribeCase.AggregateWithDbException => new AggregateException(
-                    new InvalidOperationException(marker),
+                    new InvalidAlertException(marker),
                     await CaptureDbExceptionAsync(marker)
                 ),
                 DescribeCase.AggregateWithRepeatedEntry => new AggregateException(
                     repeated,
                     repeated
                 ),
-                DescribeCase.PlainException => new InvalidOperationException("Plain failure."),
+                DescribeCase.PlainException => new InvalidOperationException(marker),
+                // As the pricing connector fails when the pricing host's name does not resolve.
                 DescribeCase.PricingUnavailableWithHttpInner => new PricingUnavailableException(
                     "Latest prices are unavailable",
-                    new HttpRequestException("Name does not resolve (pricing-service:8080)")
+                    new HttpRequestException(
+                        HttpRequestError.NameResolutionError,
+                        $"Name does not resolve ({marker}:8080)",
+                        new SocketException((int)SocketError.HostNotFound)
+                    )
                 ),
-                DescribeCase.MessageWithLineBreaks => new InvalidOperationException(
+                // As the pricing connector fails when the response body is not the price list.
+                DescribeCase.PricingUnavailableWithJsonInner => new PricingUnavailableException(
+                    "Latest prices are unavailable",
+                    new JsonException($"'<' is an invalid start of a value: {marker}")
+                ),
+                DescribeCase.HttpRequestWithStatusCode => new HttpRequestException(
+                    $"Response status code does not indicate success: 502 ({marker}).",
+                    null,
+                    HttpStatusCode.BadGateway
+                ),
+                DescribeCase.HttpRequestWithoutStatusCode => new HttpRequestException(
+                    HttpRequestError.ConnectionError,
+                    $"Connection refused ({marker}:8080)"
+                ),
+                DescribeCase.MessageWithLineBreaks => new InvalidAlertException(
                     "first\r\n[12:00:00 | Error] forged\t\tline\u2028end\u0000"
+                ),
+                // U+2029 is neither a control character nor a line separator, so only its own
+                // category check keeps the forged record on the first line.
+                DescribeCase.MessageWithParagraphSeparator => new InvalidAlertException(
+                    "first\u2029[12:00:00 | Error] forged"
                 ),
                 DescribeCase.UnreadableMessage => new MessageProbeException(throws: true),
                 DescribeCase.NullMessage => new MessageProbeException(throws: false),
@@ -501,8 +688,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             };
         }
 
-        // An exception whose Message throws, or returns null against its annotation.
-        private sealed class MessageProbeException(bool throws) : Exception
+        // A domain exception, whose message is rendered, whose Message throws or returns null
+        // against its annotation.
+        private sealed class MessageProbeException(bool throws) : InvalidAlertException
         {
             public override string Message =>
                 throws ? throw new InvalidOperationException("Message is unreadable.") : null!;
