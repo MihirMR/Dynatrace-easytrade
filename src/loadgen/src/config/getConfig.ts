@@ -35,7 +35,7 @@ function getProviderConfig(): ProviderConfig {
  * weights above 0 are kept, and each becomes the number of times its visit is
  * drawn per weighted cycle, `Math.round(weight / smallest kept weight)`.
  */
-function normalizeVisitCounts(
+export function normalizeVisitCounts(
     weights: Record<string, number>
 ): Record<string, number> {
     const kept = Object.entries(weights).filter(([, weight]) => weight > 0)
@@ -53,7 +53,9 @@ function normalizeVisitCounts(
  * the cycle never restarts, and every other visit stops once its own count is
  * spent.
  *
- * A weight of 0 or below opts the visit out and is returned unchanged. A
+ * A weight that is not finite is rejected first. `EnvConfig.ensureNumber`
+ * already rejects NaN, so this catches positive and negative infinity. Only a
+ * finite weight of 0 or below opts the visit out and is returned unchanged. A
  * positive weight is checked visit by visit: it is rejected when any visit's
  * normalised count with this weight is not a safe integer and differs from
  * that visit's count without it. This visit has no count without its own

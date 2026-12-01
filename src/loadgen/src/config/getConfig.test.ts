@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { afterEach, beforeEach, test } from "node:test"
 import { WeightedProvider } from "@demoability/loadgen-core/lib/providers/weightedProvider"
-import { getConfig } from "./getConfig"
+import { getConfig, normalizeVisitCounts } from "./getConfig"
 
 const EXISTING_WEIGHT_VARIABLES = [
     "DEPOSIT_AND_BUY_SUCCESS_WEIGHT",
@@ -146,13 +146,49 @@ test("getConfig_portfolioWeightNonFinite_throwsConfigError", async (t) => {
 })
 
 test("getConfig_portfolioWeightUnsafeCount_throwsConfigError", async (t) => {
-    for (const weight of ["1e16", "1e300", "1e-16", "1e-320"]) {
+    for (const weight of [
+        // A count of exactly 2^53: this visit's own, then every other visit's.
+        "9007199254740992",
+        "1.1102230246251565e-16",
+        "1e16",
+        "1e300",
+        "1e-16",
+        "1e-320",
+    ]) {
         await t.test(weight, () => {
             setWeightEnvironment({ [PORTFOLIO_WEIGHT_VARIABLE]: weight })
 
             assert.throws(
                 () => getConfig(),
                 isPortfolioWeightError("above Number.MAX_SAFE_INTEGER")
+            )
+        })
+    }
+})
+
+test("getConfig_portfolioWeightRejected_messageShowsRawValue", async (t) => {
+    const rows: { weight: string; message: string }[] = [
+        {
+            weight: "1e16",
+            message:
+                "Environment variable [PORTFOLIO_INSIGHTS_ALERT_WEIGHT] value [1e16] gives, relative to the other visit weights, a visit count per weighted cycle above Number.MAX_SAFE_INTEGER.",
+        },
+        {
+            weight: "1e400",
+            message:
+                "Environment variable [PORTFOLIO_INSIGHTS_ALERT_WEIGHT] value [1e400] is not a finite number.",
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.weight, () => {
+            setWeightEnvironment({ [PORTFOLIO_WEIGHT_VARIABLE]: row.weight })
+
+            assert.throws(
+                () => getConfig(),
+                (error: unknown) =>
+                    error instanceof Error &&
+                    error.constructor.name === "ConfigError" &&
+                    error.message === row.message
             )
         })
     }
@@ -248,4 +284,20 @@ test("getConfig_existingCountsUnchanged_acceptsPortfolioWeight", async (t) => {
             )
         })
     }
+})
+
+test("normalizeVisitCounts_halfRatios_matchesWeightedProvider", () => {
+    const weights = { a: 2, b: 3, c: 5, d: 0, e: -1 }
+    const provider = new WeightedProvider(weights, (name) => name)
+
+    assert.deepEqual(
+        {
+            counts: normalizeVisitCounts(weights),
+            providerCounts: provider.itemWeights,
+        },
+        {
+            counts: { a: 1, b: 2, c: 3 },
+            providerCounts: { a: 1, b: 2, c: 3 },
+        }
+    )
 })
