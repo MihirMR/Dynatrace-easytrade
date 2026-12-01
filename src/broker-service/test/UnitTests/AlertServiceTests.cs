@@ -1239,7 +1239,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Act: bounded, so a call that never ends fails the test instead of hanging it.
             DbException error = await Assert.ThrowsAsync<DbException>(
-                () => testCase.Act().WaitAsync(TimeSpan.FromSeconds(5))
+                () => testCase.Act().WaitAsync(WaitBound)
             );
 
             // Assert: the failure carries this very token and names the call that saw it, which

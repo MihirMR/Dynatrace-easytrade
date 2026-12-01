@@ -55,7 +55,8 @@ namespace EasyTrade.BrokerService.Helpers.FeatureFlags
                     PluginProvider.FlagIdMetadataKey
                 );
                 // No answered flag: the service gave a non-200, the connector already logged it,
-                // and the provider fell back to the default of disabled.
+                // and the provider fell back to the default of disabled. A 200 without a flag in
+                // its body never gets here, because the connector throws it as unreadable.
                 if (answeredId is null)
                 {
                     return false;

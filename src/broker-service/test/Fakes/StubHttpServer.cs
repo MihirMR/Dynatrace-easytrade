@@ -50,11 +50,20 @@ namespace EasyTrade.BrokerService.Test.Fakes
         /// staying 0 for the route's path. On Windows the client's connect reports the refusal
         /// only after its SYN retries, about 2 s on loopback; on Linux it reports it at once, so a
         /// caller with a deadline of about 2 s sees its deadline first on Windows.
-        /// The held port is never handed to a socket that asks for a free port, and on Windows no
-        /// other socket can bind it. On Linux a socket that binds that exact port with address
-        /// reuse, which .NET sets on every TCP bind there, can still listen on it and take the
-        /// route's connects; while it listens the stub cannot listen again, so leaving Refuse
-        /// throws <see cref="InvalidOperationException"/>.
+        /// The port is held only while the route's placeholder socket holds it: from when the
+        /// placeholder binds it, as a <see cref="StubHttpServer.SetModeAsync"/> call to Refuse
+        /// completes, until the route starts listening again on leaving Refuse, or the stub is
+        /// disposed. While it is held, it is never handed to a socket that asks for a free port,
+        /// and on Windows no other socket can bind it. On Linux a socket that binds that exact port
+        /// with address reuse, which .NET sets on every TCP bind there, can still listen on it and
+        /// take the route's connects; while it listens the stub cannot listen again, so leaving
+        /// Refuse throws <see cref="InvalidOperationException"/>.
+        /// When <see cref="StubHttpServer.SetModeAsync"/> or
+        /// <see cref="StubHttpServer.ResetAsync"/> fails to hold the port or to listen on it
+        /// again, the route stays in Refuse with its listener closed and its port unheld. Its
+        /// connects are still refused while no other socket listens there, but the port can then
+        /// be handed to any socket. A later SetModeAsync to Refuse holds it again where it is
+        /// still free.
         /// </remarks>
         Refuse,
 
@@ -293,9 +302,23 @@ namespace EasyTrade.BrokerService.Test.Fakes
         /// listener as it is.
         /// </remarks>
         /// <exception cref="InvalidOperationException">
-        /// The route's port could not be held, or listened on again; the listener stays closed
-        /// and leaves the port unheld. On Linux, leaving Refuse throws it while another socket
-        /// listens on the held port, as <see cref="StubMode.Refuse"/> describes.
+        /// The route's port could not be held, or listened on again; the route stays in
+        /// <see cref="StubMode.Refuse"/> with its listener closed and its port unheld. On Linux,
+        /// leaving Refuse throws it while another socket listens on the held port, as
+        /// <see cref="StubMode.Refuse"/> describes.
+        /// </exception>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// <paramref name="mode"/> or <paramref name="route"/> is not a defined value. It is
+        /// thrown before the transition lock is taken, so nothing changes.
+        /// </exception>
+        /// <exception cref="ObjectDisposedException">
+        /// The stub was disposed, as checked once the transition lock is held; nothing changes.
+        /// </exception>
+        /// <exception cref="OperationCanceledException">
+        /// <paramref name="cancellationToken"/> was cancelled. Cancelled while this call waits
+        /// for the transition lock, which an earlier transition may hold, nothing changes.
+        /// Cancelled while the route listens on its port again, the route is left as for
+        /// <see cref="InvalidOperationException"/>.
         /// </exception>
         public async Task SetModeAsync(
             StubRoute route,

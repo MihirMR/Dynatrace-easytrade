@@ -239,6 +239,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData("""{"id":"","enabled":true}""", false, "unexpected_flag_id")]
         [InlineData("""{"id":null,"enabled":true}""", false, "unexpected_flag_id")]
         [InlineData("""{"enabled":true}""", false, "unexpected_flag_id")]
+        [InlineData("null", false, "JsonException")]
         public async Task IsEnabled_FlagServiceAnswer_ShouldEnableOnlyForRequestedFlag(
             string answerBody,
             bool expectedEnabled,
@@ -300,6 +301,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             false,
             true
         )]
+        [InlineData(Constants.DbNotResponding, HttpStatusCode.OK, "null", true, true)]
         [InlineData(Constants.DbNotResponding, HttpStatusCode.NotFound, null, true, true)]
         [InlineData(
             Constants.DbNotResponding,
@@ -461,16 +463,32 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
-        [Fact]
-        public async Task GetFlag_WithoutToken_ShouldSendUnchangedRequest()
+        // Shows the token-less request each client path, named or default, sends unchanged.
+        [Theory]
+        [InlineData(
+            Constants.PortfolioInsightsEnabled,
+            ExpectedFlagUri,
+            FeatureFlagServiceConnector.PortfolioInsightsClientName
+        )]
+        [InlineData(Constants.DbNotResponding, "http://flags.test/v1/flags/db_not_responding", "")]
+        public async Task GetFlag_WithoutToken_ShouldSendUnchangedRequest(
+            string flagId,
+            string expectedUri,
+            string expectedClientName
+        )
         {
             // Arrange
             RecordingHttpClientFactory factory = new();
             FeatureFlagServiceConnector connector = BuildConnector(factory);
-            (HttpMethod, string?, string) expected = (HttpMethod.Get, ExpectedFlagUri, "");
+            (HttpMethod, string?, string, string) expected = (
+                HttpMethod.Get,
+                expectedUri,
+                "",
+                expectedClientName
+            );
 
             // Act
-            _ = await connector.GetFlag(Constants.PortfolioInsightsEnabled);
+            _ = await connector.GetFlag(flagId);
 
             // Assert
             Assert.Collection(
@@ -481,7 +499,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         (
                             request.Method,
                             request.RequestUri?.AbsoluteUri,
-                            string.Join(",", request.Headers.Keys)
+                            string.Join(",", request.Headers.Keys),
+                            Assert.Single(factory.CreatedClientNames)
                         )
                     )
             );

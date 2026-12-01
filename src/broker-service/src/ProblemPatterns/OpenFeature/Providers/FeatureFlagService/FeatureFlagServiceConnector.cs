@@ -1,5 +1,6 @@
 using EasyTrade.BrokerService.Helpers;
 using System.Net;
+using System.Text.Json;
 
 namespace EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers.FeatureFlagService;
 
@@ -33,7 +34,16 @@ public class FeatureFlagServiceConnector(
         using HttpResponseMessage response = await client.GetAsync(endpoint, cancellationToken);
         if (response.StatusCode == HttpStatusCode.OK)
         {
-            return await response.Content.ReadFromJsonAsync<Flag>(cancellationToken);
+            Flag? flag = await response.Content.ReadFromJsonAsync<Flag>(cancellationToken);
+            // A 200 whose body is the JSON literal null reads as no flag, and nothing logs it.
+            // Only the portfolio insights read treats that as unreadable, so its reader logs why
+            // it fails closed; problem-pattern reads keep resolving it to their default,
+            // unchanged. The comparison is ordinal, as the flag service matches ids.
+            if (flag is null && id == Constants.PortfolioInsightsEnabled)
+            {
+                throw new JsonException("The flag service answered without a flag");
+            }
+            return flag;
         }
         _logger.LogWarning("Flag with id [{id}] not found", id);
         return null;
