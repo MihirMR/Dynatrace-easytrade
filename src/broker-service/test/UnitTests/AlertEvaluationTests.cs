@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Threading.Channels;
 using EasyTrade.BrokerService.Entities.Alerts;
 using EasyTrade.BrokerService.Entities.Alerts.Repository;
@@ -20,7 +21,9 @@ using Grpc.Core;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 // System.Diagnostics.Metrics also declares an Instrument type, so only the types used are imported.
+using DoubleHistogram = System.Diagnostics.Metrics.Histogram<double>;
 using IMeterFactory = System.Diagnostics.Metrics.IMeterFactory;
+using LongCounter = System.Diagnostics.Metrics.Counter<long>;
 using MeterListener = System.Diagnostics.Metrics.MeterListener;
 
 namespace EasyTrade.BrokerService.Test.UnitTests
@@ -77,6 +80,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         // the trigger-value domain.
         private const decimal OutOfRangeClose = 100_000_000_000_000_000_000m;
 
+        // One unit bought at one step and priced at 10^21: its value, 10^21, and cost basis,
+        // 0.00000001, are representable, but the P/L percent's (value - cost basis) / cost basis
+        // is 10^29, past decimal's maximum of about 7.9 * 10^28, so it overflows.
+        private const decimal OverflowEntryPrice = 0.00000001m;
+        private const decimal OverflowClose = 1_000_000_000_000_000_000_000m;
+
         // The plan fixes the evaluator's per-cycle bound on concurrent work at eight. It is
         // stated here rather than read from the evaluator, so a changed bound fails the test.
         private const int AccountBound = 8;
@@ -119,6 +128,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         {
             TriggerThrows,
             PositionsThrow,
+            PositionsOverflow,
             TriggerValueOutOfRange,
         }
 
@@ -145,28 +155,71 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         /// <summary>
-        /// Type, direction, close and the trigger value the row stores, or null when it must not
-        /// trigger. Each type's threshold is observed at it and one step either side: ABOVE
-        /// triggers only one step above, BELOW only one step below. A PROFIT_LOSS close c
-        /// observes c - 100 against 5. The last row crosses by less than one step and stores the
-        /// rounded value, exactly 10.
+        /// Type, direction, the closes of instrument A's candles in price-list order, and the
+        /// trigger value the row stores, or null when it must not trigger. Every candle carries
+        /// the same newest timestamp, so the one latest-price fetch returns them tied and the
+        /// selector's greater close prices the instrument. Each type's threshold is observed at
+        /// it and one step either side: ABOVE triggers only one step above, BELOW only one step
+        /// below. A PROFIT_LOSS close c observes c - 100 against 5. The thirteenth row crosses by
+        /// less than one step and stores the rounded value, exactly 10. The tied rows give one
+        /// close a step below the threshold and one a step above, in both list orders: ABOVE
+        /// triggers on the greater close and BELOW does not trigger, so an evaluator that prices
+        /// the instrument with the first, the last or the lower of the tied candles fails a row.
         /// </summary>
-        public static TheoryData<AlertType, AlertDirection, decimal, decimal?> CrossingRows =>
+        public static TheoryData<AlertType, AlertDirection, decimal[], decimal?> CrossingRows =>
             new()
             {
-                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, 10m, null },
-                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, 10.00000001m, 10.00000001m },
-                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, 9.99999999m, null },
-                { AlertType.TARGET_PRICE, AlertDirection.BELOW, 10m, null },
-                { AlertType.TARGET_PRICE, AlertDirection.BELOW, 10.00000001m, null },
-                { AlertType.TARGET_PRICE, AlertDirection.BELOW, 9.99999999m, 9.99999999m },
-                { AlertType.PROFIT_LOSS, AlertDirection.ABOVE, 105m, null },
-                { AlertType.PROFIT_LOSS, AlertDirection.ABOVE, 105.00000001m, 5.00000001m },
-                { AlertType.PROFIT_LOSS, AlertDirection.ABOVE, 104.99999999m, null },
-                { AlertType.PROFIT_LOSS, AlertDirection.BELOW, 105m, null },
-                { AlertType.PROFIT_LOSS, AlertDirection.BELOW, 105.00000001m, null },
-                { AlertType.PROFIT_LOSS, AlertDirection.BELOW, 104.99999999m, 4.99999999m },
-                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, 10.000000001m, 10m },
+                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, [10m], null },
+                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, [10.00000001m], 10.00000001m },
+                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, [9.99999999m], null },
+                { AlertType.TARGET_PRICE, AlertDirection.BELOW, [10m], null },
+                { AlertType.TARGET_PRICE, AlertDirection.BELOW, [10.00000001m], null },
+                { AlertType.TARGET_PRICE, AlertDirection.BELOW, [9.99999999m], 9.99999999m },
+                { AlertType.PROFIT_LOSS, AlertDirection.ABOVE, [105m], null },
+                { AlertType.PROFIT_LOSS, AlertDirection.ABOVE, [105.00000001m], 5.00000001m },
+                { AlertType.PROFIT_LOSS, AlertDirection.ABOVE, [104.99999999m], null },
+                { AlertType.PROFIT_LOSS, AlertDirection.BELOW, [105m], null },
+                { AlertType.PROFIT_LOSS, AlertDirection.BELOW, [105.00000001m], null },
+                { AlertType.PROFIT_LOSS, AlertDirection.BELOW, [104.99999999m], 4.99999999m },
+                { AlertType.TARGET_PRICE, AlertDirection.ABOVE, [10.000000001m], 10m },
+                {
+                    AlertType.TARGET_PRICE,
+                    AlertDirection.ABOVE,
+                    [9.99999999m, 10.00000001m],
+                    10.00000001m
+                },
+                {
+                    AlertType.TARGET_PRICE,
+                    AlertDirection.ABOVE,
+                    [10.00000001m, 9.99999999m],
+                    10.00000001m
+                },
+                { AlertType.TARGET_PRICE, AlertDirection.BELOW, [9.99999999m, 10.00000001m], null },
+                { AlertType.TARGET_PRICE, AlertDirection.BELOW, [10.00000001m, 9.99999999m], null },
+                {
+                    AlertType.PROFIT_LOSS,
+                    AlertDirection.ABOVE,
+                    [104.99999999m, 105.00000001m],
+                    5.00000001m
+                },
+                {
+                    AlertType.PROFIT_LOSS,
+                    AlertDirection.ABOVE,
+                    [105.00000001m, 104.99999999m],
+                    5.00000001m
+                },
+                {
+                    AlertType.PROFIT_LOSS,
+                    AlertDirection.BELOW,
+                    [104.99999999m, 105.00000001m],
+                    null
+                },
+                {
+                    AlertType.PROFIT_LOSS,
+                    AlertDirection.BELOW,
+                    [105.00000001m, 104.99999999m],
+                    null
+                },
             };
 
         [Theory]
@@ -174,13 +227,16 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         public async Task RunCycle_AlertCondition_ShouldTriggerOnlyWhenStrictlyCrossed(
             AlertType type,
             AlertDirection direction,
-            decimal close,
+            decimal[] closes,
             decimal? expectedTriggerValue
         )
         {
-            // Arrange
+            // Arrange: every candle carries the harness time, so the closes tie in list order.
             using CycleHarness harness = new();
-            harness.AddCandle(harness.InstrumentA, close);
+            foreach (decimal close in closes)
+            {
+                harness.AddCandle(harness.InstrumentA, close);
+            }
             decimal threshold = PriceThreshold;
             if (type == AlertType.PROFIT_LOSS)
             {
@@ -199,12 +255,16 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 new ConditionEffects(
                     Triggered: expectedTriggerValue is null ? 0 : 1,
                     RowTriggered: expectedTriggerValue is not null,
-                    StoredTriggerValue: expectedTriggerValue
+                    StoredTriggerValue: expectedTriggerValue,
+                    LatestPriceFetches: 1,
+                    OtherPricingCalls: 0
                 ),
                 new ConditionEffects(
                     result.Triggered,
                     row?.TriggeredAt is not null,
-                    row?.TriggerValue
+                    row?.TriggerValue,
+                    harness.PriceCalls.LatestPriceFetches,
+                    harness.PriceCalls.OtherCalls
                 )
             );
         }
@@ -535,22 +595,31 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [Theory]
         [InlineData(AlertFailureScenario.TriggerThrows)]
         [InlineData(AlertFailureScenario.PositionsThrow)]
+        [InlineData(AlertFailureScenario.PositionsOverflow)]
         [InlineData(AlertFailureScenario.TriggerValueOutOfRange)]
         public async Task RunCycle_AlertFailure_ShouldCountAndContinue(
             AlertFailureScenario scenario
         )
         {
             // Arrange: every row also has one crossed TARGET_PRICE alert on A that must still
-            // trigger.
+            // trigger. The written list holds every alert the row lets reach the trigger write:
+            // that one, plus TriggerThrows' second crossed alert on B. The two writes race, and
+            // whichever comes first throws, so the other triggers. The failing list holds the
+            // alerts each other row must fail: the positions rows give the account a PROFIT_LOSS
+            // alert on A and on B and fail its positions load, PositionsThrow with a DbException
+            // and PositionsOverflow through the real positions path, whose P/L arithmetic
+            // overflows decimal; TriggerValueOutOfRange's TARGET_PRICE alert on B crosses at a
+            // close whose trigger value is out of range.
             using CycleHarness harness = new();
             harness.AddCandle(harness.InstrumentA, CrossingClose);
-            harness.SeedTargetPriceAlert(harness.InstrumentA);
+            List<Alert> written = [harness.SeedTargetPriceAlert(harness.InstrumentA)];
+            List<Alert> failing = [];
             IPortfolioInsightsService? insights = null;
             switch (scenario)
             {
                 case AlertFailureScenario.TriggerThrows:
                     harness.AddCandle(harness.InstrumentB, CrossingClose);
-                    harness.SeedTargetPriceAlert(harness.InstrumentB);
+                    written.Add(harness.SeedTargetPriceAlert(harness.InstrumentB));
                     harness.Alerts.ThrowOnNext(
                         FakeAlertRepositoryMethod.Trigger,
                         new DbException("x")
@@ -558,18 +627,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     break;
                 case AlertFailureScenario.PositionsThrow:
                     harness.AddCandle(harness.InstrumentB, CrossingClose);
-                    harness.SeedAlert(
-                        AlertType.PROFIT_LOSS,
-                        AlertDirection.ABOVE,
-                        harness.InstrumentA,
-                        PnlThreshold
-                    );
-                    harness.SeedAlert(
-                        AlertType.PROFIT_LOSS,
-                        AlertDirection.ABOVE,
-                        harness.InstrumentB,
-                        PnlThreshold
-                    );
+                    failing.Add(harness.SeedProfitLossAlert(harness.InstrumentA));
+                    failing.Add(harness.SeedProfitLossAlert(harness.InstrumentB));
                     Mock<IPortfolioInsightsService> positions = new(MockBehavior.Strict);
                     positions
                         .Setup(service =>
@@ -581,13 +640,22 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         .ThrowsAsync(new DbException("positions unavailable"));
                     insights = positions.Object;
                     break;
+                case AlertFailureScenario.PositionsOverflow:
+                    // The account's one holding, B, is the overflowing position.
+                    harness.AddCandle(harness.InstrumentB, OverflowClose);
+                    harness.Hold(harness.InstrumentB, 1m, OverflowEntryPrice);
+                    failing.Add(harness.SeedProfitLossAlert(harness.InstrumentA));
+                    failing.Add(harness.SeedProfitLossAlert(harness.InstrumentB));
+                    break;
                 case AlertFailureScenario.TriggerValueOutOfRange:
                     harness.AddCandle(harness.InstrumentB, OutOfRangeClose);
-                    harness.SeedAlert(
-                        AlertType.TARGET_PRICE,
-                        AlertDirection.ABOVE,
-                        harness.InstrumentB,
-                        1m
+                    failing.Add(
+                        harness.SeedAlert(
+                            AlertType.TARGET_PRICE,
+                            AlertDirection.ABOVE,
+                            harness.InstrumentB,
+                            1m
+                        )
                     );
                     break;
                 default:
@@ -598,8 +666,25 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             AlertEvaluationResult result = await harness.RunAsync(evaluator);
 
-            // Assert: the failed counter on the published meter adds one per failed alert,
-            // tagged with its type.
+            // Assert: the failed counter on the published meter adds 1 per failed alert, tagged
+            // with its type alone; the evaluator logs exactly one Error line per failed alert,
+            // naming that alert and its account, with its reason and the exception that failed
+            // it, if any; and no alert outside the written list reached the trigger write.
+            // TriggerThrows' failed alert is the written one whose trigger call the store
+            // recorded without a decision, as the injected exception failed it before deciding.
+            string targetPriceTag = MetricCapture.StringTag(AlertTypeTag, "TARGET_PRICE");
+            string profitLossTag = MetricCapture.StringTag(AlertTypeTag, "PROFIT_LOSS");
+            string counterKind = typeof(LongCounter).ToString();
+            string? dbException = typeof(DbException).FullName;
+            string? overflow = typeof(OverflowException).FullName;
+            string writtenAlerts = Join(written.Select(alert => alert.Id.ToString()));
+            IReadOnlyList<AlertTriggerCall> writes = harness.Alerts.TriggerCalls;
+            Alert[] threw =
+            [
+                .. written.Where(alert =>
+                    writes.Any(write => write.Id == alert.Id && write.Result is null)
+                ),
+            ];
             FailureEffects expected = scenario switch
             {
                 AlertFailureScenario.TriggerThrows => new FailureEffects(
@@ -607,30 +692,52 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     Triggered: 1,
                     Failed: 1,
                     FailedMetricSum: 1,
-                    FailedMetricTypes: "TARGET_PRICE",
+                    FailedMetricValues: "1",
+                    FailedMetricTags: targetPriceTag,
+                    FailedMetricKinds: counterKind,
                     FailedMetricUnits: AlertUnit,
                     FailedMetricMeters: MeterName,
-                    FailureReasons: ReasonException
+                    FailureLines: DescribeFailures(threw, ReasonException, dbException),
+                    WrittenAlerts: writtenAlerts
                 ),
                 AlertFailureScenario.PositionsThrow => new FailureEffects(
                     AlertEvaluationOutcome.Completed,
                     Triggered: 1,
                     Failed: 2,
                     FailedMetricSum: 2,
-                    FailedMetricTypes: Join(["PROFIT_LOSS", "PROFIT_LOSS"]),
+                    FailedMetricValues: Join(["1", "1"]),
+                    FailedMetricTags: Join([profitLossTag, profitLossTag]),
+                    FailedMetricKinds: counterKind,
                     FailedMetricUnits: AlertUnit,
                     FailedMetricMeters: MeterName,
-                    FailureReasons: Join([ReasonException, ReasonException])
+                    FailureLines: DescribeFailures(failing, ReasonException, dbException),
+                    WrittenAlerts: writtenAlerts
+                ),
+                AlertFailureScenario.PositionsOverflow => new FailureEffects(
+                    AlertEvaluationOutcome.Completed,
+                    Triggered: 1,
+                    Failed: 2,
+                    FailedMetricSum: 2,
+                    FailedMetricValues: Join(["1", "1"]),
+                    FailedMetricTags: Join([profitLossTag, profitLossTag]),
+                    FailedMetricKinds: counterKind,
+                    FailedMetricUnits: AlertUnit,
+                    FailedMetricMeters: MeterName,
+                    FailureLines: DescribeFailures(failing, ReasonException, overflow),
+                    WrittenAlerts: writtenAlerts
                 ),
                 AlertFailureScenario.TriggerValueOutOfRange => new FailureEffects(
                     AlertEvaluationOutcome.Completed,
                     Triggered: 1,
                     Failed: 1,
                     FailedMetricSum: 1,
-                    FailedMetricTypes: "TARGET_PRICE",
+                    FailedMetricValues: "1",
+                    FailedMetricTags: targetPriceTag,
+                    FailedMetricKinds: counterKind,
                     FailedMetricUnits: AlertUnit,
                     FailedMetricMeters: MeterName,
-                    FailureReasons: ReasonOutOfRange
+                    FailureLines: DescribeFailures(failing, ReasonOutOfRange, exceptionType: null),
+                    WrittenAlerts: writtenAlerts
                 ),
                 _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null),
             };
@@ -641,10 +748,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     result.Triggered,
                     result.Failed,
                     harness.Measurements.Sum(EvaluationFailedName),
-                    harness.Measurements.TagValues(EvaluationFailedName, AlertTypeTag),
+                    harness.Measurements.Values(EvaluationFailedName),
+                    harness.Measurements.TagSets(EvaluationFailedName),
+                    harness.Measurements.Kinds(EvaluationFailedName),
                     harness.Measurements.Units(EvaluationFailedName),
                     harness.Measurements.Meters(EvaluationFailedName),
-                    harness.AlertFailureReasons()
+                    harness.ErrorLines(),
+                    Join(writes.Select(write => write.Id.ToString()))
                 )
             );
         }
@@ -690,8 +800,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             AlertEvaluationResult result = await harness.RunAsync(evaluator);
 
-            // Assert: the failed cycle's duration is recorded on the published meter, in seconds,
-            // as the same duration the result returns and the summary line logs.
+            // Assert: the failed cycle's duration is recorded on the published meter's histogram,
+            // in seconds, tagged with its outcome alone, as the same duration the result returns
+            // and the summary line logs.
             Assert.Equal(
                 new CycleFailureEffects(
                     AlertEvaluationOutcome.Failed,
@@ -700,7 +811,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     Failed: 0,
                     TriggerWrites: 0,
                     DurationMeasurements: 1,
-                    DurationOutcomes: OutcomeFailed,
+                    DurationTags: MetricCapture.StringTag(CycleOutcomeTag, OutcomeFailed),
+                    DurationKinds: typeof(DoubleHistogram).ToString(),
                     DurationUnits: SecondsUnit,
                     DurationMeters: MeterName,
                     DurationSeconds: result.Duration.TotalSeconds,
@@ -715,7 +827,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     result.Failed,
                     harness.Alerts.TriggerCalls.Count,
                     harness.Measurements.Count(EvaluationDurationName),
-                    harness.Measurements.TagValues(EvaluationDurationName, CycleOutcomeTag),
+                    harness.Measurements.TagSets(EvaluationDurationName),
+                    harness.Measurements.Kinds(EvaluationDurationName),
                     harness.Measurements.Units(EvaluationDurationName),
                     harness.Measurements.Meters(EvaluationDurationName),
                     harness.Measurements.Sum(EvaluationDurationName),
@@ -1009,8 +1122,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             AlertEvaluationResult result = await harness.RunAsync(evaluator);
 
-            // Assert: both instruments record on the published meter, and the cycle's duration is
-            // the one the result returns and the summary line logs, in seconds.
+            // Assert: both instruments record on the published meter, the trigger as one counter
+            // increment of 1 tagged with the alert type alone, and the cycle's duration as one
+            // histogram value tagged with its outcome alone: the one the result returns and the
+            // summary line logs, in seconds.
             IReadOnlyList<AlertTriggerCall> writes = harness.Alerts.TriggerCalls;
             Assert.Equal(
                 new TriggeredEffects(
@@ -1019,11 +1134,14 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     Write: new AlertTriggerCall(alert.Id, 3, expectedTriggerValue, true),
                     TriggeredMeasurements: 1,
                     TriggeredSum: 1,
-                    TriggeredTypes: expectedTypeTag,
+                    TriggeredValues: "1",
+                    TriggeredTags: MetricCapture.StringTag(AlertTypeTag, expectedTypeTag),
+                    TriggeredKinds: typeof(LongCounter).ToString(),
                     TriggeredUnits: AlertUnit,
                     TriggeredMeters: MeterName,
                     DurationMeasurements: 1,
-                    DurationOutcomes: OutcomeCompleted,
+                    DurationTags: MetricCapture.StringTag(CycleOutcomeTag, OutcomeCompleted),
+                    DurationKinds: typeof(DoubleHistogram).ToString(),
                     DurationUnits: SecondsUnit,
                     DurationMeters: MeterName,
                     DurationSeconds: result.Duration.TotalSeconds,
@@ -1035,11 +1153,14 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     writes.FirstOrDefault(),
                     harness.Measurements.Count(TriggeredName),
                     harness.Measurements.Sum(TriggeredName),
-                    harness.Measurements.TagValues(TriggeredName, AlertTypeTag),
+                    harness.Measurements.Values(TriggeredName),
+                    harness.Measurements.TagSets(TriggeredName),
+                    harness.Measurements.Kinds(TriggeredName),
                     harness.Measurements.Units(TriggeredName),
                     harness.Measurements.Meters(TriggeredName),
                     harness.Measurements.Count(EvaluationDurationName),
-                    harness.Measurements.TagValues(EvaluationDurationName, CycleOutcomeTag),
+                    harness.Measurements.TagSets(EvaluationDurationName),
+                    harness.Measurements.Kinds(EvaluationDurationName),
                     harness.Measurements.Units(EvaluationDurationName),
                     harness.Measurements.Meters(EvaluationDurationName),
                     harness.Measurements.Sum(EvaluationDurationName),
@@ -1262,10 +1383,46 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             return string.Join(", ", values.Order(StringComparer.Ordinal));
         }
 
+        // The per-alert failure lines the evaluator must log for these alerts, one each, sorted.
+        private static string DescribeFailures(
+            IEnumerable<Alert> alerts,
+            string reason,
+            string? exceptionType
+        )
+        {
+            return Join(
+                alerts.Select(alert =>
+                    DescribeFailureLine(alert.Id, alert.AccountId, reason, exceptionType)
+                )
+            );
+        }
+
+        // One Error line as its alert id, account id and reason fields, then the full name of
+        // its logged exception's type, or "none" when it logged none. The fields stay as logged:
+        // an id that is not a boxed Guid, or a reason that is not a string, renders with its
+        // type, so it compares unequal.
+        private static string DescribeFailureLine(
+            object? alertId,
+            object? accountId,
+            object? reason,
+            string? exceptionType
+        )
+        {
+            return $"{RenderLogged<Guid>(alertId)} {RenderLogged<Guid>(accountId)} "
+                + $"{RenderLogged<string>(reason)} {exceptionType ?? "none"}";
+        }
+
+        private static string RenderLogged<T>(object? value)
+        {
+            return value is T typed ? $"{typed}" : $"<{value?.GetType().Name ?? "null"} {value}>";
+        }
+
         private sealed record ConditionEffects(
             int Triggered,
             bool RowTriggered,
-            decimal? StoredTriggerValue
+            decimal? StoredTriggerValue,
+            int LatestPriceFetches,
+            int OtherPricingCalls
         );
 
         private sealed record RepeatEffects(
@@ -1326,10 +1483,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             int Triggered,
             int Failed,
             double FailedMetricSum,
-            string FailedMetricTypes,
+            string FailedMetricValues,
+            string FailedMetricTags,
+            string FailedMetricKinds,
             string FailedMetricUnits,
             string FailedMetricMeters,
-            string FailureReasons
+            string FailureLines,
+            string WrittenAlerts
         );
 
         private sealed record CycleFailureEffects(
@@ -1339,7 +1499,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             int Failed,
             int TriggerWrites,
             int DurationMeasurements,
-            string DurationOutcomes,
+            string DurationTags,
+            string DurationKinds,
             string DurationUnits,
             string DurationMeters,
             double DurationSeconds,
@@ -1366,11 +1527,14 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             AlertTriggerCall? Write,
             int TriggeredMeasurements,
             double TriggeredSum,
-            string TriggeredTypes,
+            string TriggeredValues,
+            string TriggeredTags,
+            string TriggeredKinds,
             string TriggeredUnits,
             string TriggeredMeters,
             int DurationMeasurements,
-            string DurationOutcomes,
+            string DurationTags,
+            string DurationKinds,
             string DurationUnits,
             string DurationMeters,
             double DurationSeconds,
@@ -2090,16 +2254,24 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             /// <summary>Holds 10 units of the instrument from one executed buy at 100.</summary>
             public void HoldTenBoughtAtHundred(Guid instrumentId)
             {
-                _instruments.AddOwned(
-                    new OwnedInstrument(AccountId, instrumentId, HeldQuantity, Time)
-                );
+                Hold(instrumentId, HeldQuantity, HeldEntryPrice);
+            }
+
+            /// <summary>
+            /// Holds <paramref name="quantity"/> units of the instrument from one executed buy of
+            /// them at <paramref name="entryPrice"/>, so their cost basis is quantity times entry
+            /// price.
+            /// </summary>
+            public void Hold(Guid instrumentId, decimal quantity, decimal entryPrice)
+            {
+                _instruments.AddOwned(new OwnedInstrument(AccountId, instrumentId, quantity, Time));
                 _trades.Add(
                     new Trade(
                         AccountId,
                         instrumentId,
                         "buy",
-                        HeldQuantity,
-                        HeldEntryPrice,
+                        quantity,
+                        entryPrice,
                         Time,
                         Time,
                         tradeClosed: true,
@@ -2153,6 +2325,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 );
             }
 
+            /// <summary>An armed PROFIT_LOSS alert ABOVE <see cref="PnlThreshold"/>.</summary>
+            public Alert SeedProfitLossAlert(Guid instrumentId)
+            {
+                return SeedAlert(
+                    AlertType.PROFIT_LOSS,
+                    AlertDirection.ABOVE,
+                    instrumentId,
+                    PnlThreshold
+                );
+            }
+
             public Task<AlertEvaluationResult> RunAsync(
                 AlertEvaluationService evaluator,
                 CancellationToken cancellationToken = default
@@ -2187,15 +2370,24 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
 
             /// <summary>
-            /// The reason of every per-alert failure line, sorted. Only those lines carry an
-            /// alert id; the cycle failure line does not.
+            /// Every Error line of the evaluator, one rendering each from its alertId, accountId
+            /// and reason fields and its logged exception, as
+            /// <see cref="DescribeFailureLine"/> renders them, sorted. A cycle failure line has
+            /// no alert id, so it renders unlike every per-alert failure line.
             /// </summary>
-            public string AlertFailureReasons()
+            public string ErrorLines()
             {
                 return Join(
                     EvaluatorLogs
-                        .Where(entry => entry.Level == LogLevel.Error && entry.HasField("alertId"))
-                        .Select(entry => entry.GetField("reason")?.ToString())
+                        .Where(entry => entry.Level == LogLevel.Error)
+                        .Select(entry =>
+                            DescribeFailureLine(
+                                entry.GetField("alertId"),
+                                entry.GetField("accountId"),
+                                entry.GetField("reason"),
+                                entry.Exception?.GetType().FullName
+                            )
+                        )
                 );
             }
 
@@ -2208,9 +2400,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
         /// <summary>
         /// Captures every measurement of the instruments one meter factory created, with its
-        /// meter name, instrument name, unit and tags, so tests running in parallel never see
-        /// each other's measurements. Parallel workers record at once, so every access takes the
-        /// lock.
+        /// instrument's concrete type, meter name, instrument name, unit and every tag as
+        /// recorded, so tests running in parallel never see each other's measurements. Parallel
+        /// workers record at once, so every access takes the lock.
         /// </summary>
         private sealed class MetricCapture : IDisposable
         {
@@ -2229,13 +2421,33 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 };
                 _listener.SetMeasurementEventCallback<long>(
                     (instrument, value, tags, _) =>
-                        Record(instrument.Meter.Name, instrument.Name, instrument.Unit, value, tags)
+                        Record(
+                            instrument.GetType(),
+                            instrument.Meter.Name,
+                            instrument.Name,
+                            instrument.Unit,
+                            value,
+                            tags
+                        )
                 );
                 _listener.SetMeasurementEventCallback<double>(
                     (instrument, value, tags, _) =>
-                        Record(instrument.Meter.Name, instrument.Name, instrument.Unit, value, tags)
+                        Record(
+                            instrument.GetType(),
+                            instrument.Meter.Name,
+                            instrument.Name,
+                            instrument.Unit,
+                            value,
+                            tags
+                        )
                 );
                 _listener.Start();
+            }
+
+            /// <summary>A string-valued tag as <see cref="TagSets"/> renders it.</summary>
+            public static string StringTag(string key, string value)
+            {
+                return $"{key}={value}";
             }
 
             public int Count(string instrumentName)
@@ -2248,12 +2460,40 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 return Of(instrumentName).Sum(measurement => measurement.Value);
             }
 
-            /// <summary>The tag <paramref name="key"/> of every measurement, sorted.</summary>
-            public string TagValues(string instrumentName, string key)
+            /// <summary>
+            /// The value of every measurement, sorted, so a counter that adds anything other than
+            /// 1 per event fails even where the sum matches.
+            /// </summary>
+            public string Values(string instrumentName)
             {
                 return Join(
                     Of(instrumentName)
-                        .Select(measurement => measurement.Tags.GetValueOrDefault(key)?.ToString())
+                        .Select(measurement =>
+                            measurement.Value.ToString(CultureInfo.InvariantCulture)
+                        )
+                );
+            }
+
+            /// <summary>
+            /// The complete tag set of every measurement, sorted, so a missing, extra or repeated
+            /// tag fails. A set joins its tags, sorted ordinally, with "; ". A string value
+            /// renders as <see cref="StringTag"/> does; any other value, null included, is
+            /// followed by its type in parentheses, so it never equals the string form of the
+            /// same value.
+            /// </summary>
+            public string TagSets(string instrumentName)
+            {
+                return Join(Of(instrumentName).Select(measurement => RenderTags(measurement.Tags)));
+            }
+
+            /// <summary>
+            /// The distinct concrete instrument types the instrument's measurements came from, so
+            /// a same-name instrument of another kind fails.
+            /// </summary>
+            public string Kinds(string instrumentName)
+            {
+                return Join(
+                    Of(instrumentName).Select(measurement => measurement.Kind.ToString()).Distinct()
                 );
             }
 
@@ -2294,7 +2534,20 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 }
             }
 
+            private static string RenderTags(IReadOnlyList<KeyValuePair<string, object?>> tags)
+            {
+                return string.Join("; ", tags.Select(RenderTag).Order(StringComparer.Ordinal));
+            }
+
+            private static string RenderTag(KeyValuePair<string, object?> tag)
+            {
+                return tag.Value is string text
+                    ? StringTag(tag.Key, text)
+                    : $"{tag.Key}={tag.Value} ({tag.Value?.GetType().Name ?? "null"})";
+            }
+
             private void Record(
+                Type kind,
                 string meter,
                 string name,
                 string? unit,
@@ -2302,23 +2555,24 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 ReadOnlySpan<KeyValuePair<string, object?>> tags
             )
             {
-                Dictionary<string, object?> copied = new();
-                foreach (KeyValuePair<string, object?> tag in tags)
-                {
-                    copied[tag.Key] = tag.Value;
-                }
+                // Copied as recorded, a repeated key included: the span is valid only during
+                // the callback.
+                KeyValuePair<string, object?>[] copied = tags.ToArray();
                 lock (_lock)
                 {
-                    _measurements.Add(new CapturedMeasurement(meter, name, unit, value, copied));
+                    _measurements.Add(
+                        new CapturedMeasurement(kind, meter, name, unit, value, copied)
+                    );
                 }
             }
 
             private sealed record CapturedMeasurement(
+                Type Kind,
                 string Meter,
                 string Name,
                 string? Unit,
                 double Value,
-                IReadOnlyDictionary<string, object?> Tags
+                IReadOnlyList<KeyValuePair<string, object?>> Tags
             );
         }
     }

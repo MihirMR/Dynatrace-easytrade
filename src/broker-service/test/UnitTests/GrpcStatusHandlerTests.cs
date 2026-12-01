@@ -138,6 +138,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             staleCts.Cancel();
             await Assert.ThrowsAsync<RpcException>(() => staleCall.WaitAsync(TestBound));
             Task arrival = handler.CallReceived;
+            // Read after Clear() forgot the stale call, so only the fresh call can complete it.
+            Task ended = handler.CallEnded;
             AlertGrpc.AlertIdRequest sent = new() { Id = "fresh" };
             using CancellationTokenSource freshCts = new();
             Task<AlertGrpc.AlertMessage> freshCall = client
@@ -155,6 +157,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Assert: the current generation still records, signals and observes cancellation.
             Assert.Equal(StatusCode.Cancelled, error.StatusCode);
             Assert.False(observedBeforeCancel);
+            await ended.WaitAsync(TestBound);
             Assert.True(handler.ObservedCancellation);
             Assert.Equal(1, handler.CallCount);
             Assert.Equal(GetAlertPath, Assert.Single(handler.RequestPaths));

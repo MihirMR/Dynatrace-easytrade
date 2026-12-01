@@ -45,6 +45,7 @@ namespace EasyTrade.BrokerService.Test.Fakes
         // Bumped by Clear(), so a call in flight when it runs never records into the new state.
         private int _generation;
         private TaskCompletionSource _callReceived = NewSignal();
+        private TaskCompletionSource _callEnded = NewSignal();
 
         // Immutable reply, swapped whole so a call in flight never sees a half-changed mode.
         private volatile Reply _reply = new StatusReply(status, null);
@@ -112,7 +113,8 @@ namespace EasyTrade.BrokerService.Test.Fakes
         /// <summary>
         /// Whether the token of a call being served was cancelled. Grpc.Net.Client links the
         /// caller's <c>CallOptions.CancellationToken</c> and the call deadline into that token.
-        /// A call in flight when <see cref="Clear"/> runs never sets it.
+        /// A call in flight when <see cref="Clear"/> runs never sets it. Read it for a call that
+        /// has just ended only once <see cref="CallEnded"/> has completed.
         /// </summary>
         public bool ObservedCancellation
         {
@@ -143,6 +145,26 @@ namespace EasyTrade.BrokerService.Test.Fakes
         }
 
         /// <summary>
+        /// Completes once a call started since creation or the last <see cref="Clear"/> has left
+        /// the handler, answered, failed or cancelled, and only after
+        /// <see cref="ObservedCancellation"/> reflects that call; the first such call to end
+        /// completes it, and a call in flight when <see cref="Clear"/> runs never does. Await it
+        /// with a bound, for example <c>WaitAsync(TimeSpan)</c>, before reading
+        /// <see cref="ObservedCancellation"/>: Grpc.Net.Client can report a cancelled call to its
+        /// caller before the handler has unwound.
+        /// </summary>
+        public Task CallEnded
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _callEnded.Task;
+                }
+            }
+        }
+
+        /// <summary>
         /// Answers every later call with a trailers-only reply carrying <paramref name="status"/>
         /// and, when given, <paramref name="message"/> as its detail. A unary call answered with
         /// <see cref="StatusCode.OK"/> and no message fails on the client with
@@ -162,8 +184,8 @@ namespace EasyTrade.BrokerService.Test.Fakes
 
         /// <summary>
         /// Holds every later call unanswered until its token is cancelled, which then sets
-        /// <see cref="ObservedCancellation"/> unless <see cref="Clear"/> has run since the call
-        /// started.
+        /// <see cref="ObservedCancellation"/> and completes <see cref="CallEnded"/> unless
+        /// <see cref="Clear"/> has run since the call started.
         /// </summary>
         public void Hold()
         {
@@ -173,8 +195,8 @@ namespace EasyTrade.BrokerService.Test.Fakes
         /// <summary>
         /// Forgets the recorded calls and cancellation; the reply mode is kept. A call in flight
         /// when this runs is forgotten too: it keeps the reply it started with, but it is not
-        /// recorded, does not complete <see cref="CallReceived"/> and does not set
-        /// <see cref="ObservedCancellation"/>.
+        /// recorded, completes neither <see cref="CallReceived"/> nor <see cref="CallEnded"/> and
+        /// does not set <see cref="ObservedCancellation"/>.
         /// </summary>
         public void Clear()
         {
@@ -186,10 +208,14 @@ namespace EasyTrade.BrokerService.Test.Fakes
                 _requestTimeouts.Clear();
                 _observedCancellation = false;
                 _generation++;
-                // An incomplete signal is kept: only a call of the new generation can complete it.
+                // Incomplete signals are kept: only a call of the new generation can complete them.
                 if (_callReceived.Task.IsCompleted)
                 {
                     _callReceived = NewSignal();
+                }
+                if (_callEnded.Task.IsCompleted)
+                {
+                    _callEnded = NewSignal();
                 }
             }
         }
@@ -228,6 +254,18 @@ namespace EasyTrade.BrokerService.Test.Fakes
                     }
                 }
                 throw;
+            }
+            finally
+            {
+                // Runs after the catch above, so ObservedCancellation already reflects this call;
+                // safe under the lock because the signal runs its continuations asynchronously.
+                lock (_gate)
+                {
+                    if (generation == _generation)
+                    {
+                        _callEnded.TrySetResult();
+                    }
+                }
             }
         }
 

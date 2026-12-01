@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
-	"math/rand/v2"
 	"net"
 	"runtime"
 	"slices"
@@ -34,6 +33,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	"gorm.io/driver/postgres"
 	"gorm.io/driver/sqlserver"
@@ -308,15 +308,22 @@ func connectAlertTestPool(ctx context.Context, cfg config.DatabaseConfig, ready 
 // test ends. Cleanup uses context.Background because t.Context is cancelled before cleanups run.
 func createTestAlert(t *testing.T, repo repository.AlertRepository, typ, direction, threshold string) *pb.AlertMessage {
 	t.Helper()
+	return createAccountTestAlert(t, repo, testOwnerAccountID, typ, direction, threshold)
+}
+
+// createAccountTestAlert creates, as createTestAlert does, an alert on the seeded instrument, but on
+// the account accountID, and deletes it by id when the test ends
+func createAccountTestAlert(t *testing.T, repo repository.AlertRepository, accountID, typ, direction, threshold string) *pb.AlertMessage {
+	t.Helper()
 	alert, err := repo.Create(context.Background(), &pb.CreateAlertRequest{
-		AccountId:    testOwnerAccountID,
+		AccountId:    accountID,
 		Type:         typ,
 		InstrumentId: testInstrumentID,
 		Direction:    direction,
 		Threshold:    threshold,
 	})
 	if err != nil {
-		t.Fatalf("Create(%s %s %s): %v", typ, direction, threshold, err)
+		t.Fatalf("Create(%s %s %s) on account %s: %v", typ, direction, threshold, accountID, err)
 	}
 	t.Cleanup(func() {
 		if _, err := repo.Delete(context.Background(), alert.Id); err != nil && !errors.Is(err, repository.ErrNotFound) {
@@ -422,6 +429,63 @@ func insertRawAlert(t *testing.T, b *sqlBackend, id, typ, direction string, crea
 	return b.gormDB.WithContext(context.Background()).Exec(insertSQL,
 		id, testOwnerAccountID, typ, testInstrumentID, direction, "1", true, 1, false, createdAt,
 	).Error
+}
+
+const (
+	// Seeded Starter package, identical on both dialects
+	testPackageID = "a0000000-0000-4000-8000-000000000001"
+	// Starts the Origin, Username and Email of every account createDisposableAccount creates, so a
+	// leftover one is found by this prefix. A fresh UUID follows it, which makes each one unique
+	disposableAccountPrefix = "alert-repository-test-"
+)
+
+// createDisposableAccount creates, through the account repository, an account that only the calling
+// test uses, and when the test ends deletes every alert on it by id and then the account by id. Its
+// Origin, Username and Email are unique to it, so a purge by its Origin reaches no other account and
+// every alert on it is the test's own. Deleting the alerts first removes the account whether or not
+// FK_Alerts_Accounts cascades, and an account a purge already removed is clean
+func createDisposableAccount(t *testing.T, b *sqlBackend) *pb.AccountMessage {
+	t.Helper()
+	name := disposableAccountPrefix + uuid.NewString()
+	// An hour in the past, so a purge of accounts created before now reaches it, and in whole seconds,
+	// which SQL Server's datetimeoffset(0) CreationDate keeps unchanged
+	createdAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	account, err := b.Account().Create(context.Background(), &pb.CreateAccountRequest{
+		PackageId: testPackageID,
+		FirstName: "Alert",
+		LastName:  "Test",
+		Username:  name,
+		Email:     name + "@example.invalid",
+		// The account never logs in, so it holds a fixed placeholder rather than a password hash
+		Password:              "unused",
+		Origin:                name,
+		Address:               "",
+		CreationDate:          timestamppb.New(createdAt),
+		PackageActivationDate: timestamppb.New(createdAt),
+		AccountActive:         true,
+	})
+	if err != nil {
+		t.Fatalf("Create account %s: %v", name, err)
+	}
+	if _, err := uuid.Parse(account.Id); err != nil {
+		t.Fatalf("Create account %s returned id %q, want a database-generated UUID: %v", name, account.Id, err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		alerts, err := b.Alert().List(ctx, &pb.ListAlertsRequest{AccountId: account.Id})
+		if err != nil {
+			t.Errorf("cleanup List(%s): %v", account.Id, err)
+		}
+		for _, alert := range alerts {
+			if _, err := b.Alert().Delete(ctx, alert.Id); err != nil && !errors.Is(err, repository.ErrNotFound) {
+				t.Errorf("cleanup Delete(%s): %v", alert.Id, err)
+			}
+		}
+		if err := b.gormDB.WithContext(ctx).Where(q(repository.ColID)+" = ?", account.Id).Delete(&Account{}).Error; err != nil {
+			t.Errorf("cleanup delete account %s: %v", account.Id, err)
+		}
+	})
+	return account
 }
 
 // pgDriverError and mssqlDriverError hold the methods of the drivers' error types, pgconn.PgError
@@ -1399,6 +1463,41 @@ func TestAlertRepository_serverCreateUnknownReference_oneWarning(t *testing.T) {
 	}
 }
 
+// FK_Alerts_Accounts cascades: purging an account through AccountService's DeleteAccountsOlderThan,
+// the call the hourly purge of AGGREGATOR accounts makes, removes that account's alert and leaves
+// another account and its alert unchanged. Without the cascade the alert row refuses the purge with a
+// foreign key violation. Both accounts are disposable, so no seeded row is purged
+func TestAlertRepository_accountPurged_alertsDeletedByCascade(t *testing.T) {
+	b := alertTestBackend(t)
+	repo := b.Alert()
+	ctx := context.Background()
+	purged := createDisposableAccount(t, b)
+	kept := createDisposableAccount(t, b)
+	purgedAlert := createAccountTestAlert(t, repo, purged.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+	keptAlert := createAccountTestAlert(t, repo, kept.Id, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, thresholdDomainMax)
+
+	resp, err := server.NewAccountServer(b.Account()).DeleteAccountsOlderThan(ctx, &pb.DeleteAccountsOlderThanRequest{
+		Before: timestamppb.Now(),
+		Origin: purged.Origin,
+	})
+
+	if err != nil || resp.GetAffected() != 1 {
+		t.Fatalf("DeleteAccountsOlderThan(origin %s) = (%v, %v), want affected 1", purged.Origin, resp, err)
+	}
+	if _, err := b.Account().GetByID(ctx, purged.Id); !errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("GetByID(purged account %s) error = %v, want ErrNotFound", purged.Id, err)
+	}
+	if _, err := repo.GetByID(ctx, purgedAlert.Id); !errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("GetByID(purged account's alert %s) error = %v, want ErrNotFound", purgedAlert.Id, err)
+	}
+	if got, err := repo.GetByID(ctx, keptAlert.Id); err != nil || !proto.Equal(got, keptAlert) {
+		t.Errorf("GetByID(kept account's alert %s) = (%v, %v), want (%v, nil)", keptAlert.Id, got, err, keptAlert)
+	}
+	if got, err := b.Account().GetByID(ctx, kept.Id); err != nil || !proto.Equal(got, kept) {
+		t.Errorf("GetByID(kept account %s) = (%v, %v), want (%v, nil)", kept.Id, got, err, kept)
+	}
+}
+
 // mssqlMessageError adds the message go-mssqldb's Error gives beside its number
 type mssqlMessageError interface {
 	mssqlDriverError
@@ -1558,7 +1657,7 @@ func TestAlertRepository_listSameCreatedAt_higherIdFirst(t *testing.T) {
 	}
 }
 
-// The concurrency cases release every goroutine through one closed channel and collect with a
+// The three concurrency cases release every goroutine through one closed channel and collect with a
 // WaitGroup; goroutines only record results, and the test goroutine asserts after Wait.
 
 func TestAlertRepository_triggerConcurrent_exactlyOne(t *testing.T) {
@@ -1692,6 +1791,300 @@ func TestAlertRepository_updateEnabledConcurrent_returnsOwnSnapshot(t *testing.T
 			final := getTestAlert(t, repo, alert.Id)
 			if final.ArmingRevision != highest || final.TriggeredAt != nil || final.TriggerValue != "" {
 				t.Errorf("final row = %v, want revision %d with no trigger", final, highest)
+			}
+		})
+	}
+}
+
+// A row lock another transaction holds, requested without waiting: PostgreSQL's lock_not_available
+// and SQL Server's lock request time-out, which NOWAIT raises at once
+var lockNotAvailable = dialectError{name: "lock not available", pgStates: []string{"55P03"}, mssqlNumbers: []int32{1222}}
+
+// alertReadBoundary holds an alert repository between UpdateEnabled's UPDATE and its snapshot read.
+// Its callbacks record the connection each of the two statements runs on, and the first query of the
+// Alerts table after a successful UPDATE of that table signals reached and waits for open before it
+// runs. While it waits, the call holds every lock its UPDATE took, so a statement on another
+// connection meets exactly the locks the read is made under
+type alertReadBoundary struct {
+	reached  chan struct{}
+	release  chan struct{}
+	openOnce sync.Once
+	mu       sync.Mutex
+	// The connection, a transaction or the pool itself, that the UPDATE and the held read ran on
+	updatePool gorm.ConnPool
+	readPool   gorm.ConnPool
+	updated    bool
+	held       bool
+}
+
+// afterRaw records the connection of the first UPDATE of the Alerts table that succeeds
+func (rb *alertReadBoundary) afterRaw(db *gorm.DB) {
+	if db.Error != nil || !strings.HasPrefix(db.Statement.SQL.String(), "UPDATE "+q(repository.TableAlerts)+" ") {
+		return
+	}
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if !rb.updated {
+		rb.updated, rb.updatePool = true, db.Statement.ConnPool
+	}
+}
+
+// beforeQuery holds the first query of the Alerts table that follows the recorded UPDATE until open;
+// every other query passes
+func (rb *alertReadBoundary) beforeQuery(db *gorm.DB) {
+	if db.Error != nil || db.Statement.Schema == nil || db.Statement.Schema.Table != repository.TableAlerts {
+		return
+	}
+	rb.mu.Lock()
+	hold := rb.updated && !rb.held
+	if hold {
+		rb.held, rb.readPool = true, db.Statement.ConnPool
+	}
+	rb.mu.Unlock()
+	if hold {
+		rb.reached <- struct{}{}
+		<-rb.release
+	}
+}
+
+// open lets the held read run, and any later one pass. Calling it again does nothing
+func (rb *alertReadBoundary) open() { rb.openOnce.Do(func() { close(rb.release) }) }
+
+// pools returns the connections the UPDATE and the held read ran on
+func (rb *alertReadBoundary) pools() (update, read gorm.ConnPool) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	return rb.updatePool, rb.readPool
+}
+
+// newAlertReadBoundaryRepository builds the production alert repository over a GORM instance of its
+// own, opened with the backend's dialector and naming strategy, and registers an alertReadBoundary's
+// callbacks there. GORM keeps callbacks per instance, so the shared backend runs unobserved. The
+// dialector wraps the backend's open pool, so Open connects nothing and the repository draws its
+// connections from that pool. The instance is never closed: closing it would close the shared pool
+func newAlertReadBoundaryRepository(t *testing.T, b *sqlBackend) (repository.AlertRepository, *alertReadBoundary) {
+	t.Helper()
+	observed, err := gorm.Open(b.gormDB.Dialector, &gorm.Config{NamingStrategy: dbNamer{}, DisableAutomaticPing: true, Logger: b.gormDB.Logger})
+	if err != nil {
+		t.Fatalf("opening GORM on the backend's pool: %v", err)
+	}
+	boundary := &alertReadBoundary{reached: make(chan struct{}, 1), release: make(chan struct{})}
+	if err := observed.Callback().Raw().After("gorm:raw").Register("alert_test:record_update", boundary.afterRaw); err != nil {
+		t.Fatalf("registering the UPDATE recorder: %v", err)
+	}
+	if err := observed.Callback().Query().Before("gorm:query").Register("alert_test:hold_read", boundary.beforeQuery); err != nil {
+		t.Fatalf("registering the read hold: %v", err)
+	}
+	return NewAlertRepository(observed), boundary
+}
+
+type updateEnabledResult struct {
+	snapshot *pb.AlertMessage
+	err      error
+}
+
+// startUpdateEnabled calls repo.UpdateEnabled on a goroutine of its own and returns the channel its
+// one result arrives on. Its cleanup opens the boundary and waits for the call, so a case that stops
+// early still ends the call's transaction. Registered after the alert is created, the cleanup runs
+// before the alert's own cleanup deletes the row
+func startUpdateEnabled(t *testing.T, repo repository.AlertRepository, boundary *alertReadBoundary, id string, enabled bool) <-chan updateEnabledResult {
+	t.Helper()
+	result := make(chan updateEnabledResult, 1)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		snapshot, err := repo.UpdateEnabled(context.Background(), id, enabled)
+		result <- updateEnabledResult{snapshot, err}
+	})
+	t.Cleanup(func() {
+		boundary.open()
+		wg.Wait()
+	})
+	return result
+}
+
+// updateEnabledRow is the row UpdateEnabled(enabled) leaves when it runs on prev: a re-arm enables,
+// clears the trigger fields and advances the arming revision, and a disable changes Enabled alone
+func updateEnabledRow(prev *pb.AlertMessage, enabled bool) *pb.AlertMessage {
+	row := cloneAlert(prev)
+	row.Enabled = enabled
+	if enabled {
+		row.TriggeredAt = nil
+		row.TriggerValue = ""
+		row.Acknowledged = false
+		row.ArmingRevision++
+	}
+	return row
+}
+
+// alertRowWriter is a production write statement with the arguments alert.go binds to it, and the row
+// it leaves when it runs on prev
+type alertRowWriter struct {
+	name  string
+	sql   string
+	args  []any
+	apply func(prev *pb.AlertMessage) *pb.AlertMessage
+}
+
+// updateEnabledWriter is UpdateEnabled's statement, the PATCH that re-arms or disables the alert
+func updateEnabledWriter(id string, enabled bool) alertRowWriter {
+	w := alertRowWriter{name: "disabling PATCH", sql: alertDisableSQL, args: []any{false, id}}
+	if enabled {
+		w = alertRowWriter{name: "re-arming PATCH", sql: alertRearmSQL, args: []any{true, false, id}}
+	}
+	w.apply = func(prev *pb.AlertMessage) *pb.AlertMessage { return updateEnabledRow(prev, enabled) }
+	return w
+}
+
+// triggerAlertWriter is Trigger's statement for an evaluator that listed the arming armingRevision. It
+// binds its own trigger time, so the row it leaves is known exactly
+func triggerAlertWriter(id string, armingRevision int32, triggerValue string) alertRowWriter {
+	triggeredAt := alertNow()
+	return alertRowWriter{
+		name: fmt.Sprintf("trigger of arming %d", armingRevision),
+		sql:  alertTriggerSQL,
+		args: []any{triggeredAt, decimalText{Text: triggerValue, Valid: true}, false, id, armingRevision, true},
+		apply: func(prev *pb.AlertMessage) *pb.AlertMessage {
+			row := cloneAlert(prev)
+			row.TriggeredAt = timestamppb.New(triggeredAt)
+			row.TriggerValue = triggerValue
+			row.Acknowledged = false
+			return row
+		},
+	}
+}
+
+// alertRowLockNoWaitSQL selects an alert's row under an update lock that is refused at once, rather
+// than awaited, while another transaction holds the row: PostgreSQL's FOR UPDATE NOWAIT, and SQL
+// Server's UPDLOCK, ROWLOCK and NOWAIT table hints
+func alertRowLockNoWaitSQL(t *testing.T, b *sqlBackend) string {
+	t.Helper()
+	selectRow := "SELECT " + q(repository.ColArmingRevision) + " FROM " + q(repository.TableAlerts)
+	byID := " WHERE " + q(repository.ColID) + " = ?"
+	switch dialect := b.gormDB.Dialector.Name(); dialect {
+	case "postgres":
+		return selectRow + byID + " FOR UPDATE NOWAIT"
+	case "sqlserver":
+		return selectRow + " WITH (UPDLOCK, ROWLOCK, NOWAIT)" + byID
+	default:
+		t.Fatalf("no row lock without waiting is defined for dialect %s", dialect)
+		return ""
+	}
+}
+
+// writeLockedAlertRow is a competing writer on the shared backend, on a pooled connection of its own.
+// In one transaction it takes the alert's row with lockSQL, which fails at once with lockNotAvailable
+// instead of waiting while another transaction holds the row, then runs w and commits. It returns the
+// rows w changed; a transaction that fails changes none
+func writeLockedAlertRow(b *sqlBackend, lockSQL, id string, w alertRowWriter) (int64, error) {
+	var changed int64
+	err := b.gormDB.WithContext(context.Background()).Transaction(func(tx *gorm.DB) error {
+		var revisions []int32
+		if err := tx.Raw(lockSQL, id).Scan(&revisions).Error; err != nil {
+			return err
+		}
+		if len(revisions) != 1 {
+			return fmt.Errorf("the row lock selected %d rows of alert %s, want 1", len(revisions), id)
+		}
+		res := tx.Exec(w.sql, w.args...)
+		changed = res.RowsAffected
+		return res.Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	return changed, nil
+}
+
+// UpdateEnabled reads its snapshot inside its UPDATE's transaction, while that UPDATE's row lock is
+// held. The case holds the call between the two statements and there runs each competing production
+// writer on another connection, taking the row without waiting. Every one is refused and the UPDATE
+// and the read share one transaction, so the reply can only be the state the call wrote. Once the call
+// returns, the same writers take the row and change it: the refusal came from the call's own lock. An
+// UpdateEnabled that commits before it reads lets the writers in and fails here, whatever order the
+// writes of the concurrent case above happen to run in
+func TestAlertRepository_updateEnabledCompetingWriterAtReadBoundary_ownSnapshotRowLocked(t *testing.T) {
+	b := alertTestBackend(t)
+	repo := b.Alert()
+	lockSQL := alertRowLockNoWaitSQL(t, b)
+
+	cases := []struct {
+		name    string
+		enabled bool
+		// The call starts from a triggered arming
+		triggered bool
+		// writers compete at the boundary, then run again in order once the call has returned; each
+		// changes the row the ones before it leave
+		writers func(before *pb.AlertMessage) []alertRowWriter
+	}{
+		{
+			name:      "rearm",
+			enabled:   true,
+			triggered: true,
+			writers: func(before *pb.AlertMessage) []alertRowWriter {
+				return []alertRowWriter{
+					triggerAlertWriter(before.Id, before.ArmingRevision+1, "7"),
+					updateEnabledWriter(before.Id, false),
+				}
+			},
+		},
+		{
+			name:    "disable",
+			enabled: false,
+			writers: func(before *pb.AlertMessage) []alertRowWriter {
+				return []alertRowWriter{updateEnabledWriter(before.Id, true)}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alert := createArmedTestAlert(t, repo)
+			if tc.triggered {
+				mustTrigger(t, repo, alert.Id, alert.ArmingRevision, "5")
+			}
+			before := getTestAlert(t, repo, alert.Id)
+			want := updateEnabledRow(before, tc.enabled)
+			writers := tc.writers(before)
+			held, boundary := newAlertReadBoundaryRepository(t, b)
+
+			result := startUpdateEnabled(t, held, boundary, alert.Id, tc.enabled)
+
+			select {
+			case <-boundary.reached:
+			case res := <-result:
+				t.Fatalf("UpdateEnabled(%t) = (%v, %v) with no read of the Alerts table after a successful UPDATE of it", tc.enabled, res.snapshot, res.err)
+			}
+			for _, w := range writers {
+				if changed, err := writeLockedAlertRow(b, lockSQL, alert.Id, w); !lockNotAvailable.matches(err) || changed != 0 {
+					t.Errorf("%s between the UPDATE and the snapshot read = (%d rows, %v), want the %s", w.name, changed, err, lockNotAvailable.name)
+				}
+			}
+			update, read := boundary.pools()
+			if _, inTransaction := update.(gorm.TxCommitter); !inTransaction || read != update {
+				t.Errorf("UPDATE ran on a %T and the snapshot read on a %T (same connection: %t), want both in one transaction", update, read, read == update)
+			}
+			boundary.open()
+			res := <-result
+			if res.err != nil {
+				t.Fatalf("UpdateEnabled(%t): %v", tc.enabled, res.err)
+			}
+			if !proto.Equal(res.snapshot, want) {
+				t.Errorf("UpdateEnabled(%t) = %v, want the state its UPDATE wrote %v", tc.enabled, res.snapshot, want)
+			}
+
+			// Control: once the call's transaction has ended, each writer takes the row and changes it,
+			// and the reply keeps the state the call wrote
+			row := want
+			for _, w := range writers {
+				if changed, err := writeLockedAlertRow(b, lockSQL, alert.Id, w); err != nil || changed != 1 {
+					t.Fatalf("%s after UpdateEnabled returned = (%d rows, %v), want (1 row, nil)", w.name, changed, err)
+				}
+				wantRow := w.apply(row)
+				if row = getTestAlert(t, repo, alert.Id); !proto.Equal(row, wantRow) {
+					t.Errorf("row after the %s = %v, want %v", w.name, row, wantRow)
+				}
+			}
+			if proto.Equal(row, res.snapshot) || !proto.Equal(res.snapshot, want) {
+				t.Errorf("after the writers the row is %v and the reply %v, want the row changed and the reply still %v", row, res.snapshot, want)
 			}
 		})
 	}
@@ -1862,45 +2255,12 @@ func TestAlertRepository_serverAlternateUUIDSpelling_intendedRowSelected(t *test
 	}
 }
 
-// markedAlerts lists the owner account's alerts on the seeded instrument whose threshold is marker. It
-// returns the error rather than ending the test, so a cleanup can report it and go on
-func markedAlerts(repo repository.AlertRepository, marker string) ([]*pb.AlertMessage, error) {
-	alerts, err := repo.List(context.Background(), &pb.ListAlertsRequest{AccountId: testOwnerAccountID})
-	if err != nil {
-		return nil, err
-	}
-	var marked []*pb.AlertMessage
-	for _, alert := range alerts {
-		if alert.InstrumentId == testInstrumentID && alert.Threshold == marker {
-			marked = append(marked, alert)
-		}
-	}
-	return marked, nil
-}
-
-// deleteMarkedAlertsAtCleanup deletes by id, when the test ends, every alert markedAlerts then finds
-// for marker, whatever the test's calls returned; a row already absent is clean
-func deleteMarkedAlertsAtCleanup(t *testing.T, repo repository.AlertRepository, marker string) {
-	t.Helper()
-	t.Cleanup(func() {
-		marked, err := markedAlerts(repo, marker)
-		if err != nil {
-			t.Errorf("cleanup List(%s): %v", testOwnerAccountID, err)
-			return
-		}
-		for _, alert := range marked {
-			if _, err := repo.Delete(context.Background(), alert.Id); err != nil && !errors.Is(err, repository.ErrNotFound) {
-				t.Errorf("cleanup Delete(%s): %v", alert.Id, err)
-			}
-		}
-	})
-}
-
 // The alert repository driven through the real AlertServer handler: malformed id text is refused
 // before any statement runs, so it neither fails in the driver nor reaches the row its inner 36
 // characters name
 func TestAlertRepository_serverMalformedUUID_invalidArgumentRowUnchanged(t *testing.T) {
-	repo := alertTestBackend(t).Alert()
+	b := alertTestBackend(t)
+	repo := b.Alert()
 	srv := server.NewAlertServer(repo)
 	ctx := context.Background()
 
@@ -1961,9 +2321,11 @@ func TestAlertRepository_serverMalformedUUID_invalidArgumentRowUnchanged(t *test
 
 	// CreateAlert only validates both ids and passes the request on as sent; the repository parses and
 	// binds them. uuid.Parse reads a 38-byte form by its inner 36 characters, so a malformed id the
-	// handler let through would store a row on the owner account and seeded instrument. Each case
-	// therefore owns a distinct threshold, reads storage for it before and after the call, and deletes
-	// every row carrying it whatever the call returned
+	// handler let through would store a row on the request's account: the one a malformed account id's
+	// inner characters name, or the one sent beside a malformed instrument id. Each case therefore
+	// sends the id of a disposable account of its own, with the seeded instrument. No other test or run
+	// writes to that account, so listing it shows any row the call stored, and the account's cleanup
+	// deletes every alert on it whatever the call returned
 	createFields := []struct {
 		name string
 		set  func(req *pb.CreateAlertRequest, spell func(string) string)
@@ -1975,44 +2337,29 @@ func TestAlertRepository_serverMalformedUUID_invalidArgumentRowUnchanged(t *test
 			req.InstrumentId = spell(req.InstrumentId)
 		}},
 	}
-	// The thresholds sit just under thresholdDomainMax, so a stray trigger stays as unlikely, and are
-	// normalised, so the handler's threshold check passes them. Their eight fractional digits count up
-	// from a random start and skip a trailing zero, so no two cases, nor most likely a concurrent run,
-	// share one
-	markerSeq := rand.Uint32N(9_000_000)
-	nextMarker := func() string {
-		if markerSeq++; markerSeq%10 == 0 {
-			markerSeq++
-		}
-		return fmt.Sprintf("9999999999.9%07d", markerSeq)
-	}
 	for _, malformed := range alertServerMalformedUUIDs {
 		for _, field := range createFields {
-			marker := nextMarker()
 			t.Run(malformed.name+"/CreateAlert/"+field.name, func(t *testing.T) {
+				account := createDisposableAccount(t, b)
+				// The threshold domain maximum keeps a stray trigger as unlikely as on every other row
 				req := &pb.CreateAlertRequest{
-					AccountId:    testOwnerAccountID,
+					AccountId:    account.Id,
 					Type:         repository.AlertTypeTargetPrice,
 					InstrumentId: testInstrumentID,
 					Direction:    repository.AlertDirectionAbove,
-					Threshold:    marker,
+					Threshold:    thresholdDomainMax,
 				}
 				field.set(req, malformed.spell)
-				before, err := markedAlerts(repo, marker)
-				if err != nil || len(before) != 0 {
-					t.Fatalf("before CreateAlert, the threshold %s marks (%v, %v), want no row", marker, before, err)
-				}
-				deleteMarkedAlertsAtCleanup(t, repo, marker)
 
 				created, err := srv.CreateAlert(ctx, req)
 
 				if created != nil {
 					deleteAlertAtCleanup(t, repo, created.Id)
 				}
-				after, listErr := markedAlerts(repo, marker)
-				if status.Code(err) != codes.InvalidArgument || listErr != nil || len(after) != 0 {
-					t.Errorf("CreateAlert(%v) = (%v, %v) with the rows (%v, %v) carrying its threshold, want InvalidArgument and no row",
-						req, created, err, after, listErr)
+				stored, listErr := repo.List(ctx, &pb.ListAlertsRequest{AccountId: account.Id})
+				if status.Code(err) != codes.InvalidArgument || listErr != nil || len(stored) != 0 {
+					t.Errorf("CreateAlert(%v) = (%v, %v) with the rows (%v, %v) on its account, want InvalidArgument and no row",
+						req, created, err, stored, listErr)
 				}
 			})
 		}

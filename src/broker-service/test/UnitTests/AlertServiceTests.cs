@@ -40,6 +40,23 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         );
         private static readonly DateTimeOffset TriggerTime = CreatedTime.AddHours(1);
 
+        // The service's audit and listing templates, as the log state carries them.
+        private const string EnabledChangedTemplate =
+            "Alert [{alertId}] of account [{accountId}] enabled [{enabled}] "
+            + "revision [{armingRevision}]";
+        private const string DeletedTemplate = "Alert [{alertId}] of account [{accountId}] deleted";
+        private const string AcknowledgeAcceptedTemplate =
+            "Alert [{alertId}] of account [{accountId}] acknowledgement request accepted";
+        private const string AlertsListedTemplate =
+            "Listed [{count}] alerts for account [{accountId}]";
+        private const string NotificationsListedTemplate =
+            "Listed [{count}] notifications for account [{accountId}]";
+
+        // Values of triggers the store records while a call is in flight, distinct from every
+        // fixture trigger value.
+        private const decimal LaterTriggerValue = 14.75m;
+        private const decimal HandoffTriggerValue = 10.25m;
+
         private static readonly Alert ArmedAlert = new(
             Id: new Guid("e1000000-0000-4000-8000-000000000001"),
             AccountId: AccountId,
@@ -411,15 +428,28 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Empty(_logger!.Entries);
         }
 
+        // The update's reply is the snapshot of that update. The wrapper hands it back only after
+        // a later write has landed in the store, so the stored row, which a second read returns,
+        // differs from the reply in its revision and trigger data; the DTO and the audit line
+        // must still be the reply's. The strict wrapper answers only the update and a read by id,
+        // each through the store, so any other alert repository call fails the row.
         [Theory]
         [InlineData(UpdateCase.EnableTriggered)]
         [InlineData(UpdateCase.DisableTriggered)]
         [InlineData(UpdateCase.MissingEnabled)]
         public async Task UpdateEnabled_Value_ShouldApplyRule(UpdateCase updateCase)
         {
-            // Arrange: a null expectation means the request is rejected and the row is untouched.
-            (bool? Enabled, Alert? Expected) testCase = updateCase switch
+            // Arrange: a null expectation means the request is rejected, with no alert call, and
+            // the row is untouched.
+            Guid id = TriggeredAlert.Id;
+            (
+                bool? Enabled,
+                Alert? Expected,
+                Func<FakeAlertRepository, Task> LaterWrite,
+                (Alert? Row, bool StampedByStore) Stored
+            ) testCase = updateCase switch
             {
+                // Another PATCH re-arms at revision 3, and the evaluator triggers that arming.
                 UpdateCase.EnableTriggered => (
                     true,
                     TriggeredAlert with
@@ -429,25 +459,125 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         TriggeredAt = null,
                         TriggerValue = null,
                         Acknowledged = false,
-                    }
+                    },
+                    async store =>
+                    {
+                        _ = await store.UpdateEnabledAsync(id, true);
+                        _ = await store.TriggerAsync(id, 3, LaterTriggerValue);
+                    },
+                    (
+                        TriggeredAlert with
+                        {
+                            Enabled = true,
+                            ArmingRevision = 3,
+                            TriggeredAt = null,
+                            TriggerValue = LaterTriggerValue,
+                            Acknowledged = false,
+                        },
+                        true
+                    )
                 ),
-                UpdateCase.DisableTriggered => (false, TriggeredAlert with { Enabled = false }),
-                UpdateCase.MissingEnabled => (null, null),
+                // Another PATCH re-arms at revision 2 and clears the trigger data the reply kept.
+                UpdateCase.DisableTriggered => (
+                    false,
+                    TriggeredAlert with
+                    {
+                        Enabled = false,
+                    },
+                    async store =>
+                    {
+                        _ = await store.UpdateEnabledAsync(id, true);
+                    },
+                    (
+                        TriggeredAlert with
+                        {
+                            Enabled = true,
+                            ArmingRevision = 2,
+                            TriggeredAt = null,
+                            TriggerValue = null,
+                            Acknowledged = false,
+                        },
+                        false
+                    )
+                ),
+                UpdateCase.MissingEnabled => (
+                    null,
+                    null,
+                    _ => Task.CompletedTask,
+                    (TriggeredAlert, false)
+                ),
                 _ => throw new ArgumentOutOfRangeException(nameof(updateCase), updateCase, null),
             };
-            AlertService service = BuildFixtureService([TriggeredAlert]);
+            AlertService service = BuildFixtureService(
+                [TriggeredAlert],
+                store =>
+                {
+                    Mock<IAlertRepository> wrapper = new(MockBehavior.Strict);
+                    wrapper
+                        .Setup(repository =>
+                            repository.UpdateEnabledAsync(
+                                id,
+                                It.IsAny<bool>(),
+                                It.IsAny<CancellationToken>()
+                            )
+                        )
+                        .Returns(
+                            async (Guid alertId, bool enabled, CancellationToken token) =>
+                            {
+                                Alert? reply = await store.UpdateEnabledAsync(
+                                    alertId,
+                                    enabled,
+                                    token
+                                );
+                                await testCase.LaterWrite(store);
+                                return reply;
+                            }
+                        );
+                    wrapper
+                        .Setup(repository =>
+                            repository.GetAlertAsync(id, It.IsAny<CancellationToken>())
+                        )
+                        .Returns(
+                            (Guid alertId, CancellationToken token) =>
+                                store.GetAlertAsync(alertId, token)
+                        );
+                    return wrapper.Object;
+                }
+            );
             UpdateAlertDTO request = new() { Enabled = testCase.Enabled };
-            Func<Task<AlertDTO>> act = () => service.UpdateEnabledAsync(TriggeredAlert.Id, request);
+            Func<Task<AlertDTO>> act = () => service.UpdateEnabledAsync(id, request);
 
-            // Act & Assert
+            // Act & Assert: the rejection leaves the row, every alert call and the log untouched.
             if (testCase.Expected is null)
             {
-                await Assert.ThrowsAsync<InvalidAlertException>(act);
-                Assert.Equal(TriggeredAlert, _alertRepository!.Get(TriggeredAlert.Id));
+                Exception? rejection = await Record.ExceptionAsync(act);
+                Assert.Equal(
+                    (typeof(InvalidAlertException), testCase.Stored, 0, 0),
+                    (rejection?.GetType(), Stored(id), TotalAlertCalls(), _logger!.Entries.Count)
+                );
                 return;
             }
-            AssertDtoRepresents(testCase.Expected, await act());
-            Assert.Equal(testCase.Expected, _alertRepository!.Get(TriggeredAlert.Id));
+
+            // Act
+            AlertDTO updated = await act();
+
+            // Assert: the DTO and the one entry logged at any level, the audit line, carry the
+            // reply; the store holds the later write, which a second read would have returned.
+            Assert.Equal(
+                (
+                    DtoView(testCase.Expected),
+                    LogLine(
+                        LogLevel.Information,
+                        EnabledChangedTemplate,
+                        ("alertId", id),
+                        ("accountId", AccountId),
+                        ("enabled", testCase.Expected.Enabled),
+                        ("armingRevision", testCase.Expected.ArmingRevision)
+                    ),
+                    testCase.Stored
+                ),
+                (DtoView(updated), Logged(), Stored(id))
+            );
         }
 
         [Theory]
@@ -490,9 +620,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 _ => throw new ArgumentOutOfRangeException(nameof(missCase), missCase, null),
             };
 
-            // Act & Assert: the miss is a 404, and no audit line claims a completed write.
+            // Act & Assert: the miss is a 404, and no entry at any level claims a completed write.
             await Assert.ThrowsAsync<AlertNotFoundException>(act);
-            Assert.Empty(_logger!.Sink.ByLevel(LogLevel.Information));
+            Assert.Empty(_logger!.Entries);
         }
 
         // The write paths of DeleteAlertAsync and AcknowledgeAlertAsync when the alert exists.
@@ -504,15 +634,16 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Arrange: a null expectation means the row is gone afterwards.
             Guid id = UnacknowledgedNotification.Id;
             AlertService service = BuildFixtureService([UnacknowledgedNotification]);
-            (Func<Task> Act, Alert? Expected) testCase = foundCase switch
+            (Func<Task> Act, Alert? Expected, string Template) testCase = foundCase switch
             {
-                FoundCase.Delete => (() => service.DeleteAlertAsync(id), null),
+                FoundCase.Delete => (() => service.DeleteAlertAsync(id), null, DeletedTemplate),
                 FoundCase.AcknowledgeTriggered => (
                     () => service.AcknowledgeAlertAsync(id),
                     UnacknowledgedNotification with
                     {
                         Acknowledged = true,
-                    }
+                    },
+                    AcknowledgeAcceptedTemplate
                 ),
                 _ => throw new ArgumentOutOfRangeException(nameof(foundCase), foundCase, null),
             };
@@ -520,8 +651,178 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             await testCase.Act();
 
-            // Assert
-            Assert.Equal(testCase.Expected, _alertRepository!.Get(id));
+            // Assert: the write applied, and the one entry logged at any level is the audit line
+            // naming the alert and its account.
+            Assert.Equal(
+                (
+                    testCase.Expected,
+                    LogLine(
+                        LogLevel.Information,
+                        testCase.Template,
+                        ("alertId", id),
+                        ("accountId", AccountId)
+                    )
+                ),
+                (_alertRepository!.Get(id), Logged())
+            );
+        }
+
+        public enum HeldWriteCase
+        {
+            UpdateEnabled,
+            Delete,
+        }
+
+        // The write's reply is held until the test releases it, so the service is seen while its
+        // db-adapter call is still in flight: pending, with no entry logged at any level. Released
+        // with the store's own answer, the row changes and the one entry logged is the audit
+        // line; faulted with a DbException as the real repository reports one, that very
+        // exception reaches the caller, the row is unchanged and nothing is logged. The strict
+        // wrapper answers only the calls the operation makes, the delete's lookup through the
+        // store and the write itself. Misses and cancelled writes have their own tests.
+        [Theory]
+        [InlineData(HeldWriteCase.UpdateEnabled, true)]
+        [InlineData(HeldWriteCase.UpdateEnabled, false)]
+        [InlineData(HeldWriteCase.Delete, true)]
+        [InlineData(HeldWriteCase.Delete, false)]
+        public async Task AlertWrite_ReplyHeld_ShouldAuditOnlyAfterSuccess(
+            HeldWriteCase writeCase,
+            bool succeeds
+        )
+        {
+            // Arrange: a triggered, unacknowledged row, which either write would change. Every
+            // source runs its continuations asynchronously, so the test never resumes inside the
+            // service's write call, nor the service inside the test's release.
+            Guid id = UnacknowledgedNotification.Id;
+            TaskCompletionSource received = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<Alert?> updateReply = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            TaskCompletionSource<bool> deleteReply = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            (
+                Action<Mock<IAlertRepository>, FakeAlertRepository> Answer,
+                Func<AlertService, Task> Act,
+                Func<FakeAlertRepository, Task> Succeed,
+                Action<Exception> Fail,
+                string Operation,
+                Alert? Written,
+                string Audit
+            ) testCase = writeCase switch
+            {
+                // Enabling re-arms the triggered row at the next revision.
+                HeldWriteCase.UpdateEnabled => (
+                    (wrapper, _) =>
+                        wrapper
+                            .Setup(repository =>
+                                repository.UpdateEnabledAsync(
+                                    id,
+                                    true,
+                                    It.IsAny<CancellationToken>()
+                                )
+                            )
+                            .Returns(() =>
+                            {
+                                received.TrySetResult();
+                                return updateReply.Task;
+                            }),
+                    service =>
+                        service.UpdateEnabledAsync(id, new UpdateAlertDTO { Enabled = true }),
+                    async store => updateReply.SetResult(await store.UpdateEnabledAsync(id, true)),
+                    failure => updateReply.SetException(failure),
+                    nameof(IAlertRepository.UpdateEnabledAsync),
+                    UnacknowledgedNotification with
+                    {
+                        ArmingRevision = 3,
+                        TriggeredAt = null,
+                        TriggerValue = null,
+                    },
+                    LogLine(
+                        LogLevel.Information,
+                        EnabledChangedTemplate,
+                        ("alertId", id),
+                        ("accountId", AccountId),
+                        ("enabled", true),
+                        ("armingRevision", 3)
+                    )
+                ),
+                // The delete follows a lookup that finds the row.
+                HeldWriteCase.Delete => (
+                    (wrapper, store) =>
+                    {
+                        wrapper
+                            .Setup(repository =>
+                                repository.GetAlertAsync(id, It.IsAny<CancellationToken>())
+                            )
+                            .Returns(
+                                (Guid alertId, CancellationToken token) =>
+                                    store.GetAlertAsync(alertId, token)
+                            );
+                        wrapper
+                            .Setup(repository =>
+                                repository.DeleteAsync(id, It.IsAny<CancellationToken>())
+                            )
+                            .Returns(() =>
+                            {
+                                received.TrySetResult();
+                                return deleteReply.Task;
+                            });
+                    },
+                    service => service.DeleteAlertAsync(id),
+                    async store => deleteReply.SetResult(await store.DeleteAsync(id)),
+                    failure => deleteReply.SetException(failure),
+                    nameof(IAlertRepository.DeleteAsync),
+                    null,
+                    LogLine(
+                        LogLevel.Information,
+                        DeletedTemplate,
+                        ("alertId", id),
+                        ("accountId", AccountId)
+                    )
+                ),
+                _ => throw new ArgumentOutOfRangeException(nameof(writeCase), writeCase, null),
+            };
+            AlertService service = BuildFixtureService(
+                [UnacknowledgedNotification],
+                store =>
+                {
+                    Mock<IAlertRepository> wrapper = new(MockBehavior.Strict);
+                    testCase.Answer(wrapper, store);
+                    return wrapper.Object;
+                }
+            );
+            DbException failure = new(
+                $"Db Adapter call error in \"{testCase.Operation}\" method: unavailable",
+                new RpcException(new Status(StatusCode.Unavailable, "unavailable"))
+            );
+
+            // Act: the call is observed once its write has been received and is still held, then
+            // the reply is released and the call awaited, each wait bounded.
+            Task call = testCase.Act(service);
+            await received.Task.WaitAsync(WaitBound);
+            (bool Pending, string Entries) whileHeld = (!call.IsCompleted, Logged());
+            if (succeeds)
+            {
+                await testCase.Succeed(_alertRepository!);
+            }
+            else
+            {
+                testCase.Fail(failure);
+            }
+            Exception? error = await Record.ExceptionAsync(() => call.WaitAsync(WaitBound));
+
+            // Assert: pending and silent while held; then the outcome, every entry logged at any
+            // level and the stored row.
+            Assert.Equal(
+                (
+                    (true, ""),
+                    succeeds ? null : (Exception?)failure,
+                    succeeds ? testCase.Audit : "",
+                    succeeds ? testCase.Written : UnacknowledgedNotification
+                ),
+                (whileHeld, error, Logged(), _alertRepository!.Get(id))
+            );
         }
 
         public enum TokenCase
@@ -610,7 +911,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 method => Assert.Equal(0, _alertRepository.CallCount(method))
             );
             Assert.Equal(UnacknowledgedNotification, Assert.Single(_alertRepository.All()));
-            Assert.Empty(_logger!.Sink.ByLevel(LogLevel.Information));
+            Assert.Empty(_logger!.Entries);
         }
 
         [Fact]
@@ -622,8 +923,87 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             await service.AcknowledgeAlertAsync(ArmedAlert.Id);
 
-            // Assert: no notification is acknowledged in advance of a future trigger.
-            Assert.Equal(ArmedAlert, _alertRepository!.Get(ArmedAlert.Id));
+            // Assert: no notification is acknowledged in advance of a future trigger, and the
+            // acknowledgement still reaches db-adapter, exactly once: only db-adapter's write sees
+            // whether the arming has triggered by then, so the broker never skips it on its read.
+            Assert.Equal(
+                (ArmedAlert, 1),
+                (
+                    _alertRepository!.Get(ArmedAlert.Id),
+                    _alertRepository.CallCount(FakeAlertRepositoryMethod.Acknowledge)
+                )
+            );
+        }
+
+        // The arming triggers after the service's lookup read it untriggered and before that
+        // stale snapshot reaches the service. The acknowledgement must still reach db-adapter and
+        // acknowledge the notification the arming now has, as an acknowledgement decided from the
+        // lookup would not. The strict wrapper answers only the lookup and the acknowledgement,
+        // each through the store, so any other alert repository call fails the test.
+        [Fact]
+        public async Task Acknowledge_TriggeredAfterLookup_ShouldAcknowledgeCurrentArming()
+        {
+            // Arrange
+            Guid id = ArmedAlert.Id;
+            AlertService service = BuildFixtureService(
+                [ArmedAlert],
+                store =>
+                {
+                    Mock<IAlertRepository> wrapper = new(MockBehavior.Strict);
+                    wrapper
+                        .Setup(repository =>
+                            repository.GetAlertAsync(id, It.IsAny<CancellationToken>())
+                        )
+                        .Returns(
+                            async (Guid alertId, CancellationToken token) =>
+                            {
+                                Alert? lookedUp = await store.GetAlertAsync(alertId, token);
+                                _ = await store.TriggerAsync(
+                                    alertId,
+                                    lookedUp!.ArmingRevision,
+                                    HandoffTriggerValue,
+                                    token
+                                );
+                                return lookedUp;
+                            }
+                        );
+                    wrapper
+                        .Setup(repository =>
+                            repository.AcknowledgeAsync(id, It.IsAny<CancellationToken>())
+                        )
+                        .Returns(
+                            (Guid alertId, CancellationToken token) =>
+                                store.AcknowledgeAsync(alertId, token)
+                        );
+                    return wrapper.Object;
+                }
+            );
+
+            // Act
+            await service.AcknowledgeAlertAsync(id);
+
+            // Assert: the stored row is the arming the evaluator triggered, now acknowledged,
+            // and the one entry logged at any level is the accepted line naming the alert and
+            // its account.
+            Assert.Equal(
+                (
+                    (
+                        ArmedAlert with
+                        {
+                            TriggerValue = HandoffTriggerValue,
+                            Acknowledged = true,
+                        },
+                        true
+                    ),
+                    LogLine(
+                        LogLevel.Information,
+                        AcknowledgeAcceptedTemplate,
+                        ("alertId", id),
+                        ("accountId", AccountId)
+                    )
+                ),
+                (Stored(id), Logged())
+            );
         }
 
         public enum AcknowledgeAuditCase
@@ -707,45 +1087,73 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         OtherAccountNotification,
                     ];
             AlertService service = BuildFixtureService(seeded);
-            (Func<Task<IEnumerable<AlertDTO>>> Act, Guid[]? ExpectedIds) testCase = listCase switch
+            (
+                Func<Task<IEnumerable<AlertDTO>>> Act,
+                Guid[]? ExpectedIds,
+                string ListedTemplate
+            ) testCase = listCase switch
             {
                 ListCase.AlertsOfUnknownAccount => (
                     () => service.GetAlertsAsync(UnknownAccountId),
-                    null
+                    null,
+                    AlertsListedTemplate
                 ),
                 ListCase.NotificationsOfUnknownAccount => (
                     () => service.GetNotificationsAsync(UnknownAccountId, true),
-                    null
+                    null,
+                    NotificationsListedTemplate
                 ),
                 ListCase.AlertsOfAccountWithoutAlerts => (
                     () => service.GetAlertsAsync(AccountId),
-                    []
+                    [],
+                    AlertsListedTemplate
                 ),
                 // Newest created first.
                 ListCase.AlertsOfAccount => (
                     () => service.GetAlertsAsync(AccountId),
-                    [UnacknowledgedNotification.Id, AcknowledgedNotification.Id, ArmedAlert.Id]
+                    [UnacknowledgedNotification.Id, AcknowledgedNotification.Id, ArmedAlert.Id],
+                    AlertsListedTemplate
                 ),
                 // Triggered alerts only, newest trigger first.
                 ListCase.AllNotifications => (
                     () => service.GetNotificationsAsync(AccountId, false),
-                    [AcknowledgedNotification.Id, UnacknowledgedNotification.Id]
+                    [AcknowledgedNotification.Id, UnacknowledgedNotification.Id],
+                    NotificationsListedTemplate
                 ),
                 ListCase.UnacknowledgedNotifications => (
                     () => service.GetNotificationsAsync(AccountId, true),
-                    [UnacknowledgedNotification.Id]
+                    [UnacknowledgedNotification.Id],
+                    NotificationsListedTemplate
                 ),
                 _ => throw new ArgumentOutOfRangeException(nameof(listCase), listCase, null),
             };
 
-            // Act & Assert
+            // Act & Assert: an unknown account is a 404 that lists nothing and logs no entry at
+            // any level.
             if (testCase.ExpectedIds is null)
             {
-                await Assert.ThrowsAsync<BalanceNotFoundException>(testCase.Act);
+                Exception? error = await Record.ExceptionAsync(testCase.Act);
+                Assert.Equal((typeof(BalanceNotFoundException), ""), (error?.GetType(), Logged()));
                 return;
             }
+
+            // Act
             IEnumerable<AlertDTO> results = await testCase.Act();
-            Assert.Equal(testCase.ExpectedIds, results.Select(alert => alert.Id));
+
+            // Assert: the listed ids in contract order, and the one entry logged at any level is
+            // the Debug line that counts exactly those alerts for the account.
+            Assert.Equal(
+                (
+                    string.Join(", ", testCase.ExpectedIds),
+                    LogLine(
+                        LogLevel.Debug,
+                        testCase.ListedTemplate,
+                        ("count", testCase.ExpectedIds.Length),
+                        ("accountId", AccountId)
+                    )
+                ),
+                (string.Join(", ", results.Select(alert => alert.Id)), Logged())
+            );
         }
 
         [Fact]
@@ -1121,44 +1529,113 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         // alert it must represent. Enum member names are the exact wire names.
         private static void AssertDtoRepresents(Alert expected, AlertDTO actual)
         {
-            Assert.Equal(
-                new
-                {
-                    expected.Id,
-                    expected.AccountId,
-                    expected.InstrumentId,
-                    Type = expected.Type.ToString(),
-                    Direction = expected.Direction.ToString(),
-                    expected.Threshold,
-                    expected.Enabled,
-                    expected.ArmingRevision,
-                    expected.TriggeredAt,
-                    expected.TriggerValue,
-                    expected.Acknowledged,
-                    expected.CreatedAt,
-                },
-                new
-                {
-                    actual.Id,
-                    actual.AccountId,
-                    actual.InstrumentId,
-                    actual.Type,
-                    actual.Direction,
-                    actual.Threshold,
-                    actual.Enabled,
-                    actual.ArmingRevision,
-                    actual.TriggeredAt,
-                    actual.TriggerValue,
-                    actual.Acknowledged,
-                    actual.CreatedAt,
-                }
+            Assert.Equal(DtoView(expected), DtoView(actual));
+        }
+
+        // The fields an AlertDTO carries, for the alert it must represent, as one value whose
+        // anonymous type is the one the DTO overload below builds, so the two compare by value.
+        private static object DtoView(Alert alert)
+        {
+            return new
+            {
+                alert.Id,
+                alert.AccountId,
+                alert.InstrumentId,
+                Type = alert.Type.ToString(),
+                Direction = alert.Direction.ToString(),
+                alert.Threshold,
+                alert.Enabled,
+                alert.ArmingRevision,
+                alert.TriggeredAt,
+                alert.TriggerValue,
+                alert.Acknowledged,
+                alert.CreatedAt,
+            };
+        }
+
+        private static object DtoView(AlertDTO dto)
+        {
+            return new
+            {
+                dto.Id,
+                dto.AccountId,
+                dto.InstrumentId,
+                dto.Type,
+                dto.Direction,
+                dto.Threshold,
+                dto.Enabled,
+                dto.ArmingRevision,
+                dto.TriggeredAt,
+                dto.TriggerValue,
+                dto.Acknowledged,
+                dto.CreatedAt,
+            };
+        }
+
+        // The stored row with any trigger stamp the store's clock wrote during the test set aside,
+        // and whether there is one. Fixture times all precede FakeAlertRepository.BaseTime, and
+        // the store stamps every trigger after it, so a later trigger is told from fixture data.
+        private (Alert? Row, bool StampedByStore) Stored(Guid id)
+        {
+            Alert? row = _alertRepository!.Get(id);
+            bool stamped = row?.TriggeredAt > FakeAlertRepository.BaseTime;
+            return (stamped ? row! with { TriggeredAt = null } : row, stamped);
+        }
+
+        // Every entry the service's logger recorded, at any level, one per line, each as LogLine
+        // renders it, so one comparison fixes their count, levels, templates, exact key sets and
+        // values, and a copy of a line at another level does not pass.
+        private string Logged()
+        {
+            return string.Join(
+                Environment.NewLine,
+                _logger!.Entries.Select(entry => Render(entry.Level, entry.State))
             );
+        }
+
+        // The entry a call with this template and these named fields records: its state lists
+        // the fields in template order, then {OriginalFormat}.
+        private static string LogLine(
+            LogLevel level,
+            string template,
+            params (string Name, object Value)[] fields
+        )
+        {
+            return Render(
+                level,
+                fields
+                    .Select(field => new KeyValuePair<string, object?>(field.Name, field.Value))
+                    .Append(new KeyValuePair<string, object?>("{OriginalFormat}", template))
+            );
+        }
+
+        // The level, then each state pair in order with the runtime type of its value, so a value
+        // of another type with the same text does not pass.
+        private static string Render(
+            LogLevel level,
+            IEnumerable<KeyValuePair<string, object?>> state
+        )
+        {
+            return $"{level}: "
+                + string.Join(
+                    ", ",
+                    state.Select(pair =>
+                        FormattableString.Invariant(
+                            $"{pair.Key}={pair.Value} ({pair.Value?.GetType().Name})"
+                        )
+                    )
+                );
         }
 
         // The known account with a balance; three known instruments, of which the account holds
         // one with a positive quantity and one at quantity 0. The unheld instrument is held only
         // by another account, so a holding check that ignored the account would accept it.
-        private AlertService BuildFixtureService(Alert[] seeded)
+        // A given wrap builds the alert repository the service calls over the backing store,
+        // which _alertRepository keeps for seeding and inspection.
+        private AlertService BuildFixtureService(
+            Alert[] seeded,
+            Func<FakeAlertRepository, IAlertRepository>? wrap = null
+        )
         {
             return BuildService(
                 [new Balance(AccountId, 1000)],
@@ -1184,7 +1661,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     new OwnedInstrument(AccountId, ZeroQuantityInstrumentId, 0, CreatedTime),
                     new OwnedInstrument(OtherAccountId, UnheldInstrumentId, 7, CreatedTime),
                 ],
-                seeded
+                seeded,
+                wrap
             );
         }
 
@@ -1192,7 +1670,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Balance[] balances,
             Instrument[] instruments,
             OwnedInstrument[] owned,
-            Alert[] seeded
+            Alert[] seeded,
+            Func<FakeAlertRepository, IAlertRepository>? wrap = null
         )
         {
             _balanceRepository = new FakeBalanceRepository([.. balances], []);
@@ -1204,7 +1683,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             }
             _logger = new RecordingLogger<AlertService>();
             return new AlertService(
-                _alertRepository,
+                wrap is null ? _alertRepository : wrap(_alertRepository),
                 _balanceRepository,
                 _instrumentRepository,
                 TimeProvider.System,

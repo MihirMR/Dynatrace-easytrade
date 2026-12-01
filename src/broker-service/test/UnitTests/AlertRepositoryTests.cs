@@ -356,9 +356,15 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Act
             cts.Cancel();
+            DbException exception = await Assert.ThrowsAsync<DbException>(
+                () => listing.WaitAsync(TestBound)
+            );
 
-            // Assert: only the caller's token can end a held call before its deadline.
-            await Assert.ThrowsAsync<DbException>(() => listing.WaitAsync(TestBound));
+            // Assert: only the caller's token can end a held call before its deadline; the
+            // client reports it as Cancelled, and the handler shows it once it has unwound.
+            RpcException rpcException = Assert.IsType<RpcException>(exception.InnerException);
+            Assert.Equal(StatusCode.Cancelled, rpcException.StatusCode);
+            await handler.CallEnded.WaitAsync(TestBound);
             Assert.True(handler.ObservedCancellation);
         }
 
@@ -381,9 +387,15 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Act
             cts.Cancel();
+            DbException exception = await Assert.ThrowsAsync<DbException>(
+                () => triggering.WaitAsync(TestBound)
+            );
 
-            // Assert: only the caller's token can end a held call before its deadline.
-            await Assert.ThrowsAsync<DbException>(() => triggering.WaitAsync(TestBound));
+            // Assert: only the caller's token can end a held call before its deadline; the
+            // client reports it as Cancelled, and the handler shows it once it has unwound.
+            RpcException rpcException = Assert.IsType<RpcException>(exception.InnerException);
+            Assert.Equal(StatusCode.Cancelled, rpcException.StatusCode);
+            await handler.CallEnded.WaitAsync(TestBound);
             Assert.True(handler.ObservedCancellation);
         }
 
@@ -408,14 +420,79 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Act
             request.Cancel();
+            DbException exception = await Assert.ThrowsAsync<DbException>(
+                () => calling.WaitAsync(TestBound)
+            );
 
-            // Assert: the caller's token ends the held call as a failed call, never as a miss,
-            // and the call was bounded by its deadline while it was held.
-            await Assert.ThrowsAsync<DbException>(() => calling.WaitAsync(TestBound));
+            // Assert: the caller's token ends the held call as a failed call wrapping the
+            // client's Cancelled status, never as a miss; the handler shows the cancellation once
+            // it has unwound, and the call was bounded by its deadline while it was held.
+            RpcException rpcException = Assert.IsType<RpcException>(exception.InnerException);
+            Assert.Equal(StatusCode.Cancelled, rpcException.StatusCode);
+            await handler.CallEnded.WaitAsync(TestBound);
             Assert.True(handler.ObservedCancellation);
             TimeSpan? timeout = Assert.Single(handler.RequestTimeouts);
             Assert.NotNull(timeout);
             Assert.InRange(timeout.Value, TimeSpan.FromTicks(1), AlertRepository.CallTimeout);
+        }
+
+        // The token cases above read ObservedCancellation only once the fake's CallEnded signal
+        // has completed; these two pin its generation rule: a call completes its own
+        // generation's signal, Clear() resets a completed one, and a call forgotten by Clear()
+        // leaves the kept signal to the fresh call.
+        [Fact]
+        public async Task CallEnded_CallAnsweredThenClear_ShouldCompleteThenReset()
+        {
+            // Arrange
+            GrpcStatusHandler handler = new();
+            handler.ReplyWithMessage(SuccessReply(RepositoryCall.Get));
+            using FixedChannelDbAdapterConnector connector = new(handler);
+            AlertRepository repository = new(connector);
+
+            // Act: the client needs the reply of the handler's task, which completes only after
+            // the handler's own finally has run.
+            await repository.GetAlertAsync(FixedAlertId).WaitAsync(TestBound);
+            bool endedByAnswer = handler.CallEnded.IsCompletedSuccessfully;
+            handler.Clear();
+
+            // Assert: the answered call completed its generation's signal, and Clear() started
+            // a fresh one that no call has completed.
+            Assert.True(endedByAnswer);
+            Assert.False(handler.CallEnded.IsCompleted);
+        }
+
+        [Fact]
+        public async Task CallEnded_CallForgottenByClear_ShouldCompleteOnlyForFreshCall()
+        {
+            // Arrange: calls sent straight to the handler, so a send ends only once the handler
+            // itself has unwound.
+            const string GetAlertUri = "http://localhost" + AlertServicePath + "GetAlert";
+            using GrpcStatusHandler handler = new();
+            handler.Hold();
+            using HttpMessageInvoker invoker = new(handler, disposeHandler: false);
+            using HttpRequestMessage forgotten = new(HttpMethod.Post, GetAlertUri);
+            using CancellationTokenSource cts = new();
+            Task<HttpResponseMessage> sending = invoker.SendAsync(forgotten, cts.Token);
+            await handler.CallReceived.WaitAsync(TestBound);
+            // Taken before Clear(), which keeps this pending signal for the next generation.
+            Task ended = handler.CallEnded;
+            handler.Clear();
+
+            // Act
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => sending.WaitAsync(TestBound)
+            );
+            bool endedByForgotten = ended.IsCompleted;
+            handler.ReplyWithStatus(StatusCode.NotFound);
+            using HttpRequestMessage fresh = new(HttpMethod.Post, GetAlertUri);
+            using HttpResponseMessage response = await invoker
+                .SendAsync(fresh, CancellationToken.None)
+                .WaitAsync(TestBound);
+
+            // Assert: the forgotten call left the kept signal pending; the fresh call ended it.
+            Assert.False(endedByForgotten);
+            Assert.True(ended.IsCompletedSuccessfully);
         }
 
         [Fact]
@@ -531,9 +608,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Same(own, error);
         }
 
-        // The bound gives up the wait, not the call: when the call fails after the budget has
-        // passed, its failure is observed, so it never reaches
-        // TaskScheduler.UnobservedTaskException.
+        // The bound gives up the wait, not the call: it ends with its own expiry, and when the
+        // call fails after the budget has passed, that failure is observed, so it never reaches
+        // TaskScheduler.UnobservedTaskException. A control proves the silence means something:
+        // an orphan task faulted with its own marker, the shape of an abandoned call nobody
+        // observes. Both faulted tasks are unreachable before the first collection, so the pass
+        // that reports the control would report an unobserved abandoned call too.
         [Theory]
         [InlineData(BoundedMethod.BoundExistingRead)]
         [InlineData(BoundedMethod.WithinCallTimeout)]
@@ -542,33 +622,71 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         )
         {
             // Arrange
+            // One pass, a full blocking collection and a wait for the finalizers it queued, is
+            // expected to report the control; the spare passes only bound the wait for it.
+            const int MaxCollectionPasses = 3;
+            const string ExpiryMessage =
+                $"Db Adapter call error in \"{BoundedOperation}\" method: no reply within 10 s";
             InvalidOperationException marker = new($"abandoned-{Guid.NewGuid():N}");
-            bool reported = false;
+            InvalidOperationException control = new($"control-{Guid.NewGuid():N}");
+            bool markerReported = false;
+            bool controlReported = false;
+            // Raised on the finalizer thread, so the flags are written and read as volatile.
             EventHandler<UnobservedTaskExceptionEventArgs> handler = (_, args) =>
             {
                 if (args.Exception.InnerExceptions.Contains(marker))
                 {
-                    reported = true;
+                    Volatile.Write(ref markerReported, true);
+                }
+                if (args.Exception.InnerExceptions.Contains(control))
+                {
+                    Volatile.Write(ref controlReported, true);
                 }
             };
             TaskScheduler.UnobservedTaskException += handler;
 
-            // Act: on the thread pool no context holds the bound's continuation, and once the
-            // helper returns nothing references the faulted call, so a collection finalizes it.
+            // Act: on the thread pool no context holds the bound's continuation. Once each helper
+            // returns, nothing references the task it faulted, so a collection finalizes both.
+            Exception expiry;
             try
             {
-                await Task.Run(() => AbandonThenFault(method, marker));
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
+                expiry = await Task.Run(() => AbandonThenFault(method, marker));
+                FaultUnobserved(control);
+                for (
+                    int pass = 0;
+                    (pass < MaxCollectionPasses) && !Volatile.Read(ref controlReported);
+                    pass++
+                )
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                }
             }
             finally
             {
                 TaskScheduler.UnobservedTaskException -= handler;
             }
 
-            // Assert
-            Assert.False(reported);
+            // Assert: the bound's own expiry, exactly, which the marker's type never matches.
+            if (method == BoundedMethod.BoundExistingRead)
+            {
+                DbException wrapped = Assert.IsType<DbException>(expiry);
+                Assert.Equal(ExpiryMessage, wrapped.Message);
+                Assert.IsType<TimeoutException>(wrapped.InnerException);
+            }
+            else
+            {
+                Assert.IsType<TimeoutException>(expiry);
+            }
+            Assert.True(
+                Volatile.Read(ref controlReported),
+                "The control's unobserved fault was never reported, so collection or event "
+                    + "delivery failed and the abandoned call's silence proves nothing."
+            );
+            Assert.False(
+                Volatile.Read(ref markerReported),
+                "The abandoned call's fault reached TaskScheduler.UnobservedTaskException."
+            );
         }
 
         [Theory]
@@ -866,8 +984,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         // Not inlined, so none of its locals outlives it: the faulted call is then unreachable.
+        // Returns the exception the bound ended with, which references neither the call nor the
+        // bound, so returning it keeps nothing alive.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void AbandonThenFault(BoundedMethod method, Exception marker)
+        private static Exception AbandonThenFault(BoundedMethod method, Exception marker)
         {
             ManualTimeProvider time = new();
             TaskCompletionSource<int> call = new();
@@ -875,16 +995,28 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             time.Advance(AlertRepository.CallTimeout);
             try
             {
-                if (!bounded.Wait(TestBound))
-                {
-                    throw new InvalidOperationException("The bound did not end at the budget.");
-                }
+                bool ended = bounded.Wait(TestBound);
+                throw new InvalidOperationException(
+                    ended
+                        ? "The bound returned a result while the call was still pending."
+                        : "The bound did not end at the budget."
+                );
             }
-            catch (AggregateException)
+            catch (AggregateException failure)
             {
-                // The bound's own failure; the call is still pending.
+                // The bound's own failure; the call is still pending until the marker faults it.
+                call.SetException(marker);
+                return Assert.Single(failure.InnerExceptions);
             }
-            call.SetException(marker);
+        }
+
+        // Not inlined, for the same reason: the orphan it faults, like an abandoned call nobody
+        // observes, is unreachable once it returns.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void FaultUnobserved(Exception control)
+        {
+            TaskCompletionSource<int> orphan = new();
+            orphan.SetException(control);
         }
 
         private static Task<int> Bound(BoundedMethod method, Task<int> call, TimeProvider time)

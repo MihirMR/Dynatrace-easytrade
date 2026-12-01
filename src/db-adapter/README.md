@@ -158,18 +158,26 @@ skip. They reuse the `DB_TYPE` and `DB_URL` settings from [Config](#config), so 
 environment variable is involved. Pass `-args -integration` only to `./repository/sql/`, because
 the other packages do not define the flag.
 
-The `TestAlertRepository_*` cases create their alerts on the seeded owner account
+Most `TestAlertRepository_*` cases create their alerts on the seeded owner account
 `a0000000-0000-4000-8000-000000000000` and first instrument `c0000000-0000-4000-8000-000000000001`,
 which have the same ids on both dialects. `TestAlertRepository_listFilters_apply` also creates one
-on the seeded account `james_norton`, whose id it looks up by username. Each case deletes the
-alerts it created, by their ids, when it ends. Its list assertions look for its own alerts by id
-and otherwise only check that rows the request must exclude or must not store are absent: another
-account's, ones naming an unknown account or instrument, or, after a create the adapter must
-refuse, ones carrying the case's own random threshold. Other rows in the table therefore do not
-change the outcome, except that such a case stops before its call if a row already carries its
-threshold. Keep `portfolio-insights-enabled` off while they run, with every evaluation cycle that
-started while it was on finished, or let no broker-service use that database, so that no broker
-evaluates their alerts.
+on the seeded account `james_norton`, whose id it looks up by username. Two cases create
+disposable accounts of their own through the account repository, on the seeded Starter package,
+whose `Origin`, `Username` and `Email` start with `alert-repository-test-<uuid>`, unique to each
+account. In `TestAlertRepository_serverMalformedUUID_invalidArgumentRowUnchanged`, each
+malformed-id `CreateAlert` case sends the id of its own account, so any row a refused create
+stored would be on that account. `TestAlertRepository_accountPurged_alertsDeletedByCascade`
+purges one such account through `AccountService`'s `DeleteAccountsOlderThan`, the call the hourly
+`AGGREGATOR` purge makes, to prove the `ON DELETE CASCADE` of `FK_Alerts_Accounts` while a second
+account and its alert survive. Each case deletes the alerts it created, by their ids, when it ends.
+A disposable account's cleanup deletes every alert on it by id and then the account by id, so a
+leftover account is found by the `alert-repository-test-` prefix of its `Origin`. A case's list
+assertions find its own alerts by id and otherwise only check that rows the request must exclude
+or must not store are absent: another account's, ones naming an unknown account or instrument, or,
+after a create the adapter must refuse, any alert on the case's own disposable account. Other rows
+in the table therefore do not change the outcome. Keep `portfolio-insights-enabled` off while they
+run, with every evaluation cycle that started while it was on finished, or let no broker-service
+use that database, so that no broker evaluates their alerts.
 
 ## Config
 
