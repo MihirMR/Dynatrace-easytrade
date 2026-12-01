@@ -18,22 +18,28 @@
 #     exactly one readable time row, the propagation of the client's exit status, and a call the
 #     limit cut off;
 #   - sleep advances SECONDS instead of waiting, date prints one fixed time, and od gives the
-#     target check fixed random bytes.
+#     target check fixed random bytes;
+#   - the Windows ACL of earlier runs' state is read from a map, not with whoami.exe and
+#     icacls.exe, except in one case that reads the real one on Windows and one that runs
+#     perf.sh's own path_dacl against a stub cygpath and icacls.exe, to see where it saves the ACL.
 # Covered: the command line, direct execution running main, sourcing that runs nothing, the tool
 # check with a tool missing or its compose plugin probe failing, exact decimals, the nearest-rank
 # percentile, cycle-line parsing, sample eligibility, bounded log polling and the held window
 # read it parses first, the armed-set query on both dialects including client failures, cut-off
 # calls and unexpected answers, the owned-set comparison, re-arming after a rejected sample,
-# alert creation outcomes and the write-ahead record of each create, unknown creates and their
-# reconciliation, the in-flight create of a killed run, http's write-out record and the POST's
-# shield against INT and TERM, the curl policy every request starts with, asking for no redirect,
-# and with it, through the real curl with curl config files or proxy variables set, a request that
-# reaches only its URL's host and a URL of another scheme that is refused unsent, the typed flag
-# and alert replies, the run lock container on the project's Docker engine (its creation, stale
-# reclaim by id, refusal and release), setup's readiness wait against its deadline, setup's Docker
-# reads and stop of loadgen failing or cut off before any change, setup's target check stopping a
-# base URL another stack serves before any change or any earlier run's alert is taken on, the time
-# limit of every request, which no exported variable changes, and every cleanup and exit path, the
+# alert creation outcomes and the write-ahead record of each create, the creation evidence of
+# each owned id, unknown creates and their reconciliation, the adoption of earlier runs' alerts
+# only from copies of state this user alone can change, its owner, modes, links, the directories
+# above it and, on Windows, its ACLs checked, and only of ids their creation evidence shows, the
+# in-flight create of a killed run, http's write-out record and the POST's shield against INT and
+# TERM, the curl policy every request starts with, asking for no redirect, and with it, through
+# the real curl with curl config files or proxy variables set, a request that reaches only its
+# URL's host and a URL of another scheme that is refused unsent, the typed flag and alert replies,
+# the run lock container on the project's Docker engine (its creation, stale reclaim by id,
+# refusal and release), setup's readiness wait against its deadline, setup's Docker reads and stop
+# of loadgen failing or cut off before any change, setup's target check stopping a base URL
+# another stack serves before any change or any earlier run's alert is taken on, the time limit
+# of every request, which no exported variable changes, and every cleanup and exit path, the
 # bounded start of loadgen included. Covered elsewhere: the recording of a created alert by
 # perf-inputs-test.sh; each time-row format read into ARMED_AT and the sample and follow-up
 # selection built on the armed set by perf-cycle-test.sh; the insights p95 measurement by
@@ -71,7 +77,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for test_tool in jq curl sed awk sort comm cut wc tr head tail mv mktemp uname; do
+for test_tool in jq curl sed awk sort comm cut wc tr head tail mv mktemp uname stat ln chmod; do
     if ! command -v "$test_tool" >/dev/null 2>&1; then
         echo "$test_tool is required on PATH." >&2
         exit 2
@@ -86,6 +92,13 @@ PERF_SH="scripts/portfolio-insights/perf.sh"
 TEST_TMP="$(mktemp -d -t perf-test.XXXXXX)"
 trap 'rm -rf "$TEST_TMP"' EXIT
 trap 'exit 130' INT TERM
+# Its physical path, the one perf.sh reads an earlier run's state by once it checked it
+# (trusted_location).
+if ! test_physical="$(cd -P -- "$TEST_TMP" && pwd -P)"; then
+    echo "Could not resolve the temporary directory $TEST_TMP." >&2
+    exit 2
+fi
+TEST_TMP="$test_physical"
 # perf.sh creates its run directory under TMPDIR, so everything it writes stays in TEST_TMP.
 export TMPDIR="$TEST_TMP"
 STUB="$TEST_TMP/stub"
@@ -659,6 +672,77 @@ date() {
     esac
 }
 
+# The checks of earlier runs' state read no real Windows ACL. on_windows answers windows when
+# ACL_SYSTEM is "windows", POSIX when it is "posix", and as the host is otherwise, as perf.sh's
+# own answered once here. windows_user_sid prints ACL_SID, or fails when ACL_SID_FAILS is 1.
+# path_dacl prints the SDDL DACLS maps the path to, a link's own under "link:PATH", by default
+# ACL_PRIVATE, which only this user, SYSTEM and Administrators may change, and fails for "fail".
+# With ACL_REAL at 1 both are perf.sh's own, which read the real ACL with whoami.exe and
+# icacls.exe. Off Windows, cygpath -m, which the ancestor walk runs on Windows, prints an absolute
+# path after C:, as for a path on that drive. fresh_state resets them all.
+eval "real_$(declare -f windows_user_sid)"
+eval "real_$(declare -f path_dacl)"
+HOST_WINDOWS=0
+if on_windows; then
+    HOST_WINDOWS=1
+fi
+ACL_SYSTEM=""
+ACL_SID="S-1-5-21-1000000001-1000000002-1000000003-1001"
+ACL_SID_FAILS=0
+ACL_REAL=0
+ACL_PRIVATE="D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$ACL_SID)"
+# As icacls shows a file, and a directory, under a folder that grants Users modify access.
+ACL_SHARED="D:AI(A;ID;0x1301bf;;;BU)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;FA;;;$ACL_SID)"
+ACL_SHARED_DIR="D:AI(A;OICIID;0x1301bf;;;BU)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIIOID;GA;;;CO)"
+declare -A DACLS=()
+on_windows() {
+    case "$ACL_SYSTEM" in
+        windows) return 0 ;;
+        posix) return 1 ;;
+    esac
+    [[ $HOST_WINDOWS -eq 1 ]]
+}
+windows_user_sid() {
+    if [[ $ACL_REAL -eq 1 ]]; then
+        real_windows_user_sid
+        return
+    fi
+    if [[ $ACL_SID_FAILS -eq 1 ]]; then
+        return 1
+    fi
+    printf '%s\n' "$ACL_SID"
+}
+path_dacl() {
+    local key="$1" sddl
+    if [[ $ACL_REAL -eq 1 ]]; then
+        real_path_dacl "$@"
+        return
+    fi
+    if [[ "${2:-}" == "link" ]]; then
+        key="link:$1"
+    fi
+    sddl="${DACLS[$key]:-$ACL_PRIVATE}"
+    if [[ "$sddl" == "fail" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$sddl"
+}
+if [[ $HOST_WINDOWS -eq 0 ]]; then
+    # shellcheck disable=SC2329 # Invoked by trusted_ancestors.
+    cygpath() {
+        if [[ $# -eq 3 && "$1" == "-m" && "$2" == "--" && "$3" == /* ]]; then
+            printf 'C:%s\n' "$3"
+            return 0
+        fi
+        return 1
+    }
+fi
+
+# win_path PATH: sets REPLY to PATH as the Windows ancestor walk names it (cygpath -m).
+win_path() {
+    REPLY="$(cygpath -m -- "$1")"
+}
+
 # ---------------------------------------------------------------------------------------------
 # Cases and expectations
 
@@ -676,10 +760,15 @@ fresh_state() {
     done
     rm -rf "$RUN_DIR/unknown-creates" "$RUN_DIR/unknown-resolved" "$RUN_DIR/candidates" \
         "$RUN_DIR/recovered" "$RUN_DIR"/adopt.* "$RUN_DIR/precondition-at" \
-        "$RUN_DIR/carried-creates" "$RUN_DIR/carried-resolved" "$RUN_DIR/in-flight-create"
+        "$RUN_DIR/carried-creates" "$RUN_DIR/carried-resolved" "$RUN_DIR/in-flight-create" \
+        "$RUN_DIR/created"
     PRECONDITION_AT=""
     CARRIED_SETTLE_UNTIL=0
-    rm -rf "$STATE_DIR" "$TEST_TMP/earlier"
+    rm -rf "$STATE_DIR" "$TEST_TMP/earlier" "$TEST_TMP/via"
+    ACL_SYSTEM=""
+    ACL_SID_FAILS=0
+    ACL_REAL=0
+    DACLS=()
     LOCK_HELD=0
     LOCK_ID=""
     RUNNING_SERVICES=""
@@ -1684,6 +1773,33 @@ post_token_case() {
         expect_file "[$threshold]" "$STUB/requests" \
             "POST $ALERTS_ENDPOINT {\"accountId\":\"$ACCOUNT_ID\",\"type\":\"TARGET_PRICE\",\"instrumentId\":\"$INSTRUMENT_ID\",\"direction\":\"ABOVE\",\"threshold\":$threshold}"
     done
+}
+
+# A 201 reply that gives an id records it in created, led by created and followed by the fields
+# the alert was created with, as the evidence a later run adopts it by, whatever the rest of the
+# receipt shows; a create whose id is not known records none.
+post_created_case() {
+    local row status body want line
+    printf -v line '%s\tcreated\t%s\tTARGET_PRICE\t%s\tABOVE\t1.5' "$ALERT_ID" "$ACCOUNT_ID" "$INSTRUMENT_ID"
+    while IFS='|' read -r row status body want; do
+        fresh_state
+        SECONDS=42
+        respond 0 "$status" "$body"
+        post_row 1.5
+        if [[ "$want" == "line" ]]; then
+            want="$line"
+        fi
+        slurp "$RUN_DIR/created"
+        expect "$row" "$want" "${REPLY//"$RUN_DIR"/RUN}"
+    done <<EOF
+armed receipt|201|{"id":"$ALERT_ID","enabled":true,"armingRevision":1}|line
+receipt with an upper-case id|201|{"id":"${ALERT_ID^^}","enabled":true,"armingRevision":1}|line
+receipt at revision 2|201|{"id":"$ALERT_ID","enabled":true,"armingRevision":2}|line
+receipt not enabled|201|{"id":"$ALERT_ID","enabled":false,"armingRevision":1}|line
+201 without an id|201|{}|<no file RUN/created>
+status 400|400|{"error":"rejected"}|<no file RUN/created>
+status 503|503|{"error":"unavailable"}|<no file RUN/created>
+EOF
 }
 
 # transport_row ROW CURL_RC MESSAGE: the POST, ending at 42 s, fails with CURL_RC; the create
@@ -2825,6 +2941,37 @@ EOF
         "problems=[] owned=[$b"$'\n'"$a] resolved=[1] lists=3 deletes=1 sleeps=[5 5]"
 }
 
+# The alert reconcile_unknown_creates shows to be an unknown create's is recorded in created, led
+# by reconciled and followed by the fields and threshold token that create was made with; an
+# alert that cannot be told from others records none.
+cleanup_unknown_created_case() {
+    local a b want
+    alert_id 7
+    a="$REPLY"
+    alert_id 8
+    b="$REPLY"
+    unknown_start "1.500000000" PROFIT_LOSS
+    alert_json "$a" PROFIT_LOSS "$INSTRUMENT_ID" ABOVE 1.5 true null 1
+    alert_list "$REPLY"
+    respond 0 200 "$REPLY"
+    respond 0 204
+    unknown_end "exact match" "problems=[] owned=[$a] resolved=[1] lists=1 deletes=1 sleeps=[]"
+    printf -v want '%s\treconciled\t%s\tPROFIT_LOSS\t%s\tABOVE\t1.500000000' "$a" "$ACCOUNT_ID" "$INSTRUMENT_ID"
+    expect_file "exact match: created" "$RUN_DIR/created" "$want"
+
+    unknown_start "$MAX_TOKEN"
+    alert_json "$a" TARGET_PRICE "$INSTRUMENT_ID" ABOVE "$MAX_TOKEN" true null 1
+    want="$REPLY"
+    alert_json "$b" TARGET_PRICE "$INSTRUMENT_ID" ABOVE 1 true null 1
+    alert_list "$want" "$REPLY"
+    respond 0 200 "$REPLY"
+    untold 2 1 0
+    unknown_end "alert that cannot be told from others" \
+        "problems=[$REPLY] owned=[] resolved=[] lists=1 deletes=0 sleeps=[]"
+    expect "alert that cannot be told from others: created" "none" \
+        "$([[ -e "$RUN_DIR/created" ]] && echo some || echo none)"
+}
+
 # An alert whose createdAt is a UTC time before the precondition was made before the create, so
 # it is no candidate whatever its other fields, an exact twin included: the create's alert beside
 # it is adopted and deleted by id, and no DELETE goes to the older one.
@@ -3367,26 +3514,44 @@ run_record_case() {
         "record=$([[ -f "$STATE_DIR/runs/${RUN_DIR##*/}" ]] && echo kept || echo gone) problems=[${CLEANUP_PROBLEMS//$RUN_DIR/RUN}]"
 }
 
-# earlier_run NAME URL COMPOSE OWNED DELETED: an earlier run's directory pi-perf.NAME under
-# $TEST_TMP/earlier, whose owned and deleted files hold OWNED and DELETED (space-separated), and
-# its record, naming URL and COMPOSE. Sets REPLY to the record's path.
+# earlier_run NAME URL COMPOSE OWNED DELETED [CREATED]: an earlier run's directory pi-perf.NAME
+# under $TEST_TMP/earlier, whose owned and deleted files hold OWNED and DELETED (space-separated),
+# and whose created file holds a line of creation evidence, as post_alert records it
+# (created_line), for each id of CREATED, OWNED's when CREATED is not given; and its record,
+# naming URL and COMPOSE. Sets REPLY to the record's path. The run directory and the state
+# directories are this user's alone, as mktemp -d and acquire_run_lock make them, and
+# $TEST_TMP/earlier writable by no one else, whatever the suite's umask.
 earlier_run() {
     local dir="$TEST_TMP/earlier/pi-perf.$1" line
     mkdir -p "$dir" "$STATE_DIR/runs"
+    chmod 700 "$dir" "$STATE_DIR" "$STATE_DIR/runs"
+    chmod go-w "$TEST_TMP/earlier"
     : >"$dir/owned"
     : >"$dir/deleted"
+    : >"$dir/created"
     for line in $4; do
         echo "$line" >>"$dir/owned"
     done
     for line in $5; do
         echo "$line" >>"$dir/deleted"
     done
+    for line in ${6-$4}; do
+        created_line "$line" created
+        echo "$REPLY" >>"$dir/created"
+    done
     printf '%s\n%s\n%s\n' "$dir" "$2" "$3" >"$STATE_DIR/runs/pi-perf.$1"
     REPLY="$STATE_DIR/runs/pi-perf.$1"
 }
 
+# created_line ID HOW: sets REPLY to the creation evidence of ID, shown HOW, for the fixture
+# account's TARGET_PRICE ABOVE 1.5 alert on the fixture instrument.
+created_line() {
+    printf -v REPLY '%s\t%s\t%s\tTARGET_PRICE\t%s\tABOVE\t1.5' "$1" "$2" "$ACCOUNT_ID" "$INSTRUMENT_ID"
+}
+
 # The owned ids an earlier run on the project left undeleted, canonical UUIDs only, are adopted
-# and its record removed; this run's own record is not read.
+# and its record removed; this run's own record is not read. Each one's first evidence line is
+# appended to this run's created, led by adopted, so a later run can adopt it in turn.
 adopt_earlier_runs_case() {
     local a b c record
     alert_id 1
@@ -3402,18 +3567,160 @@ adopt_earlier_runs_case() {
     adopt_earlier_runs >"$TEST_OUT"
     expect_file "owned" "$RUN_DIR/owned" "$a" "$c"
     expect_file "recovered" "$RUN_DIR/recovered" "$a" "$c"
+    created_line "$c" adopted
+    c="$REPLY"
+    created_line "$a" adopted
+    expect_file "created" "$RUN_DIR/created" "$c" "$REPLY"
     expect "records" "earlier=gone own=kept" \
         "earlier=$([[ -e "$record" ]] && echo kept || echo gone) own=$([[ -f "$RUN_RECORD" ]] && echo kept || echo gone)"
     expect_file "output" "$TEST_OUT" \
         "INFO recovery: adopted 2 owned alert ids that run dir $TEST_TMP/earlier/pi-perf.a1 left undeleted"
 }
 
+# An owned id an earlier run left undeleted whose created file does not show it, absent from it,
+# shown for another id only or with the created file gone, is reported by itself and neither
+# adopted nor deleted, while the ids it shows are adopted. Their evidence, carried into this
+# run's created, lets the next run adopt them again, their fields kept.
+adopt_earlier_runs_evidence_case() {
+    local a b c d id row created want owned dir="$TEST_TMP/earlier/pi-perf"
+    local -a adopted=() lines=()
+    alert_id 1
+    a="$REPLY"
+    alert_id 2
+    b="$REPLY"
+    alert_id 3
+    c="$REPLY"
+    alert_id 4
+    d="$REPLY"
+    # ROW|CREATED: the ids the earlier run's created file shows; that run owns a, b and c.
+    while IFS='|' read -r row created; do
+        fresh_state
+        earlier_run a1 "http://localhost" "$COMPOSE_PATH" "$a $b $c" "" "$created"
+        if [[ "$row" == "created file gone" ]]; then
+            rm "$dir.a1/created"
+        fi
+        adopted=()
+        lines=()
+        for id in "$a" "$b" "$c"; do
+            if [[ " $created " == *" $id "* ]]; then
+                adopted+=("$id")
+            else
+                lines+=("INFO recovery: owned alert id $id that run dir $dir.a1 left undeleted is not adopted, nor deleted: its created file does not show that run made it")
+            fi
+        done
+        adopt_earlier_runs >"$TEST_OUT"
+        slurp "$RUN_DIR/owned"
+        expect "$row: owned" "${adopted[*]}" "${REPLY//$'\n'/ }"
+        expect_file "$row: output" "$TEST_OUT" \
+            "INFO recovery: adopted ${#adopted[@]} owned alert ids that run dir $dir.a1 left undeleted" "${lines[@]}"
+        expect "$row: record" "gone" "$([[ -e "$STATE_DIR/runs/pi-perf.a1" ]] && echo kept || echo gone)"
+    done <<EOF
+one id not shown|$a $c
+evidence of an id it does not own only|$d
+created file empty|
+created file gone|
+EOF
+
+    # This run adopts a and c; the next run adopts them from this run's lists alone.
+    fresh_state
+    earlier_run a1 "http://localhost" "$COMPOSE_PATH" "$a $b $c" "" "$a $c"
+    printf '%s\tcreated\t%s\tPROFIT_LOSS\t%s\tBELOW\t-2.25\n' "$c" "$ACCOUNT_ID" "$INSTRUMENT_ID" >"$dir.a1/created"
+    created_line "$a" reconciled
+    echo "$REPLY" >>"$dir.a1/created"
+    adopt_earlier_runs >"$TEST_OUT"
+    printf -v want '%s\tadopted\t%s\tPROFIT_LOSS\t%s\tBELOW\t-2.25' "$c" "$ACCOUNT_ID" "$INSTRUMENT_ID"
+    created_line "$a" adopted
+    expect_file "carried evidence" "$RUN_DIR/created" "$want" "$REPLY"
+    slurp "$RUN_DIR/owned"
+    owned="$REPLY"
+    slurp "$RUN_DIR/created"
+    created="$REPLY"
+    fresh_state
+    earlier_run b1 "http://localhost" "$COMPOSE_PATH" "${owned//$'\n'/ }" "" ""
+    printf '%s\n' "$created" >"$dir.b1/created"
+    adopt_earlier_runs >"$TEST_OUT"
+    expect_file "adopted again: owned" "$RUN_DIR/owned" "$a" "$c"
+    created_line "$a" adopted
+    expect_file "adopted again: created" "$RUN_DIR/created" "$want" "$REPLY"
+}
+
+# adopt_with_modes: adopt_earlier_runs, for a subshell, with stat showing each path MODES maps
+# with the mode it maps it to, as chmod sets it on Linux, where Git Bash's chmod cannot, or
+# failing on a path mapped to "fail"; and, asked for an owner first (%u), the uid OWNERS maps a
+# path to, as chown sets it as root; with both empty, stat is the real one. cat replaces
+# SWAP_FILE with SWAP_SOURCE just before it copies it, as another user could between its check
+# and its copy, and fails to copy CAT_FAILS, as on a full disk; cygpath fails when CYGPATH_FAILS
+# is 1; mktemp, making the directory of a record's copies, fails when MKTEMP_AT is "fail" and
+# makes MKTEMP_AT itself when it names a path; and pwd fails in the directory PWD_FAILS names, as
+# when a directory cannot be resolved.
+declare -A MODES=() OWNERS=()
+SWAP_FILE=""
+SWAP_SOURCE=""
+CAT_FAILS=""
+CYGPATH_FAILS=0
+MKTEMP_AT=""
+PWD_FAILS=""
+adopt_with_modes() {
+    # shellcheck disable=SC2329 # Invoked by trusted_entry, trusted_ancestors and trusted_location.
+    stat() {
+        local out first rest path="${*: -1}"
+        if [[ "${MODES[$path]:-}" == "fail" ]]; then
+            return 1
+        fi
+        out="$(command stat "$@")" || return
+        if [[ "$2" == %u* && -n "${OWNERS[$path]:-}" ]]; then
+            read -r first rest <<<"$out"
+            out="${OWNERS[$path]}${rest:+ $rest}"
+        fi
+        if [[ -n "${MODES[$path]:-}" ]]; then
+            read -r first _ rest <<<"$out"
+            out="$first ${MODES[$path]}${rest:+ $rest}"
+        fi
+        printf '%s\n' "$out"
+    }
+    # shellcheck disable=SC2329 # Invoked by trusted_copy.
+    cat() {
+        if [[ -n "$CAT_FAILS" && "${*: -1}" == "$CAT_FAILS" ]]; then
+            return 1
+        fi
+        if [[ -n "$SWAP_FILE" && "${*: -1}" == "$SWAP_FILE" ]]; then
+            command mv -f -- "$SWAP_SOURCE" "$SWAP_FILE"
+        fi
+        command cat "$@"
+    }
+    if [[ $CYGPATH_FAILS -eq 1 ]]; then
+        # shellcheck disable=SC2329 # Invoked by trusted_ancestors.
+        cygpath() {
+            return 1
+        }
+    fi
+    # shellcheck disable=SC2329 # Invoked by adopt_earlier_runs.
+    mktemp() {
+        if [[ -z "$MKTEMP_AT" || "${*: -1}" != "$RUN_DIR/adopt."* ]]; then
+            command mktemp "$@"
+        elif [[ "$MKTEMP_AT" != "fail" ]]; then
+            command mkdir -- "$MKTEMP_AT" && printf '%s\n' "$MKTEMP_AT"
+        else
+            return 1
+        fi
+    }
+    # shellcheck disable=SC2329 # Invoked by trusted_location.
+    pwd() {
+        if [[ -n "$PWD_FAILS" && "$PWD" == "$PWD_FAILS" ]]; then
+            return 1
+        fi
+        builtin pwd "$@"
+    }
+    adopt_earlier_runs
+}
+
 # adopt_refused_row ROW REASON: adopt_earlier_runs aborts the run as "recovery" with REASON
-# before anything is changed: nothing is adopted and every record stays.
+# before anything is changed: nothing is adopted and every record stays. It runs with the modes
+# MODES maps (adopt_with_modes).
 adopt_refused_row() {
     local status=0 records
     records="$(ls "$STATE_DIR/runs")"
-    (adopt_earlier_runs) >"$TEST_OUT" 2>&1 || status=$?
+    (adopt_with_modes) >"$TEST_OUT" 2>&1 || status=$?
     exit_lines "$TEST_OUT"
     expect "$1" "status=1 FAIL recovery: $2|PASS cleanup|SUMMARY 1 passed, 1 failed|" "status=$status $REPLY"
     expect "$1: owned and records" "owned=[] records=[$records]" \
@@ -3499,6 +3806,526 @@ adopt_earlier_runs_refused_case() {
             "run dir $dir.a1 of an earlier run on project [unit-test] lists creates whose outcome is unknown that cannot be read, or lacks the precondition time they are matched by, so their alerts cannot be told from others; remove $record once no alert of that run remains"
         expect "$row: carried" "none" "$([[ -e "$RUN_DIR/carried-creates" ]] && echo some || echo none)"
     done
+}
+
+# entry_made ROW PATH: records a reason unless PATH is a symbolic link, as ln -s made it.
+entry_made() {
+    expect "$1: entry made" "symlink" "$([[ -L "$2" ]] && echo symlink || echo other)"
+}
+
+# State of earlier runs that is not this user's alone refuses adoption before anything is
+# changed: the state directory, its runs directory, a record, a recorded run directory or a file
+# of it that is a symbolic link, has another hard link or owner, lets another user write it,
+# cannot be inspected or copied, or is replaced between its check and its copy; a directory for
+# a record's copies that cannot be made or is not this user's alone; a state directory that cannot
+# be resolved to a physical path; a directory above the state directory or a run directory, up to
+# the root, that another user than root owns or may write and that is not sticky; and a symbolic
+# link on the way to a run directory that another user owns, that cannot be inspected, or whose
+# directory cannot be resolved. On Windows, any of those entries or links whose Windows ACL lets
+# another account change it, or cannot be read or parsed, and a directory above whose ACL lets
+# another account delete, rename or reassign what it holds, refuse it too. MODES and OWNERS stand
+# in for modes and owners the host cannot set, and the other seams of adopt_with_modes for steps
+# that fail or race, ACL_SYSTEM for the system a row checks as, and DACLS for the Windows ACLs;
+# a row the host cannot set up at all is skipped with its reason. Under Git Bash, ln makes a real
+# symlink only with winsymlinks:sys; other systems ignore MSYS.
+adopt_untrusted_state_case() {
+    local a record row reason skip mode dir="$TEST_TMP/earlier/pi-perf.a1" target="$TEST_TMP/earlier/target"
+    local lists state changed via="$TEST_TMP/via"
+    alert_id 1
+    a="$REPLY"
+    changed="lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it"
+    for row in "state directory a symbolic link" "runs directory writable by others" \
+        "parent of the state directory writable by others, not sticky" \
+        "directory above the state directory's parent writable by others, not sticky" \
+        "record a symbolic link" "record a hard link" "record not inspectable" \
+        "record replaced while copied" "run dir a symbolic link" \
+        "run dir writable by its group" "parent of the run dir writable by others, not sticky" \
+        "parent of the run dir owned by another user than root" \
+        "run dir reached through a link another user owns" \
+        "run dir reached through a link that cannot be inspected" \
+        "run dir reached through a link whose directory cannot be resolved" \
+        "state directory not resolved to a physical path" \
+        "owned list a symbolic link" "owned list a hard link" "owned list writable by its group" \
+        "owned list made group-writable by chmod" "owned list owned by another user" \
+        "owned list replaced while copied" "created evidence replaced while copied" \
+        "owned list not copied" "copy directory not made" \
+        "copy directory with a shared Windows ACL" \
+        "carried creates a symbolic link" "precondition time a hard link" \
+        "state directory with a shared Windows ACL" "runs directory with a shared Windows ACL" \
+        "record with a shared Windows ACL" "run dir with a shared Windows ACL" \
+        "owned list with a shared Windows ACL" "created evidence with a shared Windows ACL" \
+        "parent of the state directory with a shared Windows ACL" \
+        "parent of the run dir with a shared Windows ACL" "drive root with a shared Windows ACL" \
+        "run dir reached through a link with a shared Windows ACL" \
+        "run dir Windows ACL unreadable" "run dir Windows ACL unparsable" "account SID unreadable" \
+        "Windows path of the state directory's parent unreadable"; do
+        fresh_state
+        MODES=()
+        OWNERS=()
+        SWAP_FILE=""
+        SWAP_SOURCE=""
+        CAT_FAILS=""
+        CYGPATH_FAILS=0
+        MKTEMP_AT=""
+        PWD_FAILS=""
+        skip=""
+        earlier_run a1 "http://localhost" "$COMPOSE_PATH" "$a" ""
+        record="$REPLY"
+        lists="so its lists cannot be trusted to name that run's alerts; remove $record once they are gone"
+        state="so the records of earlier runs on project [unit-test] cannot be trusted; nothing was changed"
+        case "$row" in
+            *"Windows ACL"* | "account SID unreadable" | "Windows path of"*) ACL_SYSTEM=windows ;;
+            "parent of"* | "directory above"* | "run dir reached through a link another user owns" | \
+                "run dir reached through a link that cannot be inspected")
+                ACL_SYSTEM=posix
+                ;;
+        esac
+        case "$row" in
+            "state directory a symbolic link")
+                mv "$STATE_DIR" "$target"
+                MSYS=winsymlinks:sys ln -s "$target" "$STATE_DIR"
+                entry_made "$row" "$STATE_DIR"
+                reason="the state directory $STATE_DIR is a symbolic link, so the records of earlier runs on project [unit-test] cannot be trusted; nothing was changed"
+                ;;
+            "runs directory writable by others")
+                MODES["$STATE_DIR/runs"]=777
+                reason="the state directory $STATE_DIR/runs is writable by its group or others, so the records of earlier runs on project [unit-test] cannot be trusted; nothing was changed"
+                ;;
+            "parent of the state directory writable by others, not sticky")
+                MODES["$TEST_TMP"]=777
+                reason="the state directory $STATE_DIR is under $TEST_TMP, which its group or others may write and which is not sticky, $state"
+                ;;
+            "directory above the state directory's parent writable by others, not sticky")
+                MODES["${TEST_TMP%/*}"]=777
+                reason="the state directory $STATE_DIR is under ${TEST_TMP%/*}, which its group or others may write and which is not sticky, $state"
+                ;;
+            "record replaced while copied")
+                printf '%s\n%s\n%s\n' "$TEST_TMP/elsewhere/pi-perf.a1" "http://localhost" "$COMPOSE_PATH" >"$target"
+                SWAP_FILE="$record"
+                SWAP_SOURCE="$target"
+                reason="the record $record of an earlier run on project [unit-test] was replaced while it was copied, so it cannot be trusted to name that run's alerts; remove it once no alert of that run remains"
+                ;;
+            "record a symbolic link" | "record a hard link" | "record not inspectable")
+                case "$row" in
+                    "record a symbolic link")
+                        mv "$record" "$target"
+                        MSYS=winsymlinks:sys ln -s "$target" "$record"
+                        entry_made "$row" "$record"
+                        mode="is a symbolic link"
+                        ;;
+                    "record a hard link")
+                        ln "$record" "$target"
+                        mode="has another hard link"
+                        ;;
+                    *)
+                        MODES["$record"]=fail
+                        mode="could not be inspected"
+                        ;;
+                esac
+                reason="the record $record of an earlier run on project [unit-test] $mode, so it cannot be trusted to name that run's alerts; remove it once no alert of that run remains"
+                ;;
+            "run dir a symbolic link")
+                mv "$dir" "$target"
+                MSYS=winsymlinks:sys ln -s "$target" "$dir"
+                entry_made "$row" "$dir"
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], is a symbolic link, $lists"
+                ;;
+            "run dir writable by its group")
+                MODES["$dir"]=775
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], is writable by its group or others, $lists"
+                ;;
+            "parent of the run dir writable by others, not sticky")
+                MODES["$TEST_TMP/earlier"]=777
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], is under $TEST_TMP/earlier, which its group or others may write and which is not sticky, $lists"
+                ;;
+            "parent of the run dir owned by another user than root")
+                OWNERS["$TEST_TMP/earlier"]=65534
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], is under $TEST_TMP/earlier, which a user other than this one or root owns, $lists"
+                ;;
+            "run dir reached through a link"*)
+                MSYS=winsymlinks:sys ln -s "$TEST_TMP/earlier" "$via"
+                entry_made "$row" "$via"
+                printf '%s\n%s\n%s\n' "$via/pi-perf.a1" "http://localhost" "$COMPOSE_PATH" >"$record"
+                if [[ "$row" == *"cannot be inspected" ]]; then
+                    MODES["$via"]=fail
+                    mode="which could not be inspected"
+                elif [[ "$row" == *"cannot be resolved" ]]; then
+                    # The directory holding the link is where pwd -P fails.
+                    PWD_FAILS="$TEST_TMP"
+                    mode="whose directory could not be resolved"
+                elif [[ "$ACL_SYSTEM" == "posix" ]]; then
+                    OWNERS["$via"]=65534
+                    mode="which a user other than this one or root owns"
+                else
+                    DACLS["link:$via"]="$ACL_SHARED"
+                    mode="whose Windows ACL $changed"
+                fi
+                reason="run dir $via/pi-perf.a1, recorded by an earlier run on project [unit-test], is reached through the symbolic link $via, $mode, $lists"
+                ;;
+            "owned list replaced while copied" | "created evidence replaced while copied")
+                mode=owned
+                alert_id 9
+                if [[ "$row" == "created evidence"* ]]; then
+                    mode=created
+                    created_line "$REPLY" created
+                fi
+                echo "$REPLY" >"$target"
+                SWAP_FILE="$dir/$mode"
+                SWAP_SOURCE="$target"
+                reason="the file $mode of run dir $dir, recorded by an earlier run on project [unit-test], was replaced while it was copied, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "owned list not copied")
+                CAT_FAILS="$dir/owned"
+                reason="the file owned of run dir $dir, recorded by an earlier run on project [unit-test], could not be copied, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "state directory not resolved to a physical path")
+                PWD_FAILS="$STATE_DIR"
+                reason="the state directory $STATE_DIR could not be resolved to a physical path, $state"
+                ;;
+            "copy directory not made")
+                MKTEMP_AT=fail
+                # exit_lines names this run's directory RUN.
+                reason="no directory for the copies of the record $record of an earlier run on project [unit-test] and of its run's files could be made in RUN; nothing was changed"
+                ;;
+            "copy directory with a shared Windows ACL")
+                MKTEMP_AT="$RUN_DIR/adopt.fixed"
+                DACLS["$MKTEMP_AT"]="$ACL_SHARED_DIR"
+                reason="the directory RUN/adopt.fixed made for the copies of the record $record of an earlier run on project [unit-test] and of its run's files has a Windows ACL that $changed; nothing was changed"
+                ;;
+            "owned list a symbolic link")
+                mv "$dir/owned" "$target"
+                MSYS=winsymlinks:sys ln -s "$target" "$dir/owned"
+                entry_made "$row" "$dir/owned"
+                reason="the file owned of run dir $dir, recorded by an earlier run on project [unit-test], is a symbolic link, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "owned list a hard link")
+                ln "$dir/owned" "$target"
+                reason="the file owned of run dir $dir, recorded by an earlier run on project [unit-test], has another hard link, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "owned list writable by its group" | "owned list made group-writable by chmod")
+                if [[ "$row" == "owned list writable by its group" ]]; then
+                    # The run directory open to others, so the file's own mode counts.
+                    MODES["$dir"]=755
+                    MODES["$dir/owned"]=664
+                else
+                    chmod 755 "$dir"
+                    chmod g+w "$dir/owned"
+                    mode="$(stat -c %a "$dir/owned")"
+                    if (((8#$mode & 8#020) == 0)); then
+                        skip="chmod g+w left $dir/owned at mode $mode, as on an NTFS volume Git Bash mounts without ACLs (noacl)"
+                    fi
+                fi
+                reason="the file owned of run dir $dir, recorded by an earlier run on project [unit-test], is writable by its group or others, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "owned list owned by another user")
+                chown 65534 "$dir/owned" 2>/dev/null || true
+                if [[ -O "$dir/owned" ]]; then
+                    skip="only root can give $dir/owned another owner"
+                fi
+                reason="the file owned of run dir $dir, recorded by an earlier run on project [unit-test], is not owned by this user, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "carried creates a symbolic link")
+                : >"$target"
+                MSYS=winsymlinks:sys ln -s "$target" "$dir/carried-creates"
+                entry_made "$row" "$dir/carried-creates"
+                reason="the file carried-creates of run dir $dir, recorded by an earlier run on project [unit-test], is a symbolic link, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "precondition time a hard link")
+                echo "2026-01-01T00:00:00.5Z" >"$dir/precondition-at"
+                ln "$dir/precondition-at" "$target"
+                reason="the file precondition-at of run dir $dir, recorded by an earlier run on project [unit-test], has another hard link, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "state directory with a shared Windows ACL")
+                DACLS["$STATE_DIR"]="$ACL_SHARED_DIR"
+                reason="the state directory $STATE_DIR has a Windows ACL that $changed, $state"
+                ;;
+            "runs directory with a shared Windows ACL")
+                DACLS["$STATE_DIR/runs"]="$ACL_SHARED_DIR"
+                reason="the state directory $STATE_DIR/runs has a Windows ACL that $changed, $state"
+                ;;
+            "record with a shared Windows ACL")
+                DACLS["$record"]="$ACL_SHARED"
+                reason="the record $record of an earlier run on project [unit-test] has a Windows ACL that $changed, so it cannot be trusted to name that run's alerts; remove it once no alert of that run remains"
+                ;;
+            "run dir with a shared Windows ACL")
+                DACLS["$dir"]="$ACL_SHARED_DIR"
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], has a Windows ACL that $changed, $lists"
+                ;;
+            "owned list with a shared Windows ACL" | "created evidence with a shared Windows ACL")
+                mode=owned
+                if [[ "$row" == "created evidence"* ]]; then
+                    mode=created
+                fi
+                DACLS["$dir/$mode"]="$ACL_SHARED"
+                reason="the file $mode of run dir $dir, recorded by an earlier run on project [unit-test], has a Windows ACL that $changed, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+                ;;
+            "parent of the state directory with a shared Windows ACL" | "drive root with a shared Windows ACL")
+                win_path "$TEST_TMP"
+                if [[ "$row" == "drive root"* ]]; then
+                    REPLY="${REPLY%%/*}/"
+                fi
+                DACLS["$REPLY"]="$ACL_SHARED_DIR"
+                reason="the state directory $STATE_DIR is under $REPLY, whose Windows ACL lets an account other than this user, SYSTEM, Administrators or TrustedInstaller delete, rename or reassign what it holds, $state"
+                ;;
+            "parent of the run dir with a shared Windows ACL")
+                win_path "$TEST_TMP/earlier"
+                DACLS["$REPLY"]="$ACL_SHARED_DIR"
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], is under $REPLY, whose Windows ACL lets an account other than this user, SYSTEM, Administrators or TrustedInstaller delete, rename or reassign what it holds, $lists"
+                ;;
+            "run dir Windows ACL unreadable")
+                DACLS["$dir"]=fail
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], has a Windows ACL that could not be read, $lists"
+                ;;
+            "run dir Windows ACL unparsable")
+                DACLS["$dir"]="D:(A;;FA;;;SY)(A;;KA;;;BU)"
+                reason="run dir $dir, recorded by an earlier run on project [unit-test], has a Windows ACL that could not be parsed, $lists"
+                ;;
+            "account SID unreadable")
+                ACL_SID_FAILS=1
+                reason="the state directory $STATE_DIR has a Windows ACL that could not be read, $state"
+                ;;
+            "Windows path of the state directory's parent unreadable")
+                CYGPATH_FAILS=1
+                reason="the state directory $STATE_DIR is under $TEST_TMP, whose Windows path could not be read, $state"
+                ;;
+        esac
+        if [[ -n "$skip" ]]; then
+            echo "INFO adoptEarlierRuns_untrustedState_abortsChangingNothing: row [$row] skipped: $skip"
+            continue
+        fi
+        adopt_refused_row "$row" "$reason"
+    done
+    MODES=()
+    OWNERS=()
+    SWAP_FILE=""
+    SWAP_SOURCE=""
+    CAT_FAILS=""
+    CYGPATH_FAILS=0
+    MKTEMP_AT=""
+    PWD_FAILS=""
+}
+
+# State only this user can write is adopted whatever modes its host shows it with: a MODES row
+# is the system it is checked as (host, as the host is), the mode of the directories, of the
+# record and the run directory's lists, and of the directories holding the state and run
+# directories. The first row is what Git Bash shows every entry with, the second a run directory
+# as mktemp -d makes it, with files writable by their group, and the third holding directories
+# all may write, but sticky, as /tmp is. On Windows, deny ACEs and inherit-only ACEs for other
+# accounts grant them nothing over the entry, and a directory above that lets them only add
+# entries and read, as a drive root does, replaces nothing. A run directory recorded through a
+# symbolic link only this user can change is adopted too, and its INFO names it as recorded. With
+# no record of another run, the state directory is not read, so nothing about it is judged.
+adopt_owner_only_state_case() {
+    local a row system dirs files parents status want name dir="$TEST_TMP/earlier/pi-perf.a1"
+    local entry_sddl="D:(D;;FA;;;BU)(A;OICIIO;FA;;;BU)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$ACL_SID)"
+    local add_only_sddl="D:(A;;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)(A;CIID;LC;;;BU)(A;CIID;DC;;;BU)"
+    alert_id 1
+    a="$REPLY"
+    for row in "host 755 644 755" "host 700 664 755" "posix 700 600 1777" \
+        "windows deny-and-inherit-only-aces" "windows add-only-ancestors" "host trusted-link" \
+        "windows no-other-record"; do
+        read -r system dirs files parents <<<"$row"
+        fresh_state
+        ACL_SYSTEM="${system#host}"
+        earlier_run a1 "http://localhost" "$COMPOSE_PATH" "$a" ""
+        want="INFO recovery: adopted 1 owned alert ids that run dir $dir left undeleted"
+        case "$dirs" in
+            deny-and-inherit-only-aces)
+                for name in "$STATE_DIR" "$STATE_DIR/runs" "$REPLY" "$dir" "$dir/owned" "$dir/deleted" \
+                    "$dir/created"; do
+                    DACLS["$name"]="$entry_sddl"
+                done
+                ;;
+            add-only-ancestors)
+                win_path "$TEST_TMP"
+                DACLS["$REPLY"]="$add_only_sddl"
+                DACLS["${REPLY%%/*}/"]="$add_only_sddl"
+                win_path "$TEST_TMP/earlier"
+                DACLS["$REPLY"]="$add_only_sddl"
+                ;;
+            trusted-link)
+                MSYS=winsymlinks:sys ln -s "$TEST_TMP/earlier" "$TEST_TMP/via"
+                entry_made "$row" "$TEST_TMP/via"
+                printf '%s\n%s\n%s\n' "$TEST_TMP/via/pi-perf.a1" "http://localhost" "$COMPOSE_PATH" >"$REPLY"
+                want="INFO recovery: adopted 1 owned alert ids that run dir $TEST_TMP/via/pi-perf.a1 left undeleted"
+                ;;
+            no-other-record)
+                rm "$REPLY"
+                DACLS["$STATE_DIR"]="$ACL_SHARED_DIR"
+                want=""
+                ;;
+            *)
+                MODES=(["$STATE_DIR"]="$dirs" ["$STATE_DIR/runs"]="$dirs" ["$dir"]="$dirs" ["$REPLY"]="$files"
+                    ["$dir/owned"]="$files" ["$dir/deleted"]="$files" ["$dir/created"]="$files"
+                    ["$TEST_TMP"]="$parents" ["$TEST_TMP/earlier"]="$parents")
+                ;;
+        esac
+        status=0
+        (adopt_with_modes) >"$TEST_OUT" 2>&1 || status=$?
+        slurp "$RUN_DIR/owned"
+        expect "$row" "status=0 owned=[${want:+$a}] output=[$want]" \
+            "status=$status owned=[$REPLY] output=[$(<"$TEST_OUT")]"
+        MODES=()
+    done
+}
+
+# A recorded run's owned, deleted and created lists are copied right after its checks: replaced
+# while a later record is checked, here while pi-perf.b1's unknown creates are read from their
+# copies, they change nothing this run adopts.
+adopt_lists_replaced_after_checks_case() {
+    # Not named dir: the hook runs inside adopt_earlier_runs, whose local dir it would see.
+    local a b c status=0 prefix="$TEST_TMP/earlier/pi-perf"
+    alert_id 1
+    a="$REPLY"
+    alert_id 2
+    b="$REPLY"
+    alert_id 3
+    c="$REPLY"
+    earlier_run a1 "http://localhost" "$COMPOSE_PATH" "$a" ""
+    earlier_run b1 "http://localhost" "$COMPOSE_PATH" "$b" ""
+    (
+        eval "checked_open_creates() $(declare -f earlier_open_creates | sed 1d)"
+        # shellcheck disable=SC2329 # Invoked by adopt_earlier_runs.
+        earlier_open_creates() {
+            if [[ "$RECORD_RUN_DIR" == "$prefix.b1" ]]; then
+                echo "$c" >"$prefix.a1/owned"
+                echo "$a" >"$prefix.a1/deleted"
+                created_line "$c" created
+                echo "$REPLY" >"$prefix.a1/created"
+            fi
+            checked_open_creates "$@"
+        }
+        adopt_earlier_runs
+    ) >"$TEST_OUT" 2>&1 || status=$?
+    expect "status" "0" "$status"
+    expect_file "owned" "$RUN_DIR/owned" "$a" "$b"
+    expect_file "pi-perf.a1's owned list, replaced" "$prefix.a1/owned" "$c"
+}
+
+# The one case that reads a real Windows ACL, with whoami.exe and icacls.exe: the state directory
+# grants the Users group modify access, as every directory under a folder that grants it does, so
+# adoption is refused for it before anything is changed. Skipped off Windows.
+adopt_real_windows_acl_case() {
+    local a system
+    if [[ $HOST_WINDOWS -eq 0 ]]; then
+        echo "INFO adoptEarlierRuns_realWindowsAcl_abortsForStateOthersMayModify: skipped: only Windows has Windows ACLs"
+        return 0
+    fi
+    alert_id 1
+    a="$REPLY"
+    earlier_run a1 "http://localhost" "$COMPOSE_PATH" "$a" ""
+    system="$(cygpath -u -S)"
+    if ! MSYS2_ARG_CONV_EXCL='*' "$system/icacls.exe" "$(cygpath -w -- "$STATE_DIR")" \
+        /grant '*S-1-5-32-545:(OI)(CI)M' /q >"$TEST_OUT" 2>&1; then
+        case_reasons+=("icacls /grant failed: $(<"$TEST_OUT")")
+        return 0
+    fi
+    ACL_REAL=1
+    adopt_refused_row "state directory the Users group may modify" \
+        "the state directory $STATE_DIR has a Windows ACL that lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it, so the records of earlier runs on project [unit-test] cannot be trusted; nothing was changed"
+    ACL_REAL=0
+}
+
+# probe_read DIR LOCAL: perf.sh's own path_dacl, then trusted_entry on Windows, read the ACL of
+# DIR/entry, with TMPDIR, which no probe may use, DIR/tmpdir, and cygpath answering -u -S with
+# DIR/system, whose icacls.exe records its arguments and saves ACL_PRIVATE to its /save target,
+# -w with the path it is given, and -F 28 (CSIDL_LOCAL_APPDATA) as LOCAL says: absolute,
+# DIR/local, which holds Temp; relative, that folder named from DIR, the current directory;
+# no-temp, DIR/system, which holds none; empty, nothing, as cygpath prints with exit status 0 for
+# a folder it cannot find; fail, an error. Prints the status and output of path_dacl, then the
+# status and TRUST_PROBLEM of trusted_entry, one line each.
+probe_read() {
+    # Not named as any local of path_dacl, whose cygpath calls the stub sees them from.
+    local probe_case="$1" probe_folder="$2" status=0
+    # shellcheck disable=SC2329 # Invoked by path_dacl.
+    cygpath() {
+        case "$1 $2" in
+            "-u -S") printf '%s\n' "$probe_case/system" ;;
+            "-w --") printf '%s\n' "$3" ;;
+            "-u -F")
+                if [[ "$3" != "28" ]]; then
+                    return 1
+                fi
+                case "$probe_folder" in
+                    absolute) printf '%s\n' "$probe_case/local" ;;
+                    relative) printf '%s\n' local ;;
+                    no-temp) printf '%s\n' "$probe_case/system" ;;
+                    empty) ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    # shellcheck disable=SC2329 # Invoked by windows_acl_trusted.
+    path_dacl() {
+        real_path_dacl "$@"
+    }
+    cd "$probe_case"
+    export TMPDIR="$probe_case/tmpdir"
+    ACL_SYSTEM="windows"
+    path_dacl "$probe_case/entry" >"$probe_case/dacl" || status=$?
+    slurp "$probe_case/dacl"
+    printf 'path_dacl %s [%s]\n' "$status" "$REPLY"
+    status=0
+    trusted_entry "$probe_case/entry" f || status=$?
+    printf 'trusted_entry %s [%s]\n' "$status" "$TRUST_PROBLEM"
+}
+
+# The ACL read saves icacls's output in a pi-dacl.* directory it makes in this user's local
+# application data Temp folder, never under TMPDIR, and removes it once read. When cygpath names no
+# absolute local application data folder holding Temp, it fails printing nothing, without running
+# icacls, and trusted_entry on Windows refuses the entry with its ACL unread.
+path_dacl_probe_case() {
+    local dir="$TEST_TMP/dacl" row local_data want status saved line
+    local -a calls=()
+    while IFS='|' read -r row local_data want; do
+        rm -rf "$dir"
+        mkdir -p "$dir"/{local/Temp,system,tmpdir}
+        cat >"$dir/system/icacls.exe" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${0%/*}/calls"
+printf '%s\r\n%s\r\n' "$1" "$(<"${0%/*}/sddl")" >"$3"
+EOF
+        chmod +x "$dir/system/icacls.exe"
+        printf '%s\n' "$ACL_PRIVATE" >"$dir/system/sddl"
+        : >"$dir/system/calls"
+        : >"$dir/entry"
+        chmod go-w "$dir/entry"
+        status=0
+        (probe_read "$dir" "$local_data") >"$TEST_OUT" 2>&1 || status=$?
+        slurp "$TEST_OUT"
+        if [[ "$want" == "read" ]]; then
+            expect "$row: reads" "status=0 path_dacl 0 [$ACL_PRIVATE]
+trusted_entry 0 []" "status=$status $REPLY"
+        else
+            expect "$row: reads" "status=0 path_dacl 1 []
+trusted_entry 1 [has a Windows ACL that could not be read]" "status=$status $REPLY"
+        fi
+        saved=""
+        mapfile -t calls <"$dir/system/calls"
+        for line in "${calls[@]}"; do
+            if [[ "$line" == "$dir/entry /save $dir/local/Temp/pi-dacl."??????"/dacl /q" ]]; then
+                saved+="local Temp "
+            else
+                saved+="[$line] "
+            fi
+        done
+        if [[ "$want" == "read" ]]; then
+            expect "$row: /save targets" "local Temp local Temp " "$saved"
+        else
+            expect "$row: /save targets" "" "$saved"
+        fi
+        expect "$row: left in that Temp folder and in TMPDIR" "|" \
+            "$(compgen -G "$dir/local/Temp/*")|$(compgen -G "$dir/tmpdir/*")"
+    done <<'EOF'
+an absolute folder holding Temp|absolute|read
+cygpath failing|fail|refused
+cygpath printing nothing|empty|refused
+a relative path|relative|refused
+a folder without Temp|no-temp|refused
+EOF
+    rm -rf "$dir"
 }
 
 # carried_line PRECONDITION [THRESHOLD]: sets REPLY to the carried line of a create of the
@@ -4781,6 +5608,7 @@ run_case "rearmMissing_triggeredOwnedAlerts_patchesAndRecordsNewRevision" rearm_
 run_case "rearmMissing_patchFails_returnsOneKeepingRevisions" rearm_missing_failure_case
 run_case "postAlert_thresholdNotPlainToken_rejectsBeforeRequest" post_threshold_case
 run_case "postAlert_plainToken_sendsThresholdUnconverted" post_token_case
+run_case "postAlert_reply_recordsCreationEvidenceOnlyForKnownId" post_created_case
 run_case "postAlert_transportError_reportsUnknownOutcome" post_transport_case
 run_case "postAlert_non201Status_returnsOneWithStatus" post_status_case
 run_case "postAlert_201WithoutUuid_returnsOneNotOwned" post_no_id_case
@@ -4812,6 +5640,7 @@ run_case "cleanupAll_flagRestoreFails_recordsProblem" cleanup_restore_fails_case
 run_case "utcTimeKey_rfc3339Text_printsFixedWidthKeyOnlyForUtc" utc_time_key_case
 run_case "timeKeyAtOrAfter_twoKeys_comparesSecondsThenFraction" time_key_at_or_after_case
 run_case "cleanupAll_unknownCreateMatched_adoptsAndDeletesById" cleanup_unknown_matched_case
+run_case "cleanupAll_unknownCreateMatched_recordsReconciledCreationEvidence" cleanup_unknown_created_case
 run_case "cleanupAll_unknownCreateBesideAlertMadeBeforePrecondition_adoptsOnlyItsAlert" cleanup_unknown_older_case
 run_case "cleanupAll_unknownCreateNotListed_pollsUntilSettleDeadline" cleanup_unknown_not_listed_case
 run_case "cleanupAll_unknownCreateAmbiguousOrUnreadable_failsWithoutDeleting" cleanup_unknown_ambiguous_case
@@ -4826,6 +5655,12 @@ run_case "releaseRunLock_heldLock_removesOnlyOwnContainerById" release_run_lock_
 run_case "recordRun_cleanupOutcome_keepsRecordOnlyWhileAlertsLeft" run_record_case
 run_case "adoptEarlierRuns_matchingRecord_adoptsUndeletedOwnedIds" adopt_earlier_runs_case
 run_case "adoptEarlierRuns_mismatchingOrUnreadableRecord_abortsChangingNothing" adopt_earlier_runs_refused_case
+run_case "adoptEarlierRuns_untrustedState_abortsChangingNothing" adopt_untrusted_state_case
+run_case "adoptEarlierRuns_ownerOnlyState_adoptsUndeletedOwnedIds" adopt_owner_only_state_case
+run_case "adoptEarlierRuns_listsReplacedAfterChecks_adoptsTheCheckedCopies" adopt_lists_replaced_after_checks_case
+run_case "adoptEarlierRuns_ownedIdWithoutCreationEvidence_reportsItAndAdoptsOnlyShownIds" adopt_earlier_runs_evidence_case
+run_case "adoptEarlierRuns_realWindowsAcl_abortsForStateOthersMayModify" adopt_real_windows_acl_case
+run_case "pathDacl_localAppDataFolder_readsThroughItsTempOrFailsPrintingNothing" path_dacl_probe_case
 run_case "recoverEarlierAlerts_adoptedIds_deletesByIdAsRecoveryCheck" recover_earlier_alerts_case
 run_case "adoptEarlierRuns_unreconciledCreates_carriesThemWithPreconditionTime" adopt_earlier_runs_carried_case
 run_case "recoverEarlierAlerts_carriedCreates_reconcilesBeforeDeletingOrAbortsKeepingRecord" recover_carried_case

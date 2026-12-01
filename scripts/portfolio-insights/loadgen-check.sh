@@ -9,8 +9,9 @@
 # portfolio_insights_alert without a failure, fail no existing visit name that run A did not
 # fail, and leave none of its alerts in the database. With the flag off the visit must skip.
 # The whole run takes roughly 2 x M + 20 minutes. Each window recreates loadgen, and a fresh
-# container draws the rare order_credit_card visit first and then every 30 minutes, so the
-# default M of 35 covers two of its draws and the flag-off window one.
+# container draws the rare order_credit_card visit first and then once per rare-visit interval
+# (loadgen's RARE_VISITS_INTERVAL_MINUTES, 30 by default). With that default interval the default
+# M of 35 covers two of its draws and the flag-off window one.
 #
 # One build: loadgen's image must be built (or, for a registry image, pulled) before the run.
 # Before changing anything, the run resolves that image, loadgen's image key in the compose
@@ -95,14 +96,30 @@
 # Whatever it leaves stays recorded in the run directory: the file recovery names the project,
 # base URL and Compose files of the run, owned lists every alert id the run owned and deleted
 # every one a cleanup deleted or found absent. A cleanup that leaves alerts prints the command
-# that resumes it, with --resume-cleanup and the run directory. That command, given the same
-# --project and --base-url, checks them against the record and, through Docker, that the
-# project's running reverse-proxy has its port 80 published where --base-url points, both before
-# any request, so it never reaches another stack. It then reads the flag and DELETEs by id only
-# the owned ids not yet deleted, switching the flag on while it is off and restoring it after,
-# and adds each id it deletes to the deleted list, so it can be repeated until its cleanup check
-# passes. It never creates an alert, never deletes by account, touches no loadgen and writes no
-# table.
+# that resumes it: --resume-cleanup with the run directory and the run's own --project,
+# --base-url and --compose-file values, which a resume must be given, so that it addresses the
+# stack the run tested. Before any request, that command refuses unless --project and --base-url
+# are the ones the record names; the run directory, its record, its lists and the kept output
+# and observed sets of runs A and B and the flag-off phase are not symbolic links, have no other
+# hard link, are this user's and are writable by no other user, on Windows by a Windows ACL that
+# lets no account but this user, SYSTEM, Administrators and TrustedInstaller change them; the
+# run directory is reached through no link another user may change, and no directory above it
+# lets another user replace what it holds, so it must be in a private location, on Windows one
+# that only this user, SYSTEM and Administrators can modify, such as the user's own temporary
+# directory, %LOCALAPPDATA%\Temp, which Git Bash mounts as /tmp by default; each of those files
+# is still the file checked once it is copied; that output or those sets show one of the owned
+# ids not yet deleted created, when any is left; and, through Docker, the project's running
+# reverse-proxy has its port 80 published on the address and port --base-url names. Those checks
+# read files and Docker's port binding only, and the Compose files are not compared with the
+# record: no request shows that --base-url reaches that stack, as a run's target check
+# (verify_target_project) does, so a proxy, port forward or hosts entry on this host that sends
+# the address elsewhere goes unnoticed. It then works from those copies, in a directory it makes
+# in the run directory, where it also writes its working files: it reads the flag and DELETEs by
+# id only the owned ids not yet deleted that the kept output or an observed set of those windows
+# shows the run created, refusing the others,
+# switching the flag on while it is off and restoring it after, and adds each id it deletes to
+# the deleted list, so it can be repeated until its cleanup check passes. It never creates an
+# alert, never deletes by account, touches no loadgen and writes no table.
 #
 # Prints one PASS or FAIL line per check, writes the per-family table to --out and ends with a
 # SUMMARY line, on the run's own stdout even when an interrupt lands while a step writes to a
@@ -134,7 +151,9 @@ BREAKDOWN_STEP_SECONDS=15
 QUIESCE_TIMEOUT_SECONDS=180
 QUIESCE_STEP_SECONDS=5
 # A paused loadgen's output is read again every QUIESCE_FLUSH_STEP_SECONDS until two reads in a
-# row match, so the log driver has stored every line written before the freeze.
+# row match, within QUIESCE_FLUSH_TIMEOUT_SECONDS (frozen_log). That is a bounded check that the
+# stored output has stopped changing, not an acknowledgement that the log driver has stored every
+# line written before the freeze.
 QUIESCE_FLUSH_TIMEOUT_SECONDS=10
 QUIESCE_FLUSH_STEP_SECONDS=1
 FLAG_OFF_MIN_SECONDS=300
@@ -248,12 +267,18 @@ Usage: scripts/portfolio-insights/loadgen-check.sh --project NAME [--base-url UR
   --minutes M          Length of runs A and B in minutes, a positive integer (default: 35)
   --out FILE           Per-family markdown table (default: loadgen-families.md in the run dir)
   --resume-cleanup DIR Instead of a run, delete by id only the alerts that the earlier run with
-                       run directory DIR owned and its cleanup left in place, then end. DIR must
-                       be a run against the same --project and --base-url, and that project's
-                       running reverse-proxy must have its port 80 published where --base-url
-                       points; --weight, --minutes and --out are refused. No loadgen is touched
-                       and no table written. A cleanup that leaves alerts prints this command;
-                       repeat it until it passes.
+                       run directory DIR owned, saw created and its cleanup left in place, then
+                       end. Give it that run's --project, --base-url and --compose-file. DIR must
+                       be a run against the same --project and --base-url, its files this user's
+                       alone (no link, no other hard link, writable by no other user, on Windows
+                       by its Windows ACL), in a private location (no link or directory above it
+                       that another user may change; on Windows one only this user, SYSTEM and
+                       Administrators can modify, such as %LOCALAPPDATA%\Temp, Git Bash's
+                       default /tmp), and that project's running reverse-proxy must have its
+                       port 80 published on the address and port --base-url names; no request
+                       proves that --base-url reaches that stack. --weight, --minutes and --out
+                       are refused. No loadgen is touched and no table written. A cleanup that
+                       leaves alerts prints this command; repeat it until it passes.
   -h, --help           Show this help and exit
 Examples:
   A full run with every default, against the stack of Compose project pi-dev-mssql:
@@ -315,9 +340,11 @@ is_dns_name() {
     ((${#name} <= 253)) && [[ "$name" =~ $re && ! "${name##*.}" =~ $number ]]
 }
 
-# is_ipv6_address TEXT: an unbracketed IPv6 address in RFC 4291 text form. That is one to eight
-# groups of 1 to 4 hex digits, at most one "::" standing for one or more zero groups, and an
-# optional trailing dotted quad that counts as two groups. A zone id is refused.
+# is_ipv6_address TEXT: an unbracketed IPv6 address in RFC 4291 text form, eight groups once "::"
+# is expanded, an optional trailing dotted quad counting as two. The written groups are 1 to 4
+# hex digits joined by single colons. At most one "::" stands for one or more zero groups, so
+# with it fewer than eight groups are written, none for "::" alone, and without it exactly
+# eight. A zone id is refused.
 is_ipv6_address() {
     local hex='[0123456789ABCDEFabcdef]{1,4}'
     local re="^${hex}(:${hex})*\$"
@@ -536,9 +563,16 @@ check_result() {
 
 # http METHOD URL [BODY]: sets HTTP_STATUS (000 on a transport error), HTTP_BODY and HTTP_ERROR
 # (curl's message on a transport error). Never trips set -e. BODY goes through stdin.
+# Every request, a flag write or an owned-id DELETE included, goes only to URL, which is built
+# from the validated --base-url origin: the harness takes its inputs from command options, never
+# from the environment or a configuration file. curl's transport policy is therefore fixed here.
+# --disable, which curl honours only as its first argument, skips every .curlrc; --noproxy '*'
+# ignores http_proxy, HTTPS_PROXY, ALL_PROXY and NO_PROXY; --proto allows only the two schemes
+# is_base_origin accepts; and a redirect is never followed, so a 3xx is the status the caller sees.
 http() {
     local method="$1" url="$2" out rc=0
-    local args=(-sS --max-time "$HTTP_TIMEOUT_SECONDS" -X "$method"
+    local args=(--disable --proto '=http,https' --max-redirs 0 --noproxy '*'
+        -sS --max-time "$HTTP_TIMEOUT_SECONDS" -X "$method"
         -o "$RUN_DIR/body" -D "$RUN_DIR/headers" -w '%{http_code}'
         -H 'Accept: application/json')
     : >"$RUN_DIR/body"
@@ -643,7 +677,6 @@ lower() {
     tr '[:upper:]' '[:lower:]'
 }
 
-# join_lines: the lines of stdin on one line, separated by spaces.
 join_lines() {
     paste -s -d ' ' - | tr -d '\r'
 }
@@ -985,8 +1018,11 @@ loadgen_identity() {
 # null, as the engine leaves it once it starts a container on a kernel without that control,
 # counts as false, as Compose creates it. Orders without meaning that Compose does not keep from
 # one create to the next are sorted: the environment, whose names are unique, and the host
-# configuration's lists other than the DNS ones and the console size. Fails when stdin holds no
-# JSON object (jq -e), an empty one included.
+# configuration's lists other than the DNS ones and the console size. It is a projection, not a
+# schema check: an empty object, or null, projects to one with a null Image and empty or default
+# fields, and passes. Fails when stdin holds no JSON value (jq -e) or one jq cannot parse, and
+# when the projection errors on the value, as on an array, string, number or boolean, or on some
+# members of the wrong type, such as a Config or HostConfig that is a string, number or array.
 loadgen_config_snapshot() {
     jq -e -S '. as $c
         | [($c.Name // "" | ltrimstr("/")), ($c.Id // ""), (($c.Id // "")[0:12])]
@@ -1960,7 +1996,11 @@ window_ids() {
 # owned yet that FILE, the open window's final output, or an earlier read of that window logged
 # as created and none logged as resolved, and writes those ids to $RUN_DIR/new-owned. Fails when
 # a step fails, so close_window leaves the window to cleanup, which owns them again; owning
-# again adds no id that is owned already.
+# again adds no id that is owned already. Once owned, the unresolved ids join the window's
+# observed set: FILE may be $RUN_DIR/LABEL.log, which a later close of the same window rewrites,
+# and --resume-cleanup deletes only owned ids a window's kept output or observed set shows
+# created (creation_evidence). They are owned first, so an observed set that cannot take them
+# fails the call but leaves them owned, for cleanup to delete.
 own_unresolved() {
     : >"$RUN_DIR/new-owned" || return 1
     window_ids "$1" || return 1
@@ -1969,7 +2009,8 @@ own_unresolved() {
     LC_ALL=C sort -u "$RUN_DIR/owned" >"$RUN_DIR/owned.sorted" || return 1
     LC_ALL=C comm -23 "$RUN_DIR/ids.unresolved" "$RUN_DIR/owned.sorted" >"$RUN_DIR/new-owned" ||
         return 1
-    cat "$RUN_DIR/new-owned" >>"$RUN_DIR/owned"
+    cat "$RUN_DIR/new-owned" >>"$RUN_DIR/owned" || return 1
+    cat "$RUN_DIR/ids.unresolved" >>"$RUN_DIR/observed-created-$WINDOW_LABEL"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -2163,11 +2204,12 @@ open_window() {
 # It owns those alerts, and writes the ids it has just owned to $RUN_DIR/new-owned, on every
 # outcome: when the stop fails, from the earlier reads alone, since loadgen may still run; when
 # the final read fails, from those reads and whatever lines the failed read gave. Fails with
-# CLOSE_ERROR when the stop, the read or recording the owned ids failed. The stop and the read
-# are tracked apart: WINDOW_OPEN stays 1 while the stop is not confirmed, and WINDOW_UNREAD stays
-# 1 until the final output has been read and its alerts owned. An exit before then, as on INT or
-# TERM, leaves the window to cleanup, which reads the stopped loadgen's output again and owns
-# them; owning again adds no id that is owned already.
+# CLOSE_ERROR when the stop, the read, or recording the unresolved ids as owned or in the
+# window's observed set failed. The stop and the read are tracked apart: WINDOW_OPEN stays 1
+# while the stop is not confirmed, and WINDOW_UNREAD stays 1 until the final output has been read
+# and its alerts owned and added to the observed set. An exit before then, as on INT or TERM,
+# leaves the window to cleanup, which reads the stopped loadgen's output again and owns them;
+# owning again adds no id that is owned already.
 close_window() {
     local label="$WINDOW_LABEL" covered="" rc=0 stop_call="compose stop loadgen" found=1
     local stretches="covered late" stretch part counts status unknown=""
@@ -2262,10 +2304,11 @@ close_window() {
         info "window $label: the visits after the breakdown, through the stop, are unknown: extracting them from its final output failed (see $err)"
     fi
     if ! own_unresolved "$RUN_DIR/$label.log"; then
-        CLOSE_ERROR="recording the window's unresolved alert ids in $RUN_DIR/owned failed"
+        CLOSE_ERROR="recording the window's unresolved alert ids in $RUN_DIR/owned or in its observed set $RUN_DIR/observed-created-$label failed"
         return 1
     fi
-    # Last, once its alerts are owned: until here an exit leaves the window to cleanup.
+    # Last, once its alerts are owned and in the observed set: until here an exit leaves the
+    # window to cleanup.
     WINDOW_UNREAD=0
 }
 
@@ -2361,8 +2404,10 @@ check_families() {
     done
 }
 
-# A breakdown is the last stats snapshot before the deadline, and loadgen runs on until its
-# window closes. Each visit that fails logs one worker error line, so the failures after the
+# A breakdown is the latest cumulative stats snapshot in the first read of loadgen's output, from
+# a run's deadline on or from FLAG_OFF_MIN_SECONDS into the flag-off phase, that yields one
+# (breakdown_since). It is stamped at or after that time, and loadgen runs on until its window
+# closes. Each visit that fails logs one worker error line, so the failures after the
 # snapshot are the error lines of the late stretch close_window records. The checks below judge a
 # run through its stop, and fail with LATE_UNKNOWN when that stretch is unknown.
 LATE_UNKNOWN="the visits after the breakdown, through the stop, are unknown: the window's final output lacks the breakdown's stats line, or they could not be extracted from it"
@@ -2514,18 +2559,14 @@ readiness_once() {
 # verify_target_project CHECK: proves, read-only and before the run changes anything, that
 # BASE_URL is served by the reverse-proxy service of PROJECT, so every request through BASE_URL
 # and every Docker call of the run address one stack. It sends both readyz endpoints a GET whose
-# query carries a nonce of 16 random bytes, then reads the project's reverse-proxy log for an
-# access line of each request with status 200. The log is read every TARGET_STEP_SECONDS until
+# query carries a nonce of 16 random bytes, and each request must show with status 200 in an
+# access line of the project's reverse-proxy log. The log is read every TARGET_STEP_SECONDS until
 # TARGET_TIMEOUT_SECONDS have passed, each read bounded by the smaller of
-# LOG_PROBE_TIMEOUT_SECONDS and the time left, and none started once that time is up. Both lines
-# found: PASS CHECK. Otherwise FAIL CHECK, and abort ends the run: no nonce, a probe that does
-# not answer 200, a log read that fails, a log read cut off at its own bound
-# LOG_PROBE_TIMEOUT_SECONDS or before Docker answered any read of the check (Docker did not
-# answer), or no such line by the deadline, as when BASE_URL belongs to another stack. Only once
-# Docker has answered a read without both lines does a later read bounded by the time left and
-# cut off mean the deadline passed rather than that Docker did not answer: it ends the check
-# with the no-such-line reason, noting the cut-off. No reason quotes the log or a response. The
-# text is identical in e2e.sh, perf.sh and loadgen-check.sh.
+# LOG_PROBE_TIMEOUT_SECONDS and the time left. Both lines found: PASS CHECK; otherwise FAIL CHECK,
+# and abort ends the run. A read cut off at the time left after Docker answered an earlier read
+# means the deadline passed, and the check fails as not served; any other cut-off means Docker
+# did not answer. No reason quotes the log or a response. The function body is byte-identical in
+# e2e.sh, perf.sh and loadgen-check.sh, as harness-test.sh checks.
 verify_target_project() {
     local check="$1" nonce since path deadline left limit lines line rest found rc cut="" answered=0
     local status_re='^[0-9.]+" 200 '
@@ -2651,7 +2692,7 @@ acquire_run_lock() {
     LOCK_HELD=1
     # Written aside and renamed into place, so a run reading it finds all of it or none of it.
     if ! error="$( {
-        printf 'pid=%s\nhost=%s\nstarted=%s\nrun_dir=%s\n' "$$" "${HOSTNAME:-}" "$STARTED_AT" "$RUN_DIR" \
+        printf 'pid=%s\nhost=%s\nstarted=%s\nrun_dir=%s\n' "$$" "${HOSTNAME:-}" "$STARTED_AT" "${RUN_HOME:-$RUN_DIR}" \
             >"$LOCK_DIR/owner.new" && mv -f "$LOCK_DIR/owner.new" "$LOCK_DIR/owner"
     } 2>&1)"; then
         abort "run lock" "created $LOCK_DIR but could not record this run in it: $(join_lines <<<"$error")"
@@ -2870,9 +2911,11 @@ record_loadgen_cid_at_start() {
 # LOADGEN_TOUCHED, which a pause sets, goes back to 0, since the flag and loadgen are as at start;
 # with it left paused, cleanup unpauses it in place, and with it killed too late for Q, cleanup
 # recreates it, as no visit of it can still be in flight. A loadgen running with the flag off, or
-# stopped, has no alert work in flight, so its output is only kept. The created ids the kept
-# output never resolves and its left-in-place and unknown outcomes are reported, as INFO lines of
-# parsed fields only, as that workload's and not deleted.
+# stopped, is not drained: its output is only kept. Whether to drain is decided only from the flag
+# value read at start and whether loadgen was running, so a flag found off does not show that no
+# visit begun before it went off is still settling. The created ids the kept output never
+# resolves and its left-in-place and unknown outcomes are reported, as INFO lines of parsed fields
+# only, as that workload's and not deleted.
 secure_loadgen_at_start() {
     local check="loadgen at start" detail id
     if [[ "$LOADGEN_AT_START" == "no container" ]]; then
@@ -2990,8 +3033,9 @@ run_window() {
     fi
     pass "$prefix started: $STARTED_DETAIL"
     watch_progress "$label" "$deadline"
-    # Stats lines are cumulative since the container started, so the first one stamped at or
-    # after the deadline covers the whole run.
+    # Stats lines are cumulative since the container started. Each attempt reads the output from
+    # the deadline on and takes its latest cumulative stats line (extract_breakdown); the first
+    # attempt whose line carries a valid breakdown saves it, so the breakdown covers the whole run.
     if ! poll "$prefix breakdown" "$BREAKDOWN_TIMEOUT_SECONDS" "$BREAKDOWN_STEP_SECONDS" \
         breakdown_since "$(epoch_to_rfc3339 "$deadline")" "$RUN_DIR/breakdown-$label.json"; then
         return 1
@@ -3566,7 +3610,8 @@ finish_run() {
 
 # remaining_owned: writes the owned ids not yet deleted to $RUN_DIR/to-delete and prints their
 # number. Fails, printing no number, when a list cannot be read or written or the ids written
-# cannot be counted: an unread owned list must never pass for an empty one.
+# cannot be counted: an unread owned list must never pass for an empty one. A resume's RUN_DIR is
+# RESUME_JOURNAL, so it reads the copies of the lists open_resumed_run_dir checked.
 remaining_owned() {
     local count
     LC_ALL=C sort -u "$RUN_DIR/owned" >"$RUN_DIR/owned.sorted" || return 1
@@ -3591,7 +3636,8 @@ write_recovery_record() {
 }
 
 # resume_command: the command line, each value quoted for the shell, that deletes through
-# --resume-cleanup the owned alerts this run directory still holds.
+# --resume-cleanup the owned alerts this run directory still holds: RUN_HOME, the run directory a
+# resume works for, or else RUN_DIR.
 resume_command() {
     local file text
     printf -v text 'scripts/portfolio-insights/loadgen-check.sh --project %q --base-url %q' \
@@ -3599,18 +3645,20 @@ resume_command() {
     for file in "${COMPOSE_FILES[@]}"; do
         printf -v text '%s --compose-file %q' "$text" "$file"
     done
-    printf '%s --resume-cleanup %q\n' "$text" "$RUN_DIR"
+    printf '%s --resume-cleanup %q\n' "$text" "${RUN_HOME:-$RUN_DIR}"
 }
 
 # delete_remaining COUNT: DELETEs every owned id not yet deleted, the COUNT lines remaining_owned
 # wrote to $RUN_DIR/to-delete, each a canonical UUID; a line that is not one, which only an edited
-# run directory can hold, is refused and never sent. 204 and 404 are clean once the id is added to
-# the deleted list; an id that list cannot record stays left, as do the lines a failed read of
-# to-delete never reached. A transport error is retried as CLEANUP_RETRY_ATTEMPTS sets out; any
-# other outcome is printed with its id and status. Sets CLEANUP_LEFT to the number left in place,
-# and CLEANUP_REFUSED to how many of those were refused.
+# run directory can hold, is refused and never sent. So, in a resume, is an id the run's creation
+# evidence, RESUME_JOURNAL/created, does not hold. 204 and 404 are clean once the id is added to
+# the deleted list, DELETED_LIST, in a resume the run directory's own, or else RUN_DIR/deleted; an
+# id that list cannot record stays left, as do the lines a failed read of to-delete never
+# reached. A transport error is retried as CLEANUP_RETRY_ATTEMPTS sets out; any other outcome is
+# printed with its id and status. Sets CLEANUP_LEFT to the number left in place, and
+# CLEANUP_REFUSED to how many of those were refused.
 delete_remaining() {
-    local id attempt line=0 transport=0
+    local id attempt line=0 transport=0 deleted="${DELETED_LIST:-$RUN_DIR/deleted}"
     CLEANUP_LEFT=0
     CLEANUP_REFUSED=0
     while IFS= read -r id; do
@@ -3618,6 +3666,12 @@ delete_remaining() {
         if [[ ! "$id" =~ $UUID_RE ]]; then
             # The line is not printed: it is not an id loadgen logged, so it may be any text.
             info "cleanup refused line $line of $RUN_DIR/to-delete: not a canonical alert id, never sent"
+            CLEANUP_LEFT=$((CLEANUP_LEFT + 1))
+            CLEANUP_REFUSED=$((CLEANUP_REFUSED + 1))
+            continue
+        fi
+        if [[ -n "${RESUME_JOURNAL:-}" ]] && ! grep -qxF -e "$id" "$RESUME_JOURNAL/created"; then
+            info "cleanup refused alert $id: no kept output or observed set of run A, run B or the flag-off phase shows it created, never sent"
             CLEANUP_LEFT=$((CLEANUP_LEFT + 1))
             CLEANUP_REFUSED=$((CLEANUP_REFUSED + 1))
             continue
@@ -3639,8 +3693,8 @@ delete_remaining() {
                 transport=0
                 # The alert is gone. An id the deleted list cannot record still counts as left, so
                 # the check fails and a resume sends its DELETE again, which a 404 answers cleanly.
-                if ! echo "$id" >>"$RUN_DIR/deleted"; then
-                    info "cleanup left alert $id: gone (status $HTTP_STATUS), but $RUN_DIR/deleted could not record it; a resume DELETEs it again"
+                if ! echo "$id" >>"$deleted"; then
+                    info "cleanup left alert $id: gone (status $HTTP_STATUS), but $deleted could not record it; a resume DELETEs it again"
                     CLEANUP_LEFT=$((CLEANUP_LEFT + 1))
                 fi
                 ;;
@@ -3731,7 +3785,7 @@ cleanup() {
         if [[ $CLEANUP_LEFT -gt 0 ]]; then
             problems="${problems:+$problems; }$CLEANUP_LEFT owned alerts left in place"
         fi
-        # Refused lines are not ids, so a later run could not delete them either.
+        # A later resume would refuse the refused lines and ids again.
         if [[ $CLEANUP_LEFT -gt $CLEANUP_REFUSED ]]; then
             info "cleanup: to delete the owned alerts left, and only those, run: $(resume_command)"
         fi
@@ -3785,7 +3839,7 @@ cleanup() {
     else
         fail "cleanup" "$problems"
     fi
-    info "run dir $RUN_DIR"
+    info "run dir ${RUN_HOME:-$RUN_DIR}"
     echo "SUMMARY $passed passed, $failed failed"
     if [[ $rc -eq 0 && $failed -gt 0 ]]; then
         rc=1
@@ -3816,12 +3870,494 @@ resume_refused() {
     exit 2
 }
 
+# on_windows: whether this shell runs on Windows, under Git Bash, MSYS2 or Cygwin. There the
+# owner and mode stat shows for an entry do not tell who may change it; its Windows ACL does.
+on_windows() {
+    local system
+    # OSTYPE answers without a process, which is slow to start there.
+    if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
+        return 0
+    fi
+    system="$(uname -s 2>/dev/null)" || system=""
+    case "$system" in
+        MINGW* | MSYS* | CYGWIN*) return 0 ;;
+    esac
+    return 1
+}
+
+# windows_user_sid: prints the SID of the Windows account this shell runs as, read with
+# whoami.exe from the Windows system directory (cygpath -S), since the whoami Git Bash puts first
+# on PATH prints no SID. Fails, printing nothing, when either cannot be run or whoami prints
+# anything but one account and its SID.
+windows_user_sid() {
+    local system out sid_re='^"[^"]+","(S-1-[0-9]+(-[0-9]+)+)"$'
+    if ! system="$(cygpath -u -S 2>/dev/null)"; then
+        return 1
+    fi
+    # Git Bash would rewrite /user and the other options into Windows paths.
+    if ! out="$(MSYS2_ARG_CONV_EXCL='*' "$system/whoami.exe" /user /fo csv /nh 2>/dev/null |
+        tr -d '\r')" || [[ ! "$out" =~ $sid_re ]]; then
+        return 1
+    fi
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# path_dacl PATH [link]: prints the DACL of PATH as icacls.exe /save stores it, in SDDL, a line
+# that starts with D:; with link, that of a symbolic link or junction itself rather than of what it
+# points to (icacls /L). icacls writes it, as UTF-16, to a file in a directory mktemp -d makes in
+# this user's local application data Temp folder (cygpath -F 28, CSIDL_LOCAL_APPDATA), never
+# under TMPDIR, since a file in a TMPDIR other accounts may modify could be replaced before it is
+# read; the directory is removed once read. That folder is taken as private as Windows makes it,
+# granting only this user, SYSTEM and Administrators, as the POSIX walk takes root's directories.
+# Fails, printing nothing, when cygpath, mktemp or icacls from the Windows system directory
+# cannot be run or fails, cygpath names no absolute local application data folder, or icacls's
+# output holds no DACL.
+path_dacl() {
+    local system win local_data probe sddl="" read_rc=1
+    local -a options=(/q)
+    if [[ "${2:-}" == "link" ]]; then
+        options=(/L /q)
+    fi
+    # cygpath -F prints nothing, and still exits 0, for a folder it cannot find.
+    if ! system="$(cygpath -u -S 2>/dev/null)" || ! win="$(cygpath -w -- "$1" 2>/dev/null)" ||
+        ! local_data="$(cygpath -u -F 28 2>/dev/null)" || [[ "$local_data" != /* ]] ||
+        ! probe="$(mktemp -d "$local_data/Temp/pi-dacl.XXXXXX" 2>/dev/null)"; then
+        return 1
+    fi
+    # Git Bash would rewrite /save and the other options into Windows paths.
+    if MSYS2_ARG_CONV_EXCL='*' "$system/icacls.exe" "$win" /save "$(cygpath -w -- "$probe/dacl")" \
+        "${options[@]}" >/dev/null 2>&1; then
+        # Line 1 names the entry, line 2 holds its DACL.
+        sddl="$(tr -d '\000\r' <"$probe/dacl" 2>/dev/null | sed -n '2p')" && read_rc=0
+    fi
+    rm -rf -- "$probe"
+    if [[ $read_rc -ne 0 || "$sddl" != D:* ]]; then
+        return 1
+    fi
+    printf '%s\n' "$sddl"
+}
+
+# dacl_untrusted_rights SDDL SID: prints, as a decimal number, the access rights the DACL in SDDL
+# grants over the entry itself to accounts other than SID, the local system (SY), the
+# Administrators group (BA) and TrustedInstaller: those of every allow ACE for another account.
+# Deny ACEs, which only take rights away, are skipped, as are inherit-only ones (IO), which apply
+# only to entries later made inside a directory. A null DACL (NO_ACCESS_CONTROL) grants every
+# right; a SACL that may follow the DACL (S:) is not read. Rights are a hexadecimal mask or SDDL
+# right codes, generic ones kept as they are. Fails, printing nothing, on text it cannot read in
+# full: an ACE type, flag, right or account it does not know, or a conditional ACE.
+dacl_untrusted_rights() {
+    local rest="$1" type flags rights account mask=0 ace_mask right inherit_only i
+    local trusted_installer="S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    local ace_re='^\(([A-Z]+);([A-Z]*);([0-9A-Za-z]+);[^();]*;[^();]*;([A-Z]{2}|S-1-[0-9]+(-[0-9]+)*)\)'
+    if [[ ! "$rest" =~ ^D:((P|AI|AR|NO_ACCESS_CONTROL)*)(.*)$ ]]; then
+        return 1
+    fi
+    if [[ "${BASH_REMATCH[1]}" == *NO_ACCESS_CONTROL* ]]; then
+        echo $((16#FFFFFFFF))
+        return 0
+    fi
+    rest="${BASH_REMATCH[3]}"
+    while [[ "$rest" == \(* ]]; do
+        if [[ ! "$rest" =~ $ace_re ]]; then
+            return 1
+        fi
+        type="${BASH_REMATCH[1]}"
+        flags="${BASH_REMATCH[2]}"
+        rights="${BASH_REMATCH[3]}"
+        account="${BASH_REMATCH[4]}"
+        rest="${rest:${#BASH_REMATCH[0]}}"
+        inherit_only=0
+        if ((${#flags} % 2 != 0)); then
+            return 1
+        fi
+        for ((i = 0; i < ${#flags}; i += 2)); do
+            case "${flags:i:2}" in
+                IO) inherit_only=1 ;;
+                OI | CI | NP | ID | SA | FA | TP | CR) ;;
+                *) return 1 ;;
+            esac
+        done
+        if [[ "$rights" =~ ^0[xX][0-9A-Fa-f]{1,8}$ ]]; then
+            ace_mask=$((16#${rights:2}))
+        elif ((${#rights} % 2 == 0)); then
+            ace_mask=0
+            for ((i = 0; i < ${#rights}; i += 2)); do
+                case "${rights:i:2}" in
+                    CC) right=16#1 ;;
+                    DC) right=16#2 ;;
+                    LC) right=16#4 ;;
+                    SW) right=16#8 ;;
+                    RP) right=16#10 ;;
+                    WP) right=16#20 ;;
+                    DT) right=16#40 ;;
+                    LO) right=16#80 ;;
+                    CR) right=16#100 ;;
+                    SD) right=16#10000 ;;
+                    RC) right=16#20000 ;;
+                    WD) right=16#40000 ;;
+                    WO) right=16#80000 ;;
+                    GA) right=16#10000000 ;;
+                    GX) right=16#20000000 ;;
+                    GW) right=16#40000000 ;;
+                    GR) right=16#80000000 ;;
+                    FA) right=16#1F01FF ;;
+                    FR) right=16#120089 ;;
+                    FW) right=16#120116 ;;
+                    FX) right=16#1200A0 ;;
+                    *) return 1 ;;
+                esac
+                ace_mask=$((ace_mask | right))
+            done
+        else
+            return 1
+        fi
+        case "$type" in
+            A | OA | XA | ZA) ;;
+            D | OD | XD) continue ;;
+            *) return 1 ;;
+        esac
+        if [[ $inherit_only -eq 1 ]]; then
+            continue
+        fi
+        case "$account" in
+            "$2" | SY | S-1-5-18 | BA | S-1-5-32-544 | "$trusted_installer") ;;
+            *) mask=$((mask | ace_mask)) ;;
+        esac
+    done
+    if [[ -n "$rest" && "$rest" != S:* ]]; then
+        return 1
+    fi
+    echo "$mask"
+}
+
+# windows_acl_trusted PATH entry|link|ancestor: whether the Windows ACL of PATH grants accounts
+# other than this user, SYSTEM, Administrators and TrustedInstaller (dacl_untrusted_rights) no
+# right that lets them change what a run reads there. An entry, a run's directory or one of its
+# files, and a link, whose own ACL is read (path_dacl link), must grant them no right to write or
+# append data or add entries (0x2, 0x4), to write extended attributes or attributes (0x10,
+# 0x100), to delete it or entries in it (DELETE, 0x40), to change its ACL or owner (WRITE_DAC,
+# WRITE_OWNER), nor GENERIC_ALL, GENERIC_WRITE or MAXIMUM_ALLOWED. A directory above one must
+# grant them no right to delete, rename or reassign it or an entry in it (DELETE, 0x40, WRITE_DAC,
+# WRITE_OWNER, GENERIC_ALL, MAXIMUM_ALLOWED); adding entries to it replaces none. Windows does not
+# show an entry's owner through icacls /save, so the ACL stands for it: another account's entry
+# can only be in a directory that let it add one, which no run directory does. Fails when the
+# ACL cannot be read or parsed, setting WINDOWS_ACL_PROBLEM, fixed text that follows "whose
+# Windows ACL", to why.
+windows_acl_trusted() {
+    local sid sddl rights forbidden=$((16#520D0156)) how=""
+    WINDOWS_ACL_PROBLEM=""
+    case "$2" in
+        ancestor) forbidden=$((16#120D0040)) ;;
+        link) how="link" ;;
+    esac
+    if ! sid="$(windows_user_sid)" || ! sddl="$(path_dacl "$1" "$how")"; then
+        WINDOWS_ACL_PROBLEM="could not be read"
+        return 1
+    fi
+    if ! rights="$(dacl_untrusted_rights "$sddl" "$sid")"; then
+        WINDOWS_ACL_PROBLEM="could not be parsed"
+        return 1
+    fi
+    if ((rights & forbidden)) && [[ "$2" == "ancestor" ]]; then
+        WINDOWS_ACL_PROBLEM="lets an account other than this user, SYSTEM, Administrators or TrustedInstaller delete, rename or reassign what it holds"
+        return 1
+    fi
+    if ((rights & forbidden)); then
+        WINDOWS_ACL_PROBLEM="lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it"
+        return 1
+    fi
+}
+
+# trusted_entry PATH d|f [SEALED]: whether PATH is state of a run that only this user can have
+# written: a directory (d) or a regular file (f) that is not a symbolic link, is owned by this
+# user, has no other hard link when it is a file, and is writable by neither its group nor others.
+# The mode of a file in a directory that grants them no access at all (SEALED 1), as mktemp -d
+# makes it, does not count, since they cannot reach it. On Linux, a POSIX ACL entry granting write
+# access shows in the group bits, which then hold the ACL mask, so it is refused too. Git Bash
+# shows every NTFS entry as this user's, with mode 755 or 644 and no ACL (noacl), so on Windows
+# its Windows ACL must also let no other account change it (windows_acl_trusted), SEALED or not,
+# since Windows lets an account open a file by its path whatever the directories above grant.
+# Sets TRUST_MODE to the octal mode of an entry it trusts and TRUST_ID to its device, inode and
+# link count, which tell whether a later look at PATH finds the same entry; otherwise
+# TRUST_PROBLEM, fixed text, says why not.
+trusted_entry() {
+    local facts links mode id type
+    TRUST_MODE=""
+    TRUST_ID=""
+    TRUST_PROBLEM=""
+    if [[ -L "$1" ]]; then
+        TRUST_PROBLEM="is a symbolic link"
+        return 1
+    fi
+    if [[ ! -e "$1" ]]; then
+        TRUST_PROBLEM="does not exist"
+        return 1
+    fi
+    # stat does not follow a link. GNU stat names an empty regular file "regular empty file".
+    if ! facts="$(LC_ALL=C stat -c '%h %a %d:%i:%h %F' -- "$1" 2>/dev/null)"; then
+        TRUST_PROBLEM="could not be inspected"
+        return 1
+    fi
+    read -r links mode id type <<<"$facts"
+    if [[ ! "$links" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]+$ || ! "$id" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]; then
+        TRUST_PROBLEM="could not be inspected"
+        return 1
+    fi
+    case "$2:$type" in
+        "d:directory" | "f:regular file" | "f:regular empty file") ;;
+        d:*)
+            TRUST_PROBLEM="is not a directory"
+            return 1
+            ;;
+        *)
+            TRUST_PROBLEM="is not a regular file"
+            return 1
+            ;;
+    esac
+    if [[ ! -O "$1" ]]; then
+        TRUST_PROBLEM="is not owned by this user"
+        return 1
+    fi
+    if [[ "$2" == "f" && "$links" != "1" ]]; then
+        TRUST_PROBLEM="has another hard link"
+        return 1
+    fi
+    if [[ "${3:-0}" != "1" ]] && ((8#$mode & 8#022)); then
+        TRUST_PROBLEM="is writable by its group or others"
+        return 1
+    fi
+    if on_windows && ! windows_acl_trusted "$1" entry; then
+        TRUST_PROBLEM="has a Windows ACL that $WINDOWS_ACL_PROBLEM"
+        return 1
+    fi
+    TRUST_MODE="$mode"
+    TRUST_ID="$id"
+}
+
+# trusted_ancestors DIR: whether DIR, a physical path, and every directory above it let no user
+# but this one or root replace what they hold: each owned by one of them, and writable by neither
+# its group nor others unless sticky, as /tmp is, which lets only an entry's owner rename or
+# remove it. On Windows, where Git Bash shows every one as this user's, each must instead have a
+# Windows ACL that lets no other account delete, rename or reassign what it holds
+# (windows_acl_trusted ancestor), up the Windows path, since Git Bash's / is its own install
+# directory, to the root of its drive or share. Otherwise sets TRUST_PROBLEM, which names the
+# directory and the broken rule.
+trusted_ancestors() {
+    local dir="$1" facts uid mode
+    if on_windows; then
+        if ! dir="$(cygpath -m -- "$1" 2>/dev/null)" || [[ "$dir" != [A-Za-z]:/* && "$dir" != //?*/?* ]]; then
+            TRUST_PROBLEM="is under $1, whose Windows path could not be read"
+            return 1
+        fi
+        while :; do
+            if ! windows_acl_trusted "$dir" ancestor; then
+                TRUST_PROBLEM="is under $dir, whose Windows ACL $WINDOWS_ACL_PROBLEM"
+                return 1
+            fi
+            if [[ "$dir" =~ ^[A-Za-z]:/?$ || "$dir" =~ ^//[^/]+/[^/]+/?$ ]]; then
+                return 0
+            fi
+            dir="${dir%/}"
+            dir="${dir%/*}"
+            if [[ "$dir" =~ ^[A-Za-z]:$ ]]; then
+                dir="$dir/"
+            fi
+        done
+    fi
+    while :; do
+        if ! facts="$(LC_ALL=C stat -c '%u %a' -- "$dir" 2>/dev/null)" ||
+            ! read -r uid mode <<<"$facts" || [[ ! "$uid" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]+$ ]]; then
+            TRUST_PROBLEM="is under $dir, which could not be inspected"
+            return 1
+        fi
+        if [[ "$uid" != "$EUID" && "$uid" != "0" ]]; then
+            TRUST_PROBLEM="is under $dir, which a user other than this one or root owns"
+            return 1
+        fi
+        if ((8#$mode & 8#022)) && ! ((8#$mode & 8#1000)); then
+            TRUST_PROBLEM="is under $dir, which its group or others may write and which is not sticky"
+            return 1
+        fi
+        if [[ "$dir" == "/" ]]; then
+            return 0
+        fi
+        dir="${dir%/*}"
+        dir="${dir:-/}"
+    done
+}
+
+# trusted_location DIR: whether DIR, as given, names a directory that no user but this one or root
+# can replace while a run reads it: each symbolic link the given path runs through must be one
+# only they can change, on Windows one whose own Windows ACL lets no other account change it
+# (windows_acl_trusted link), elsewhere one this user or root owns, and the directory holding it
+# must pass trusted_ancestors; so must every directory above DIR's physical path, which DIR is
+# then resolved to, without symbolic links (cd -P, pwd -P). Sets TRUST_PATH to that path, for
+# every later read or write, when it does; otherwise TRUST_PROBLEM names the link or directory
+# and the broken rule. The caller checks DIR itself (trusted_entry).
+trusted_location() {
+    local path=. part holder owner
+    local -a parts=()
+    TRUST_PATH=""
+    TRUST_PROBLEM=""
+    if [[ "$1" == *$'\n'* ]]; then
+        TRUST_PROBLEM="could not be resolved to a physical path"
+        return 1
+    fi
+    if [[ "$1" == /* ]]; then
+        path=""
+    fi
+    IFS=/ read -r -a parts <<<"$1"
+    # Each prefix of the path as given, as the system resolves it, from the first part on.
+    for part in "${parts[@]}"; do
+        if [[ -z "$part" || "$part" == "." ]]; then
+            continue
+        fi
+        path="$path/$part"
+        if [[ ! -L "$path" ]]; then
+            continue
+        fi
+        if on_windows && ! windows_acl_trusted "$path" link; then
+            TRUST_PROBLEM="is reached through the symbolic link $path, whose Windows ACL $WINDOWS_ACL_PROBLEM"
+            return 1
+        fi
+        if ! on_windows; then
+            if ! owner="$(LC_ALL=C stat -c '%u' -- "$path" 2>/dev/null)" || [[ ! "$owner" =~ ^[0-9]+$ ]]; then
+                TRUST_PROBLEM="is reached through the symbolic link $path, which could not be inspected"
+                return 1
+            fi
+            if [[ "$owner" != "$EUID" && "$owner" != "0" ]]; then
+                TRUST_PROBLEM="is reached through the symbolic link $path, which a user other than this one or root owns"
+                return 1
+            fi
+        fi
+        if ! holder="$(cd -P -- "${path%/*}/" 2>/dev/null && pwd -P)" || ! trusted_ancestors "$holder"; then
+            TRUST_PROBLEM="${TRUST_PROBLEM:-is reached through the symbolic link $path, whose directory could not be resolved}"
+            return 1
+        fi
+    done
+    if ! TRUST_PATH="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || [[ "$TRUST_PATH" != /* ]]; then
+        TRUST_PATH=""
+        TRUST_PROBLEM="could not be resolved to a physical path"
+        return 1
+    fi
+    holder="${TRUST_PATH%/*}"
+    if [[ "$TRUST_PATH" != "/" ]] && ! trusted_ancestors "${holder:-/}"; then
+        TRUST_PATH=""
+        return 1
+    fi
+}
+
+# trusted_copy SOURCE COPY [SEALED]: copies SOURCE, a regular file trusted_entry trusts (SEALED as
+# there), to COPY, then looks at SOURCE again: COPY holds what was checked only when the entry
+# found there is still trusted and is the same one, by device, inode and link count (TRUST_ID).
+# Otherwise SOURCE was replaced, or made into what is not trusted, while it was copied, and it
+# fails, as it does when the copy fails, setting TRUST_PROBLEM.
+trusted_copy() {
+    local before
+    if ! trusted_entry "$1" f "${3:-0}"; then
+        return 1
+    fi
+    before="$TRUST_ID"
+    if ! cat -- "$1" >"$2" 2>/dev/null; then
+        TRUST_PROBLEM="could not be copied"
+        return 1
+    fi
+    if ! trusted_entry "$1" f "${3:-0}"; then
+        return 1
+    fi
+    if [[ "$TRUST_ID" != "$before" ]]; then
+        TRUST_PROBLEM="was replaced while it was copied"
+        return 1
+    fi
+}
+
+# creation_evidence DIR: the ids, canonical and lower-cased, one per line, that the run in run
+# directory DIR saw created in the windows whose alerts it owns, A, B and B-flag-off: in their
+# observed sets, observed-created-LABEL, and in their kept output, LABEL.log. Every id a run owns
+# is there (own_unresolved, audit_owned_ids) except one own_unresolved owned while the window's
+# observed set could not take it, once a later close of that window rewrote LABEL.log from output
+# without its create. A resume refuses such an id ("cleanup refused alert", delete_remaining),
+# while the run's own EXIT cleanup, which checks no evidence, still deletes it. The at-start
+# output is not read: the ids found there are reported, never owned. Fails when one of those
+# files cannot be read.
+creation_evidence() {
+    local label
+    for label in A B B-flag-off; do
+        if [[ -e "$1/observed-created-$label" ]]; then
+            canonical_ids <"$1/observed-created-$label" || return 1
+        fi
+        if [[ -e "$1/$label.log" ]]; then
+            created_ids "$1/$label.log" || return 1
+        fi
+    done
+}
+
 # open_resumed_run_dir: makes RESUME_RUN_DIR the run directory once it holds the recovery record
-# of a run against this --project and --base-url, and that run's owned and deleted lists.
+# of a run against this --project and --base-url, and that run's owned and deleted lists, and
+# once it, those files and the creation evidence it keeps (creation_evidence) are state only this
+# user can have written (trusted_entry), at a location where only this user or root can replace
+# it (trusted_location), by whose physical path it is named from then on. It copies that record,
+# those lists and that evidence into RESUME_JOURNAL, a directory it makes with mktemp -d in the
+# run directory and leaves there, each file checked again once copied (trusted_copy), so a file
+# replaced at any time after its check changes nothing the resume reads. The resume then works in
+# RESUME_JOURNAL alone, as its RUN_DIR: it reads only those copies, writes every working file
+# there, where no name can have been planted, and deletes only owned ids the evidence shows
+# created. The deleted list it adds to, DELETED_LIST, is the run directory's own, and RUN_HOME,
+# which resume commands and the run's report name, the run directory. A run directory whose
+# copies hold undeleted owned ids, but none the evidence shows, is refused. Each refusal names, in
+# fixed text, the file and the broken rule.
 open_resumed_run_dir() {
-    local verdict list
-    if [[ ! -f "$RESUME_RUN_DIR/recovery" || ! -r "$RESUME_RUN_DIR/recovery" ]]; then
+    local dir="$RESUME_RUN_DIR" verdict list label file sealed=0
+    local -a evidence=()
+    # A trailing slash would make the link test read the directory a link points to.
+    while [[ "$dir" == */ && "$dir" != / ]]; do
+        dir="${dir%/}"
+    done
+    if ! trusted_entry "$dir" d; then
+        resume_refused "the run directory $TRUST_PROBLEM"
+    fi
+    if (((8#$TRUST_MODE & 8#077) == 0)); then
+        sealed=1
+    fi
+    if ! trusted_location "$dir"; then
+        resume_refused "the run directory $TRUST_PROBLEM"
+    fi
+    dir="$TRUST_PATH"
+    if [[ ! -L "$dir/recovery" ]] && [[ ! -f "$dir/recovery" || ! -r "$dir/recovery" ]]; then
         resume_refused "it holds no readable recovery record"
+    fi
+    if ! trusted_entry "$dir/recovery" f "$sealed"; then
+        resume_refused "its recovery record $TRUST_PROBLEM"
+    fi
+    for list in owned deleted; do
+        if [[ ! -L "$dir/$list" ]] && [[ ! -f "$dir/$list" || ! -r "$dir/$list" ]]; then
+            resume_refused "its $list list is missing or unreadable"
+        fi
+        if ! trusted_entry "$dir/$list" f "$sealed"; then
+            resume_refused "its $list list $TRUST_PROBLEM"
+        fi
+    done
+    if [[ ! -w "$dir" || ! -w "$dir/deleted" ]]; then
+        resume_refused "it is not writable, so no deletion could be recorded"
+    fi
+    for label in A B B-flag-off; do
+        for file in "observed-created-$label" "$label.log"; do
+            if [[ -e "$dir/$file" || -L "$dir/$file" ]]; then
+                if ! trusted_entry "$dir/$file" f "$sealed"; then
+                    resume_refused "its file $file $TRUST_PROBLEM"
+                fi
+                evidence+=("$file")
+            fi
+        done
+    done
+    if ! RESUME_JOURNAL="$(mktemp -d "$dir/resume.XXXXXX" 2>/dev/null)"; then
+        resume_refused "no directory for the copies of its lists could be made in it"
+    fi
+    if ! trusted_entry "$RESUME_JOURNAL" d; then
+        resume_refused "the directory $RESUME_JOURNAL made for the copies of its lists $TRUST_PROBLEM"
+    fi
+    if ! trusted_copy "$dir/recovery" "$RESUME_JOURNAL/recovery" "$sealed"; then
+        resume_refused "its recovery record $TRUST_PROBLEM"
     fi
     # Compared inside jq, so no value of the record is printed: an edited record may hold any text.
     verdict="$(MSYS_NO_PATHCONV=1 jq -r --arg project "$PROJECT" --arg baseUrl "$BASE_URL" '
@@ -3830,7 +4366,7 @@ open_resumed_run_dir() {
         then "malformed"
         elif .project != $project then "project"
         elif .baseUrl != $baseUrl then "base-url"
-        else "match" end' <"$RESUME_RUN_DIR/recovery" 2>/dev/null | tr -d '\r')" || verdict=""
+        else "match" end' <"$RESUME_JOURNAL/recovery" 2>/dev/null | tr -d '\r')" || verdict=""
     case "$verdict" in
         match) ;;
         project) resume_refused "its run was against another Compose project than --project" ;;
@@ -3838,29 +4374,50 @@ open_resumed_run_dir() {
         *) resume_refused "its recovery record is not one this script writes" ;;
     esac
     for list in owned deleted; do
-        if [[ ! -f "$RESUME_RUN_DIR/$list" || ! -r "$RESUME_RUN_DIR/$list" ]]; then
-            resume_refused "its $list list is missing or unreadable"
+        if ! trusted_copy "$dir/$list" "$RESUME_JOURNAL/$list" "$sealed"; then
+            resume_refused "its $list list $TRUST_PROBLEM"
         fi
     done
-    if [[ ! -w "$RESUME_RUN_DIR" || ! -w "$RESUME_RUN_DIR/deleted" ]]; then
-        resume_refused "it is not writable, so no deletion could be recorded"
+    for file in "${evidence[@]}"; do
+        if ! trusted_copy "$dir/$file" "$RESUME_JOURNAL/$file" "$sealed"; then
+            resume_refused "its file $file $TRUST_PROBLEM"
+        fi
+    done
+    if ! { creation_evidence "$RESUME_JOURNAL" | LC_ALL=C sort -u; } >"$RESUME_JOURNAL/created" 2>/dev/null; then
+        resume_refused "its creation evidence could not be read from the copies in $RESUME_JOURNAL"
     fi
-    RUN_DIR="$RESUME_RUN_DIR"
+    # Undeleted owned ids that the evidence shows none of created leave nothing to delete, so the
+    # flag is neither read nor switched for them. With one it shows, cleanup refuses the others.
+    if ! LC_ALL=C sort -u -- "$RESUME_JOURNAL/owned" >"$RESUME_JOURNAL/owned.sorted" 2>/dev/null ||
+        ! LC_ALL=C sort -u -- "$RESUME_JOURNAL/deleted" >"$RESUME_JOURNAL/deleted.sorted" 2>/dev/null ||
+        ! LC_ALL=C comm -23 -- "$RESUME_JOURNAL/owned.sorted" "$RESUME_JOURNAL/deleted.sorted" \
+            >"$RESUME_JOURNAL/undeleted" 2>/dev/null; then
+        resume_refused "the copies of its lists in $RESUME_JOURNAL could not be compared"
+    fi
+    if [[ -s "$RESUME_JOURNAL/undeleted" ]] &&
+        ! grep -qxF -f "$RESUME_JOURNAL/created" -- "$RESUME_JOURNAL/undeleted"; then
+        resume_refused "none of the owned alerts it has not deleted is shown created by a kept output or observed set of run A, run B or the flag-off phase"
+    fi
+    RUN_HOME="$dir"
+    DELETED_LIST="$dir/deleted"
+    RUN_DIR="$RESUME_JOURNAL"
 }
 
-# resume_origin_bound: refuses the resume through resume_refused unless --base-url reaches the
-# reverse proxy of the Compose project --project names, so that no request of the resume can
-# switch another stack's flag or record its 404s as deletions while the alerts stay in this one.
-# The project must run its reverse-proxy service, and docker compose port must print where its
-# port 80 is published as HOST:PORT, Compose's form for the first binding, with an IPv6 HOST
-# unbracketed. PORT must be the base URL's port: the one it names, else 80 for http:// and 443 for
-# https://. HOST must be the base URL's host; or a wildcard, 0.0.0.0 or ::, when that host is
-# localhost, 127.0.0.1 or [::1]; or 127.0.0.1 or ::1 when it is localhost. Nothing shows that any
-# other base URL host reaches the binding, so any other pair is refused. Each Docker call has
-# ended within DOCKER_CALL_TIMEOUT_SECONDS (hard_timeout), and its errors go to compose.log in the
-# run directory. The reasons are fixed text: no output of Docker is printed until validated.
+# resume_origin_bound: refuses the resume through resume_refused unless Docker shows port 80 of
+# the reverse proxy of the Compose project --project names published on the address and port
+# --base-url names. The project must run its reverse-proxy service, and docker compose port must
+# print where its port 80 is published as HOST:PORT, Compose's form for the first binding, with an
+# IPv6 HOST unbracketed. PORT must be the base URL's port: the one it names, else 80 for http://
+# and 443 for https://. HOST must be the base URL's host; or a wildcard, 0.0.0.0 or ::, when that
+# host is localhost, 127.0.0.1 or [::1]; or 127.0.0.1 or ::1 when it is localhost. Nothing ties
+# any other base URL host to the binding, so any other pair is refused. It compares the two
+# addresses and sends no request, so it does not show that --base-url reaches that reverse proxy:
+# a proxy, port forward or hosts entry on this host that sends the address elsewhere goes
+# unnoticed. Each Docker call has ended within DOCKER_CALL_TIMEOUT_SECONDS (hard_timeout), and its
+# errors go to compose.log in RUN_DIR, the resume's RESUME_JOURNAL. The reasons are fixed text: no
+# output of Docker is printed until validated.
 resume_origin_bound() {
-    local running published bound_host bound_port authority host port reaches rc=0
+    local running published bound_host bound_port authority host port matches rc=0
     running="$(running_services)" || rc=$?
     if [[ $rc -ne 0 ]]; then
         resume_refused "$(docker_problem "listing the running services of --project" "$rc" "$DOCKER_CALL_TIMEOUT_SECONDS")"
@@ -3903,16 +4460,17 @@ resume_origin_bound() {
     if ((10#$bound_port != 10#$port)); then
         resume_refused "port 80 of reverse-proxy in --project is published on another port than --base-url names"
     fi
-    # The binding hosts besides its own that the base URL's host reaches.
+    # The binding hosts besides its own that the base URL's host matches: a wildcard binding takes
+    # every address of this host, and localhost names its loopback addresses.
     case "$host" in
-        localhost) reaches="0.0.0.0 :: 127.0.0.1 ::1" ;;
-        127.0.0.1 | ::1) reaches="0.0.0.0 ::" ;;
-        *) reaches="" ;;
+        localhost) matches="0.0.0.0 :: 127.0.0.1 ::1" ;;
+        127.0.0.1 | ::1) matches="0.0.0.0 ::" ;;
+        *) matches="" ;;
     esac
-    if [[ "$bound_host" != "$host" && " $reaches " != *" $bound_host "* ]]; then
+    if [[ "$bound_host" != "$host" && " $matches " != *" $bound_host "* ]]; then
         resume_refused "port 80 of reverse-proxy in --project is published on a host address that --base-url is not shown to reach"
     fi
-    info "resume: --base-url reaches reverse-proxy of project [$PROJECT], port 80 published at $published"
+    info "resume: reverse-proxy of project [$PROJECT] has port 80 published at $published, matching --base-url"
 }
 
 # resume_exit: the EXIT trap of a --resume-cleanup run from its run lock until cleanup takes
@@ -3938,11 +4496,12 @@ resume_exit() {
     exit "$rc"
 }
 
-# resume_cleanup: the --resume-cleanup run. It checks that --base-url is the origin of --project
-# (resume_origin_bound), takes the project's run lock (acquire_run_lock), since a resume
-# alongside a run or another resume on the project would toggle the same flag and could take the
-# other's test value for the one to restore, and reads the flag, then ends through cleanup, which
-# DELETEs by id the owned ids of the run directory no earlier cleanup deleted, switching the flag
+# resume_cleanup: the --resume-cleanup run. It checks that Docker publishes port 80 of the
+# reverse proxy of --project at the address --base-url names (resume_origin_bound), takes the
+# project's run lock (acquire_run_lock), since a resume alongside a run or another resume on the
+# project would toggle the same flag and could take the other's test value for the one to
+# restore, and reads the flag, then ends through cleanup, which DELETEs by id the owned ids of
+# the run directory no earlier cleanup deleted and its creation evidence shows, switching the flag
 # on to delete while it is off and restoring it after, appends each id deleted or found absent to
 # the deleted list, so a later resume goes on from there, and releases the lock. Until cleanup
 # takes over, resume_exit releases it. It sends no POST, deletes nothing by account, touches no
@@ -3950,7 +4509,7 @@ resume_exit() {
 resume_cleanup() {
     local remaining
     trap 'exit 130' INT TERM
-    info "run dir $RUN_DIR"
+    info "run dir $RUN_HOME"
     info "resuming the owned-alert cleanup of project [$PROJECT], base url $BASE_URL"
     resume_origin_bound
     trap resume_exit EXIT
@@ -3977,6 +4536,11 @@ resume_cleanup() {
 main() {
     parse_options "$@"
     check_tools
+    # The checked copies of a resumed run's lists, the run directory it works for and that
+    # directory's deleted list (open_resumed_run_dir); none in a run, which uses RUN_DIR's own.
+    RESUME_JOURNAL=""
+    RUN_HOME=""
+    DELETED_LIST=""
     if [[ -n "$RESUME_RUN_DIR" ]]; then
         open_resumed_run_dir
     else

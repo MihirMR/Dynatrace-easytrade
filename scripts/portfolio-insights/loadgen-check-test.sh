@@ -3035,7 +3035,7 @@ test_cleanup_closeEndedAroundOwnership_rereadsWindowAndOwnsEachIdOnce() {
     # the run's exit status, REPORTED how many times cleanup reports the create as just owned,
     # and STOPPED the failed "loadgen stopped" check, in which @RUN_DIR@ is the run directory.
     for c in "a signal before the transfer;130;1;" "a signal after the transfer;130;0;" \
-        "a failed transfer;1;1;FAIL run B loadgen stopped: recording the window's unresolved alert ids in @RUN_DIR@/owned failed"; do
+        "a failed transfer;1;1;FAIL run B loadgen stopped: recording the window's unresolved alert ids in @RUN_DIR@/owned or in its observed set @RUN_DIR@/observed-created-B failed"; do
         IFS=';' read -r point status reported stopped <<<"$c"
         (
             local rc=0
@@ -3111,8 +3111,8 @@ t_fault_once() {
 }
 
 # t_transfer_fault STEP: makes one step of own_unresolved, the transfer of a window's unresolved
-# ids into the owned list, fail once as an I/O error would, in the calling subshell only. STEP
-# is one of:
+# ids into the owned list and its observed set, fail once as an I/O error would, in the calling
+# subshell only. STEP is one of:
 #   new-owned list  the list of ids just owned cannot be emptied: it is a directory;
 #   created ids     sed fails reading the creates of run B's final output;
 #   observed ids    the set of created ids an earlier read observed cannot be read: it is a
@@ -3121,7 +3121,8 @@ t_fault_once() {
 #   unresolved ids  comm fails comparing the window's created and resolved ids;
 #   owned list      sort fails reading the owned list;
 #   new owned ids   comm fails comparing the unresolved ids with the owned list;
-#   transfer        cat fails appending the ids just owned to the owned list.
+#   transfer        cat fails appending the ids just owned to the owned list;
+#   observed set    cat fails appending the unresolved ids, once owned, to the observed set.
 # A step made to fail by a directory fails until t_transfer_restore puts its file back.
 t_transfer_fault() {
     T_TRANSFER_FAULT="$1"
@@ -3170,10 +3171,14 @@ t_transfer_fault() {
                 command sort "$@"
             }
             ;;
-        transfer)
+        transfer | "observed set")
             # shellcheck disable=SC2329 # Invoked by own_unresolved.
             cat() {
-                if [[ "${1:-}" == "$RUN_DIR/new-owned" ]] && t_fault_once; then
+                local operand="$RUN_DIR/new-owned"
+                if [[ "$T_TRANSFER_FAULT" == "observed set" ]]; then
+                    operand="$RUN_DIR/ids.unresolved"
+                fi
+                if [[ "${1:-}" == "$operand" ]] && t_fault_once; then
                     return 1
                 fi
                 command cat "$@"
@@ -3201,12 +3206,16 @@ test_close_window_ownershipTransferStepFails_failsAndCleanupOwnsIds() {
     local step
     # Run B's final output holds the unresolved create an earlier read saw and one no earlier read
     # saw. When a step of their transfer into the owned list fails, the close fails and leaves the
-    # window unread, owning nothing it could have recorded partly; cleanup's retry, once the I/O
+    # window unread, owning nothing it could have recorded partly; when only their addition to the
+    # observed set fails, it fails the same way with both owned. Cleanup's retry, once the I/O
     # error has passed, owns and deletes both, each once.
     for step in "new-owned list" "created ids" "observed ids" "resolved ids" "unresolved ids" \
-        "owned list" "new owned ids" transfer; do
+        "owned list" "new owned ids" transfer "observed set"; do
         (
-            local rc=0
+            local rc=0 owned=""
+            if [[ "$step" == "observed set" ]]; then
+                owned="$T_DRAIN_ALERT_1 $T_DRAIN_ALERT_2"
+            fi
             t_fresh_run_dir
             t_drain_stubs
             t_drain_window
@@ -3221,10 +3230,12 @@ test_close_window_ownershipTransferStepFails_failsAndCleanupOwnsIds() {
             close_window 2>/dev/null || rc=$?
             t_eq "close_window fails when the transfer's $step step fails" 1 "$rc"
             t_eq "close_window error when the transfer's $step step fails" \
-                "recording the window's unresolved alert ids in $RUN_DIR/owned failed" "$CLOSE_ERROR"
+                "recording the window's unresolved alert ids in $RUN_DIR/owned or in its observed set $RUN_DIR/observed-created-B failed" \
+                "$CLOSE_ERROR"
             t_eq "close_window leaves the stopped window unread when the transfer's $step step fails" \
                 "0 1" "$WINDOW_OPEN $WINDOW_UNREAD"
-            t_eq "close_window owns no id when the transfer's $step step fails" "" "$(t_drain_owned)"
+            t_eq "close_window owned ids when the transfer's $step step fails" "$owned" \
+                "$(t_drain_owned)"
             t_transfer_restore
             : >"$RUN_DIR/http.calls"
             # shellcheck disable=SC2329 # Invoked by cleanup.

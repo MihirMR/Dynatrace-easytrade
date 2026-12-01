@@ -4,7 +4,8 @@
 # leave uncovered, run without a stack:
 #   - option parsing, the count rule of --weight and --minutes, and the tool check with its
 #     bounded compose plugin probe;
-#   - the HTTP wrapper, the bounded poll and loadgen's output read through Compose;
+#   - the HTTP wrapper and the curl policy that keeps an ambient curl configuration out of its
+#     requests, the bounded poll and loadgen's output read through Compose;
 #   - the stats-line parser, the visit-family rules applied to its breakdown, the family, failRate
 #     and run A/B comparison checks built on them, and the per-minute progress lines;
 #   - setup's stack checks, its target check of a base URL another stack serves, and the loadgen
@@ -21,8 +22,12 @@
 #     exit: owned alerts deleted, a DELETE retried after a transport error, owned and deleted
 #     lists that cannot be read or written, the flag restored, and the exit status;
 #   - the recovery record of a run directory and the --resume-cleanup run that deletes the owned
-#     alerts a cleanup left, once Docker shows that --base-url reaches the project's reverse proxy,
-#     under the project's run lock, which it releases however it ends.
+#     alerts a cleanup left and the run saw created, once the run directory's files pass the
+#     ownership, link, write and Windows ACL checks, every directory above it and each link on
+#     its way passes the location checks, each file is still the one checked once copied, and
+#     Docker shows the project's reverse proxy published on the address --base-url names, under
+#     the project's run lock, which it releases however it ends, working only in the directory it
+#     makes for its copies.
 # loadgen-check-test.sh covers the rest: run B's drain and owned-id audit, loadgen's log
 # sanitizer, setup's restorability check, the drain of the loadgen found at start, the restore
 # of loadgen and the flag-off window. harness-test.sh covers container_env, the time limits of
@@ -32,8 +37,13 @@
 # writes: loadgen's output, a reverse-proxy log, a fake Alerts table, HTTP responses and a fake
 # clock; od gives the target check fixed random bytes. timeout is
 # replaced too, so the Docker calls the script bounds with timeout(1) reach the docker stub.
+# The Windows ACL reads are replaced as well (path_dacl, windows_user_sid), so a resume case
+# reads the ACL it sets up; one case alone reads a real ACL, on Windows only, and one runs the
+# script's own path_dacl against a stub cygpath and icacls.exe, to see where it saves the ACL.
 # The lock_refusal cases alone source the script in a fresh bash run under the real timeout(1),
-# since the time limit of the owner read is what they test.
+# since the time limit of the owner read is what they test. The ambient curl configuration case
+# alone runs the real curl, against closed loopback ports, since curl's reading of that
+# configuration is what it tests.
 # Nothing reaches Docker, the network or a database, and no case waits in real time but the
 # owner read that never ends, for the one second its lowered limit allows. The
 # harness itself starts as few processes as it can, since each one is slow to start under Git
@@ -100,6 +110,13 @@ if ! T_TMP="$(mktemp -d "${TMPDIR:-/tmp}/loadgen-check-helpers-test.XXXXXX")"; t
     echo "Could not create a temporary directory under ${TMPDIR:-/tmp}." >&2
     exit 2
 fi
+# Its physical path, the one a resume names a run directory by once it checked it
+# (trusted_location).
+if ! t_physical="$(cd -P -- "$T_TMP" && pwd -P)"; then
+    echo "Could not resolve the temporary directory $T_TMP." >&2
+    exit 2
+fi
+T_TMP="$t_physical"
 # The case directories, made in one process rather than one per case.
 mkdir -p "$T_TMP"/case-{1..100}/{run,stub}
 
@@ -335,6 +352,10 @@ t_new_case() {
     LOCK_DIR=""
     LOCK_HELD=0
     LOCK_ERROR=""
+    T_SYSTEM=""
+    T_SID_FAILS=0
+    T_REAL_ACL=0
+    T_DACLS=()
 }
 
 # t_run_sub COMMAND [ARGS...]: runs COMMAND in a subshell with errexit on, as the script runs its
@@ -612,12 +633,14 @@ t_db_client() {
 # value of its request body. Status 000, or no matching line, is a transport error. A request
 # STUB_DIR/http.transient lists as METHOD URL is a transport error first, once per such line
 # (t_respond_transient). Each request is recorded in STUB_DIR/http.calls as METHOD URL [BODY],
-# and its --max-time in STUB_DIR/http.max-times. A target-check probe, a readyz URL with a
-# pi-target query, gets the answer of its URL without the query and adds its access line, with
-# that status, to STUB_SERVED_LOG, as nginx logs it.
+# and its --max-time in STUB_DIR/http.max-times; the latest request's arguments are in
+# STUB_DIR/http.argv, one per line. A target-check probe, a readyz URL with a pi-target query,
+# gets the answer of its URL without the query and adds its access line, with that status, to
+# STUB_SERVED_LOG, as nginx logs it.
 curl() {
     local method="GET" out="" url="" body="" status="" reply="" r_method r_url r_status r_body lookup
     local state=false flag_re='"enabled": (true|false)'
+    printf '%s\n' "$@" >"$STUB_DIR/http.argv"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -X)
@@ -628,7 +651,7 @@ curl() {
                 out="$2"
                 shift 2
                 ;;
-            -D | -w | -H)
+            -D | -w | -H | --proto | --max-redirs | --noproxy)
                 shift 2
                 ;;
             --max-time)
@@ -719,6 +742,77 @@ od() {
         return 0
     fi
     command od "$@"
+}
+
+# The checks of a resumed run directory read no real Windows ACL. on_windows answers windows
+# when T_SYSTEM is "windows", POSIX when it is "posix", and as the host is otherwise, as the
+# script's own answered once at the start. windows_user_sid prints T_SID, or fails when
+# T_SID_FAILS is 1. path_dacl prints the SDDL T_DACLS maps the path to, a link's own under
+# "link:PATH", by default T_PRIVATE_SDDL, which only this user, SYSTEM and Administrators may
+# change, and fails for "fail". With T_REAL_ACL at 1 both are the script's own, which read the
+# real ACL with whoami.exe and icacls.exe. Off Windows, cygpath -m, which the ancestor walk runs on
+# Windows, prints an absolute path after C:, as for a path on that drive.
+eval "t_real_$(declare -f windows_user_sid)"
+eval "t_real_$(declare -f path_dacl)"
+T_HOST_WINDOWS=0
+if on_windows; then
+    T_HOST_WINDOWS=1
+fi
+T_SYSTEM=""
+T_SID="S-1-5-21-1000000001-1000000002-1000000003-1001"
+T_SID_FAILS=0
+T_REAL_ACL=0
+T_PRIVATE_SDDL="D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$T_SID)"
+# As icacls shows a file, and a directory, under a folder that grants Users modify access.
+T_SHARED_SDDL="D:AI(A;ID;0x1301bf;;;BU)(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;FA;;;$T_SID)"
+T_SHARED_DIR_SDDL="D:AI(A;OICIID;0x1301bf;;;BU)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;SY)(A;OICIIOID;GA;;;CO)"
+declare -A T_DACLS=()
+on_windows() {
+    case "$T_SYSTEM" in
+        windows) return 0 ;;
+        posix) return 1 ;;
+    esac
+    [[ $T_HOST_WINDOWS -eq 1 ]]
+}
+windows_user_sid() {
+    if [[ $T_REAL_ACL -eq 1 ]]; then
+        t_real_windows_user_sid
+        return
+    fi
+    if [[ $T_SID_FAILS -eq 1 ]]; then
+        return 1
+    fi
+    printf '%s\n' "$T_SID"
+}
+path_dacl() {
+    local key="$1" sddl
+    if [[ $T_REAL_ACL -eq 1 ]]; then
+        t_real_path_dacl "$@"
+        return
+    fi
+    if [[ "${2:-}" == "link" ]]; then
+        key="link:$1"
+    fi
+    sddl="${T_DACLS[$key]:-$T_PRIVATE_SDDL}"
+    if [[ "$sddl" == "fail" ]]; then
+        return 1
+    fi
+    printf '%s\n' "$sddl"
+}
+if [[ $T_HOST_WINDOWS -eq 0 ]]; then
+    # shellcheck disable=SC2329 # Invoked by trusted_ancestors.
+    cygpath() {
+        if [[ $# -eq 3 && "$1" == "-m" && "$2" == "--" && "$3" == /* ]]; then
+            printf 'C:%s\n' "$3"
+            return 0
+        fi
+        return 1
+    }
+fi
+
+# t_win_path PATH: PATH as the Windows ancestor walk names it (cygpath -m).
+t_win_path() {
+    cygpath -m -- "$1"
 }
 
 # t_respond METHOD URL STATUS [BODY]: the stub curl's answer to METHOD URL.
@@ -901,6 +995,39 @@ t_check_tools_without_path() {
     local PATH="$T_TMP/no-tools"
     unset -f timeout
     check_tools
+}
+
+# The ambient configuration case's two loopback endpoints, where nothing listens: TCP port 9
+# (discard) is the request's target, TCP port 1 (tcpmux) the proxy the ambient setting names. A
+# connection error names the port curl dialled, so it tells a direct request from a proxied one.
+T_CLOSED_URL="http://127.0.0.1:9/"
+T_AMBIENT_PROXY="http://127.0.0.1:1"
+
+# t_ambient_curl SOURCE MODE: the real curl in T_CASE_DIR, with HOME and CURL_HOME there and one
+# ambient SOURCE that would send its request through T_AMBIENT_PROXY: "curlrc" is a .curlrc that
+# names that proxy and an ambient-trace file, "variables" is every proxy variable curl reads,
+# beside an empty .curlrc. MODE "http" runs http GET T_CLOSED_URL and prints HTTP_STATUS and
+# HTTP_ERROR on two lines; MODE "plain" runs curl -sS on that URL, the control showing the SOURCE
+# takes effect, and prints its error. Run it in a subshell, so that only the subshell loses the
+# curl stub and changes its directory and environment.
+t_ambient_curl() {
+    unset -f curl
+    unset http_proxy https_proxy HTTPS_PROXY ALL_PROXY all_proxy no_proxy NO_PROXY XDG_CONFIG_HOME
+    cd "$T_CASE_DIR"
+    export HOME="$PWD" CURL_HOME="$PWD"
+    if [[ "$1" == "curlrc" ]]; then
+        printf '%s\n' "proxy = \"$T_AMBIENT_PROXY\"" 'trace-ascii = "ambient-trace"' >.curlrc
+    else
+        : >.curlrc
+        export http_proxy="$T_AMBIENT_PROXY" https_proxy="$T_AMBIENT_PROXY" \
+            HTTPS_PROXY="$T_AMBIENT_PROXY" ALL_PROXY="$T_AMBIENT_PROXY" all_proxy="$T_AMBIENT_PROXY"
+    fi
+    if [[ "$2" == "http" ]]; then
+        http GET "$T_CLOSED_URL"
+        printf '%s\n%s\n' "$HTTP_STATUS" "$HTTP_ERROR"
+    else
+        curl -sS --max-time "$HTTP_TIMEOUT_SECONDS" -o /dev/null "$T_CLOSED_URL" 2>&1 </dev/null || true
+    fi
 }
 
 # t_ready_stack: the stub answers of a ready PostgreSQL stack whose services, loadgen included,
@@ -1467,6 +1594,58 @@ t_expect "transport error" "$HTTP_STATUS|$HTTP_BODY|$(status_text)" \
     "000||transport error ($T_CURL_REFUSED)"
 t_conclude "$check"
 
+check="http_curlArguments_disableConfigFirstAndPinTransportPolicy"
+# LABEL|METHOD|BODY|OPTIONS: http METHOD URL, with BODY as its third argument unless BODY is
+# empty, passes curl the transport policy first, then the request's options, ending with
+# OPTIONS, and the URL.
+t_new_case
+t_policy="--disable --proto =http,https --max-redirs 0 --noproxy *"
+for row in 'body|PUT|{"enabled": true}|-H Content-Type: application/json --data-binary @-' \
+    'no body, GET|GET||' \
+    'no body, DELETE|DELETE||' \
+    'no body, PUT|PUT||-H Content-Length: 0'; do
+    IFS='|' read -r t_label t_method t_body t_options <<<"$row"
+    if [[ -n "$t_body" ]]; then
+        http "$t_method" "$FLAG_URL" "$t_body"
+    else
+        http "$t_method" "$FLAG_URL"
+    fi
+    first=""
+    IFS= read -r first <"$STUB_DIR/http.argv" || true
+    t_expect "$t_label: first argument" "$first" "--disable"
+    t_expect "$t_label: arguments" "$(t_lines "$STUB_DIR/http.argv")" \
+        "$t_policy -sS --max-time $HTTP_TIMEOUT_SECONDS -X $t_method -o $RUN_DIR/body -D $RUN_DIR/headers -w %{http_code} -H Accept: application/json${t_options:+ $t_options} $FLAG_URL"
+done
+t_conclude "$check"
+
+check="http_ambientCurlConfiguration_ignoredSoTheRequestGoesStraightToItsUrl"
+# The real curl, under one ambient SOURCE of t_ambient_curl per row. http() fails to connect to
+# the closed target port itself, names no proxy and writes no trace file; plain curl under the
+# same SOURCE, the control, dials the proxy's port instead.
+t_direct_re='127[.]0[.]0[.]1( port |:)9([^0-9]|$)'
+t_proxied_re='127[.]0[.]0[.]1( port |:)1([^0-9]|$)'
+for t_source in curlrc variables; do
+    t_new_case
+    t_run_sub t_ambient_curl "$t_source" http
+    t_reply=()
+    mapfile -t t_reply <"$T_CASE_DIR/out"
+    t_expect "$t_source: exit status" "$T_STATUS" 0
+    t_expect "$t_source: status" "${t_reply[0]:-}" "000"
+    if [[ ! "${t_reply[1]:-}" =~ $t_direct_re || "${t_reply[1]:-}" == *proxy* ]]; then
+        t_reasons+=("$t_source: error [$(t_text "${t_reply[1]:-}")] is not a direct connection failure to $T_CLOSED_URL")
+    fi
+    t_expect "$t_source: no trace file" "$(compgen -G "$T_CASE_DIR/ambient-trace" || true)" ""
+    t_run_sub t_ambient_curl "$t_source" plain
+    if [[ ! "$(<"$T_CASE_DIR/out")" =~ $t_proxied_re ]]; then
+        t_reasons+=("$t_source control: plain curl did not dial $T_AMBIENT_PROXY: [$(t_text "$(<"$T_CASE_DIR/out")")]")
+    fi
+    if [[ "$t_source" == "curlrc" ]]; then
+        t_expect "$t_source control: trace file" "$(compgen -G "$T_CASE_DIR/ambient-trace" || true)" \
+            "$T_CASE_DIR/ambient-trace"
+    fi
+done
+t_conclude "$check"
+
 check="flagReply_bodies_normalizesTheFlagOrNamesTheFirstBrokenRule"
 # LABEL;FILTER;RESULT: the body is T_FLAG_OFF after FILTER (t_flag_body). RESULT is
 # "ENABLED MODIFIABLE" for an accepted flag, otherwise the fixed reason.
@@ -1904,6 +2083,42 @@ printf '%s\n' "$ID2" >"$RUN_DIR/owned"
 } >"$T_CASE_DIR/loadgen.log"
 own_unresolved "$T_CASE_DIR/loadgen.log"
 t_expect "owned and new-owned" "$(t_lines "$RUN_DIR/owned")|$(t_lines "$RUN_DIR/new-owned")" "$ID2 $ID4|$ID4"
+t_conclude "$check"
+
+check="ownUnresolved_windowOutputRewrittenLater_keepsCreationEvidenceOfOwnedIds"
+# A later close of run B rewrites its kept output from a cut-off read that lost the create of an
+# id owned from the first: run B's observed set still shows it created (creation_evidence).
+t_new_case
+{
+    t_resolved_visit v1 "$ID1"
+    t_visit_line v2 "Created alert [$ID2] threshold [1000000.12345672]"
+} >"$RUN_DIR/B.log"
+own_unresolved "$RUN_DIR/B.log"
+t_resolved_visit v1 "$ID1" >"$RUN_DIR/B.log"
+creation_evidence "$RUN_DIR" | LC_ALL=C sort -u >"$T_CASE_DIR/evidence"
+t_expect "owned, observed set and creation evidence" \
+    "$(t_lines "$RUN_DIR/owned")|$(t_lines "$RUN_DIR/observed-created-B")|$(t_lines "$T_CASE_DIR/evidence")" \
+    "$ID2|$ID2|$ID1 $ID2"
+t_conclude "$check"
+
+check="ownUnresolved_evidenceAppendFails_stillOwnsIdsAndFails"
+# Run B's observed set cannot take its unresolved ids, here because it is a symbolic link into a
+# directory that does not exist, while its final output reads and the owned list takes writes:
+# the call fails, yet the id it saw created and not resolved is owned, and cleanup counts it for
+# deletion. Under Git Bash, ln makes a real symlink only with winsymlinks:sys; other systems
+# ignore MSYS.
+t_new_case
+{
+    t_resolved_visit v1 "$ID1"
+    t_visit_line v2 "Created alert [$ID2] threshold [1000000.12345672]"
+} >"$RUN_DIR/B.log"
+MSYS=winsymlinks:sys ln -s "$T_CASE_DIR/missing/observed-created-B" "$RUN_DIR/observed-created-B"
+t_run_sub own_unresolved "$RUN_DIR/B.log"
+t_expect "status, owned and new-owned" \
+    "$T_STATUS|$(t_lines "$RUN_DIR/owned")|$(t_lines "$RUN_DIR/new-owned")" "1|$ID2|$ID2"
+t_run_sub remaining_owned
+t_expect "cleanup candidates: status, count and to-delete" \
+    "$T_STATUS|$(<"$T_CASE_DIR/out")|$(t_lines "$RUN_DIR/to-delete")" "0|1|$ID2"
 t_conclude "$check"
 
 # ---------------------------------------------------------------------------------------------
@@ -3236,9 +3451,11 @@ T_RESUME_PUBLISHED="0.0.0.0:20480"
 
 # t_resumable_run_dir [BASE [PUBLISHED]]: the case's run directory as a run of project et-test
 # against BASE (default T_RESUME_BASE) leaves it when its cleanup deleted ID1 of the owned ID1,
-# ID2 and ID3; BASE_URL, FLAG_URL and ALERTS_URL as main derives them from BASE; and the stub
-# answers of that project's stack, whose running reverse-proxy has its port 80 published at
-# PUBLISHED (default T_RESUME_PUBLISHED).
+# ID2 and ID3, which run B's observed set shows created, as observe_window writes it; BASE_URL,
+# FLAG_URL and ALERTS_URL as main derives them from BASE; and the stub answers of that project's
+# stack, whose running reverse-proxy has its port 80 published at PUBLISHED (default
+# T_RESUME_PUBLISHED). The run directory, the case directory holding it and the files a resume
+# checks are writable by no one else, whatever the suite's umask.
 t_resumable_run_dir() {
     BASE_URL="${1:-$T_RESUME_BASE}"
     FLAG_URL="$BASE_URL/feature-flag-service/v1/flags/$FLAG_ID"
@@ -3248,8 +3465,95 @@ t_resumable_run_dir() {
     write_recovery_record
     printf '%s\n' "$ID3" "$ID1" "$ID2" "$ID1" >"$RUN_DIR/owned"
     printf '%s\n' "$ID1" >"$RUN_DIR/deleted"
+    printf '%s\n' "$ID1" "$ID2" "$ID3" >"$RUN_DIR/observed-created-B"
+    chmod go-w "$T_CASE_DIR" "$RUN_DIR" "$RUN_DIR/recovery" "$RUN_DIR/owned" "$RUN_DIR/deleted" \
+        "$RUN_DIR/observed-created-B"
     printf '%s\n' broker-service db db-adapter feature-flag-service reverse-proxy >"$STUB_DIR/running"
     printf '%s\n' "${2:-$T_RESUME_PUBLISHED}" >"$STUB_DIR/port.reverse-proxy"
+}
+
+# t_main_checking ARGS...: main ARGS, for the subshell t_run_sub makes, with stat showing each
+# path T_MODES maps with the mode it maps it to, as chmod sets it on Linux, where Git Bash's chmod
+# cannot, or failing on a path mapped to "fail", and showing each path T_OWNERS maps as owned by
+# the uid it maps it to, as only root could set it up, where stat is asked for the owner first;
+# and with the step T_STEP_FAILS names failing as on a full disk: mktemp making the directory of
+# a resume's copies, cat copying the deleted list there, comm comparing the copies, cygpath
+# naming a directory's Windows path, or canonical_ids reading the creation evidence ("evidence").
+# With T_STEP_FAILS at "swap", cat copying T_SWAP_FILE first moves T_SWAP_FILE.swap over it, as
+# another process replacing the file between its check and its copy would; at "journal", mktemp
+# makes the directory of the copies as RUN_DIR/resume.fixed, a name a row can give a mode. pwd
+# fails in the directory T_PWD_FAILS names, as when a directory cannot be resolved.
+declare -A T_MODES=()
+declare -A T_OWNERS=()
+T_STEP_FAILS=""
+T_SWAP_FILE=""
+T_PWD_FAILS=""
+t_main_checking() {
+    # shellcheck disable=SC2329 # Invoked by trusted_entry, trusted_ancestors and trusted_location.
+    stat() {
+        local out first rest path="${*: -1}"
+        if [[ "${T_MODES[$path]:-}" == "fail" ]]; then
+            return 1
+        fi
+        out="$(command stat "$@")" || return
+        if [[ "$2" == "%u"* && -n "${T_OWNERS[$path]:-}" ]]; then
+            read -r first rest <<<"$out"
+            out="${T_OWNERS[$path]}${rest:+ $rest}"
+        fi
+        if [[ -n "${T_MODES[$path]:-}" ]]; then
+            read -r first _ rest <<<"$out"
+            out="$first ${T_MODES[$path]}${rest:+ $rest}"
+        fi
+        printf '%s\n' "$out"
+    }
+    # shellcheck disable=SC2329 # Invoked by open_resumed_run_dir.
+    mktemp() {
+        if [[ "$T_STEP_FAILS" == "mktemp" && "${*: -1}" == "$RUN_DIR/resume."* ]]; then
+            return 1
+        fi
+        if [[ "$T_STEP_FAILS" == "journal" && "${*: -1}" == "$RUN_DIR/resume."* ]]; then
+            command mkdir -- "$RUN_DIR/resume.fixed" && printf '%s\n' "$RUN_DIR/resume.fixed"
+            return
+        fi
+        command mktemp "$@"
+    }
+    # shellcheck disable=SC2329 # Invoked by trusted_location.
+    pwd() {
+        if [[ -n "$T_PWD_FAILS" && "$PWD" == "$T_PWD_FAILS" ]]; then
+            return 1
+        fi
+        builtin pwd "$@"
+    }
+    if [[ "$T_STEP_FAILS" == "evidence" ]]; then
+        # shellcheck disable=SC2329 # Invoked by creation_evidence.
+        canonical_ids() {
+            return 1
+        }
+    fi
+    # shellcheck disable=SC2329 # Invoked by trusted_copy.
+    cat() {
+        if [[ "$T_STEP_FAILS" == "cat" && "${*: -1}" == "$RUN_DIR/deleted" ]]; then
+            return 1
+        fi
+        if [[ "$T_STEP_FAILS" == "swap" && "${*: -1}" == "$T_SWAP_FILE" ]]; then
+            command mv -f -- "$T_SWAP_FILE.swap" "$T_SWAP_FILE"
+        fi
+        command cat "$@"
+    }
+    if [[ "$T_STEP_FAILS" == "cygpath" ]]; then
+        # shellcheck disable=SC2329 # Invoked by trusted_ancestors.
+        cygpath() {
+            return 1
+        }
+    fi
+    # shellcheck disable=SC2329 # Invoked by open_resumed_run_dir.
+    comm() {
+        if [[ "$T_STEP_FAILS" == "comm" && "${*: -1}" == "$RUN_DIR/resume."*/deleted.sorted ]]; then
+            return 1
+        fi
+        command comm "$@"
+    }
+    main "$@"
 }
 
 # t_resume ARGS...: main ARGS --resume-cleanup RUN_DIR, with the case's compose file.
@@ -3257,35 +3561,256 @@ t_resume() {
     main --compose-file "$T_CASE_DIR/compose.yaml" "$@" --resume-cleanup "$RUN_DIR"
 }
 
+check="daclUntrustedRights_sddl_printsRightsOfOtherAccountsOrFails"
+# ROW|SDDL|RIGHTS: the access rights the DACL in SDDL grants accounts other than T_SID, SYSTEM,
+# Administrators and TrustedInstaller over the entry itself, as a mask, or fail when the text
+# cannot be read in full.
+t_trusted_installer="S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+for row in "a file under a folder that grants Users modify access|$T_SHARED_SDDL|0x1301bf" \
+    "only this user, SYSTEM and Administrators|$T_PRIVATE_SDDL|0" \
+    "SYSTEM, Administrators and TrustedInstaller by SID|D:(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FA;;;$t_trusted_installer)|0" \
+    "a deny ACE|D:(D;;FA;;;BU)(A;;FA;;;SY)|0" \
+    "an inherit-only ACE|D:(A;OICIIO;GA;;;CO)(A;OICIIO;SDGXGWGR;;;AU)|0" \
+    "every specific right code|D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)|0xf01ff" \
+    "the generic rights|D:(A;;GAGXGWGR;;;AU)|0xf0000000" \
+    "the file rights|D:(A;;FRFX;;;BU)(A;;FW;;;AU)|0x1201bf" \
+    "rights of two accounts together|D:(A;CIID;LC;;;BU)(A;CIID;DC;;;BU)(A;;0x1200a9;;;WD)|0x1200af" \
+    "a hexadecimal mask in capitals|D:(A;;0X1F01FF;;;BU)|0x1f01ff" \
+    "a null DACL|D:NO_ACCESS_CONTROL|0xffffffff" \
+    "a protected DACL and a SACL after it|D:PAI(A;;FA;;;SY)S:PAI(ML;OINPIO;NW;;;HI)|0" \
+    "no DACL|S:(ML;;NW;;;HI)|fail" "not SDDL|garbage|fail" \
+    "a right code that is no file right|D:(A;;KA;;;BU)|fail" \
+    "a conditional ACE|D:(XA;;FA;;;WD;(@User.x==1))|fail" \
+    "an unknown ACE flag|D:(A;ZZ;FA;;;BU)|fail" "an audit ACE in the DACL|D:(AU;;FA;;;BU)|fail" \
+    "text after the ACEs|D:(A;;FA;;;SY)junk|fail"; do
+    IFS='|' read -r t_label t_sddl t_rights <<<"$row"
+    if t_got="$(dacl_untrusted_rights "$t_sddl" "$T_SID")"; then
+        t_expect "$t_label" "$t_got" "$((t_rights))"
+    else
+        t_expect "$t_label" fail "$t_rights"
+    fi
+done
+t_conclude "$check"
+
+check="pathDacl_localAppDataFolder_readsThroughItsTempOrFailsPrintingNothing"
+# ROW|LOCAL|WANT: the script's own path_dacl, then trusted_entry on Windows, read the ACL of a
+# file of the case, with TMPDIR, which no probe may use, a directory of the case, and cygpath
+# answering -u -S with a directory whose icacls.exe records its arguments and saves
+# T_PRIVATE_SDDL to its /save target, -w with the path it is given, and -F 28
+# (CSIDL_LOCAL_APPDATA) as LOCAL says: absolute, a folder holding Temp; relative, that folder
+# named from the current directory; no-temp, an absolute folder without Temp; empty, nothing, as
+# cygpath prints with exit status 0 for a folder it cannot find; fail, an error. WANT is read, the
+# DACL read through a pi-dacl.* directory made in that Temp folder and then removed, or refused,
+# nothing printed, icacls not run and the file refused with its ACL unread.
+t_probe_read() {
+    local status=0
+    # shellcheck disable=SC2329 # Invoked by path_dacl.
+    cygpath() {
+        case "$1 $2" in
+            "-u -S") printf '%s\n' "$T_CASE_DIR/system" ;;
+            "-w --") printf '%s\n' "$3" ;;
+            "-u -F")
+                if [[ "$3" != "28" ]]; then
+                    return 1
+                fi
+                case "$t_local" in
+                    absolute) printf '%s\n' "$T_CASE_DIR/local" ;;
+                    relative) printf '%s\n' local ;;
+                    no-temp) printf '%s\n' "$T_CASE_DIR/system" ;;
+                    empty) ;;
+                    *) return 1 ;;
+                esac
+                ;;
+            *) return 1 ;;
+        esac
+    }
+    # shellcheck disable=SC2329 # Invoked by windows_acl_trusted.
+    path_dacl() {
+        t_real_path_dacl "$@"
+    }
+    cd "$T_CASE_DIR"
+    export TMPDIR="$T_CASE_DIR/tmpdir"
+    T_SYSTEM="windows"
+    path_dacl "$T_CASE_DIR/entry" >"$STUB_DIR/dacl" || status=$?
+    printf 'path_dacl %s [%s]\n' "$status" "$(<"$STUB_DIR/dacl")"
+    status=0
+    trusted_entry "$T_CASE_DIR/entry" f || status=$?
+    printf 'trusted_entry %s [%s]\n' "$status" "$TRUST_PROBLEM"
+}
+for row in "an absolute folder holding Temp|absolute|read" "cygpath failing|fail|refused" \
+    "cygpath printing nothing|empty|refused" "a relative path|relative|refused" \
+    "a folder without Temp|no-temp|refused"; do
+    IFS='|' read -r t_label t_local t_want <<<"$row"
+    t_new_case
+    mkdir -p "$T_CASE_DIR"/{local/Temp,system,tmpdir}
+    cat >"$T_CASE_DIR/system/icacls.exe" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"${0%/*}/calls"
+printf '%s\r\n%s\r\n' "$1" "$(<"${0%/*}/sddl")" >"$3"
+EOF
+    chmod +x "$T_CASE_DIR/system/icacls.exe"
+    printf '%s\n' "$T_PRIVATE_SDDL" >"$T_CASE_DIR/system/sddl"
+    : >"$T_CASE_DIR/system/calls"
+    : >"$T_CASE_DIR/entry"
+    chmod go-w "$T_CASE_DIR/entry"
+    t_run_sub t_probe_read
+    t_saved=""
+    mapfile -t t_call_lines <"$T_CASE_DIR/system/calls"
+    for t_line in "${t_call_lines[@]}"; do
+        if [[ "$t_line" == "$T_CASE_DIR/entry /save $T_CASE_DIR/local/Temp/pi-dacl."??????"/dacl /q" ]]; then
+            t_saved+="local Temp "
+        else
+            t_saved+="[$t_line] "
+        fi
+    done
+    if [[ "$t_want" == "read" ]]; then
+        t_expect "$t_label: reads" "$T_STATUS|$(<"$T_CASE_DIR/out")" "0|path_dacl 0 [$T_PRIVATE_SDDL]
+trusted_entry 0 []"
+        t_expect "$t_label: /save targets" "$t_saved" "local Temp local Temp "
+    else
+        t_expect "$t_label: reads" "$T_STATUS|$(<"$T_CASE_DIR/out")" "0|path_dacl 1 []
+trusted_entry 1 [has a Windows ACL that could not be read]"
+        t_expect "$t_label: /save targets" "$t_saved" ""
+    fi
+    t_expect "$t_label: left in that Temp folder and in TMPDIR" \
+        "$(compgen -G "$T_CASE_DIR/local/Temp/*")|$(compgen -G "$T_CASE_DIR/tmpdir/*")" "|"
+done
+t_conclude "$check"
+
+check="trustedAncestors_windowsPaths_walksEveryDirectoryToTheRootOfTheDriveOrShare"
+# ROW|PATH|VISITED: the Windows path cygpath -m gives a directory, and the directories whose ACL
+# the walk reads, in order, each as an ancestor.
+for row in "path on a drive|C:/Users/me/AppData/Local/Temp|C:/Users/me/AppData/Local/Temp C:/Users/me/AppData/Local C:/Users/me/AppData C:/Users/me C:/Users C:/" \
+    "drive root|S:/|S:/" "path on a share|//server/share/runs/a|//server/share/runs/a //server/share/runs //server/share" \
+    "share root|//server/share|//server/share" "no Windows path|/not/windows|"; do
+    IFS='|' read -r t_label t_path t_visited <<<"$row"
+    t_new_case
+    t_walked() {
+        # shellcheck disable=SC2329 # Invoked by trusted_ancestors.
+        cygpath() {
+            printf '%s\n' "$t_path"
+        }
+        # shellcheck disable=SC2329 # Invoked by trusted_ancestors.
+        windows_acl_trusted() {
+            printf '%s:%s\n' "$1" "$2" >>"$STUB_DIR/visited"
+        }
+        : >"$STUB_DIR/visited"
+        T_SYSTEM="windows"
+        trusted_ancestors "$T_CASE_DIR"
+    }
+    t_run_sub t_walked
+    t_expected="${t_visited// /:ancestor }${t_visited:+:ancestor}"
+    t_expect "$t_label: walk" "$(t_lines "$STUB_DIR/visited")" "$t_expected"
+    if [[ -z "$t_visited" ]]; then
+        t_expect "$t_label: exit status" "$T_STATUS" 1
+    else
+        t_expect "$t_label: exit status" "$T_STATUS" 0
+    fi
+done
+t_conclude "$check"
+
+check="trustedLocation_pathNotResolved_failsWithoutAPath"
+# A path with a newline in it, which no line-based read of it could name again, and a directory
+# that does not exist cannot be resolved to a physical path, so neither gives one; the case
+# directory, as the physical path it is, gives itself.
+for t_label in "a name with a newline" "a directory that does not exist" "the case directory"; do
+    t_new_case
+    case "$t_label" in
+        "a name with a newline")
+            t_path="$T_CASE_DIR/a"$'\n'"b"
+            t_want="1|[]|[could not be resolved to a physical path]"
+            ;;
+        "a directory that does not exist")
+            t_path="$T_CASE_DIR/missing"
+            t_want="1|[]|[could not be resolved to a physical path]"
+            ;;
+        *)
+            t_path="$T_CASE_DIR"
+            t_want="0|[$T_CASE_DIR]|[]"
+            ;;
+    esac
+    t_status=0
+    trusted_location "$t_path" || t_status=$?
+    t_expect "$t_label" "$t_status|[$TRUST_PATH]|[$TRUST_PROBLEM]" "$t_want"
+done
+t_conclude "$check"
+
+
 check="main_resumeCleanupRefused_exitsTwoBeforeAnyRequest"
+# Each row breaks one rule the run directory of a resume must keep; T_MODES, T_OWNERS,
+# T_STEP_FAILS and the Windows ACL stubs stand in for what the host cannot set up
+# (t_main_checking), and T_SYSTEM picks the rules of the system the row is about. A row the host
+# cannot set up at all is skipped with its reason. Under Git Bash, ln makes a real symlink only
+# with winsymlinks:sys; other systems ignore MSYS. A resume refused before it copies the run
+# directory's files leaves no copies; one refused once it has made the directory for them leaves
+# it.
 for row in "another project" "another base URL" "no record" "record not JSON" "two records" \
-    "record field mistyped" "owned list missing" "deleted list missing" "deleted list read-only"; do
+    "record field mistyped" "owned list missing" "deleted list missing" "deleted list read-only" \
+    "run dir missing" "run dir a file" "run dir a symbolic link" \
+    "run dir a symbolic link, named with a trailing slash" "run dir writable by others" \
+    "parent writable by others, not sticky" "parent not inspectable" \
+    "parent owned by another user than root" "directory above the parent writable by others" \
+    "run dir reached through a link another user owns" \
+    "run dir reached through a link with a shared Windows ACL" \
+    "run dir reached through a link that cannot be inspected" \
+    "run dir reached through a link whose directory cannot be resolved" \
+    "run dir not resolved to a physical path" \
+    "run dir with a shared Windows ACL" "owned list with a shared Windows ACL" \
+    "parent with a shared Windows ACL" "drive root with a shared Windows ACL" \
+    "run dir Windows ACL unreadable" "run dir Windows ACL unparsable" "account SID unreadable" \
+    "Windows path of the parent unreadable" \
+    "recovery record a symbolic link" "owned list a symbolic link" "owned list a hard link" \
+    "owned list writable by its group" "owned list made group-writable by chmod" \
+    "owned list owned by another user" "deleted list not inspectable" \
+    "observed set a symbolic link" "window log a hard link" "window log not a regular file" \
+    "copies directory not made" "copies directory writable by others" "deleted list not copied" \
+    "owned list replaced while copied" "observed set replaced while copied" \
+    "creation evidence not read" "copies not compared" \
+    "no owned id left shown created" "owned ids left shown created only at start" \
+    "owned lines left not ids"; do
     t_new_case
     t_resumable_run_dir
+    T_MODES=()
+    T_OWNERS=()
+    T_STEP_FAILS=""
+    T_SWAP_FILE=""
+    T_PWD_FAILS=""
+    t_dir="$RUN_DIR"
+    t_skip=""
+    t_copies="no copies"
     t_project="et-test"
     t_base="$T_RESUME_BASE"
     t_reason="its recovery record is not one this script writes"
     case "$row" in
+        # The record is judged from its checked copy, once the directory of the copies is made.
         "another project")
             t_project="et-other"
+            t_copies="copies"
             t_reason="its run was against another Compose project than --project"
             ;;
         "another base URL")
             t_base="http://other.invalid"
+            t_copies="copies"
             t_reason="its run was against another base URL than --base-url"
             ;;
         "no record")
             rm -f "$RUN_DIR/recovery"
             t_reason="it holds no readable recovery record"
             ;;
-        "record not JSON") echo "project=et-test" >"$RUN_DIR/recovery" ;;
+        "record not JSON")
+            echo "project=et-test" >"$RUN_DIR/recovery"
+            t_copies="copies"
+            ;;
         "two records")
             cat "$RUN_DIR/recovery" "$RUN_DIR/recovery" >"$RUN_DIR/recovery.twice"
             mv "$RUN_DIR/recovery.twice" "$RUN_DIR/recovery"
+            chmod go-w "$RUN_DIR/recovery"
+            t_copies="copies"
             ;;
         "record field mistyped")
             printf '%s\n' '{"project":"et-test","baseUrl":"http://stub.invalid","composeFiles":[1]}' \
                 >"$RUN_DIR/recovery"
+            t_copies="copies"
             ;;
         "owned list missing")
             rm -f "$RUN_DIR/owned"
@@ -3303,14 +3828,456 @@ for row in "another project" "another base URL" "no record" "record not JSON" "t
                 t_reasons+=("$row: chmod a-w left $RUN_DIR/deleted writable")
             fi
             ;;
+        "run dir missing")
+            t_dir="$T_CASE_DIR/none"
+            t_reason="the run directory does not exist"
+            ;;
+        "run dir a file")
+            t_dir="$RUN_DIR/owned"
+            t_reason="the run directory is not a directory"
+            ;;
+        "run dir a symbolic link"*)
+            mv "$RUN_DIR" "$T_CASE_DIR/run.target"
+            MSYS=winsymlinks:sys ln -s "$T_CASE_DIR/run.target" "$RUN_DIR"
+            t_expect "$row: entry made" "$(t_entry_kind "$RUN_DIR")" symlink
+            if [[ "$row" == *"trailing slash" ]]; then
+                t_dir="$RUN_DIR/"
+            fi
+            t_reason="the run directory is a symbolic link"
+            ;;
+        "run dir writable by others")
+            T_MODES["$RUN_DIR"]=757
+            t_reason="the run directory is writable by its group or others"
+            ;;
+        "parent writable by others, not sticky")
+            T_SYSTEM="posix"
+            T_MODES["$T_CASE_DIR"]=777
+            t_reason="the run directory is under $T_CASE_DIR, which its group or others may write and which is not sticky"
+            ;;
+        "parent not inspectable")
+            T_SYSTEM="posix"
+            T_MODES["$T_CASE_DIR"]=fail
+            t_reason="the run directory is under $T_CASE_DIR, which could not be inspected"
+            ;;
+        "parent owned by another user than root")
+            T_SYSTEM="posix"
+            T_OWNERS["$T_CASE_DIR"]=65534
+            t_reason="the run directory is under $T_CASE_DIR, which a user other than this one or root owns"
+            ;;
+        "directory above the parent writable by others")
+            # Every directory up to / is walked, not only the one holding the run directory.
+            T_SYSTEM="posix"
+            T_MODES["$T_TMP"]=777
+            t_reason="the run directory is under $T_TMP, which its group or others may write and which is not sticky"
+            ;;
+        "run dir reached through a link"*)
+            # A link to the case directory, through which the given path reaches the run directory.
+            MSYS=winsymlinks:sys ln -s "$T_CASE_DIR" "$T_CASE_DIR/via"
+            t_expect "$row: entry made" "$(t_entry_kind "$T_CASE_DIR/via")" symlink
+            t_dir="$T_CASE_DIR/via/run"
+            if [[ "$row" == *"another user owns" ]]; then
+                T_SYSTEM="posix"
+                T_OWNERS["$T_CASE_DIR/via"]=65534
+                t_reason="the run directory is reached through the symbolic link $T_CASE_DIR/via, which a user other than this one or root owns"
+            elif [[ "$row" == *"cannot be inspected" ]]; then
+                T_SYSTEM="posix"
+                T_MODES["$T_CASE_DIR/via"]=fail
+                t_reason="the run directory is reached through the symbolic link $T_CASE_DIR/via, which could not be inspected"
+            elif [[ "$row" == *"cannot be resolved" ]]; then
+                # The directory holding the link, the case directory, is where pwd -P fails.
+                T_PWD_FAILS="$T_CASE_DIR"
+                t_reason="the run directory is reached through the symbolic link $T_CASE_DIR/via, whose directory could not be resolved"
+            else
+                T_SYSTEM="windows"
+                T_DACLS["link:$T_CASE_DIR/via"]="$T_SHARED_SDDL"
+                t_reason="the run directory is reached through the symbolic link $T_CASE_DIR/via, whose Windows ACL lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it"
+            fi
+            ;;
+        "run dir not resolved to a physical path")
+            T_PWD_FAILS="$RUN_DIR"
+            t_reason="the run directory could not be resolved to a physical path"
+            ;;
+        "run dir with a shared Windows ACL")
+            T_SYSTEM="windows"
+            T_DACLS["$RUN_DIR"]="$T_SHARED_DIR_SDDL"
+            t_reason="the run directory has a Windows ACL that lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it"
+            ;;
+        "owned list with a shared Windows ACL")
+            T_SYSTEM="windows"
+            T_DACLS["$RUN_DIR/owned"]="$T_SHARED_SDDL"
+            t_reason="its owned list has a Windows ACL that lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it"
+            ;;
+        "parent with a shared Windows ACL" | "drive root with a shared Windows ACL")
+            T_SYSTEM="windows"
+            t_win="$(t_win_path "$T_CASE_DIR")"
+            if [[ "$row" == "drive root"* ]]; then
+                # Every directory up to the drive's root is walked.
+                t_win="${t_win%%/*}/"
+            fi
+            T_DACLS["$t_win"]="$T_SHARED_DIR_SDDL"
+            t_reason="the run directory is under $t_win, whose Windows ACL lets an account other than this user, SYSTEM, Administrators or TrustedInstaller delete, rename or reassign what it holds"
+            ;;
+        "run dir Windows ACL unreadable")
+            T_SYSTEM="windows"
+            T_DACLS["$RUN_DIR"]="fail"
+            t_reason="the run directory has a Windows ACL that could not be read"
+            ;;
+        "run dir Windows ACL unparsable")
+            # A right code that is no file right: the ACL cannot be read in full.
+            T_SYSTEM="windows"
+            T_DACLS["$RUN_DIR"]="D:(A;;FA;;;SY)(A;;KA;;;BU)"
+            t_reason="the run directory has a Windows ACL that could not be parsed"
+            ;;
+        "account SID unreadable")
+            T_SYSTEM="windows"
+            T_SID_FAILS=1
+            t_reason="the run directory has a Windows ACL that could not be read"
+            ;;
+        "Windows path of the parent unreadable")
+            T_SYSTEM="windows"
+            T_STEP_FAILS="cygpath"
+            t_reason="the run directory is under $T_CASE_DIR, whose Windows path could not be read"
+            ;;
+        "recovery record a symbolic link")
+            mv "$RUN_DIR/recovery" "$T_CASE_DIR/recovery.target"
+            MSYS=winsymlinks:sys ln -s "$T_CASE_DIR/recovery.target" "$RUN_DIR/recovery"
+            t_expect "$row: entry made" "$(t_entry_kind "$RUN_DIR/recovery")" symlink
+            t_reason="its recovery record is a symbolic link"
+            ;;
+        "owned list a symbolic link")
+            mv "$RUN_DIR/owned" "$T_CASE_DIR/owned.target"
+            MSYS=winsymlinks:sys ln -s "$T_CASE_DIR/owned.target" "$RUN_DIR/owned"
+            t_expect "$row: entry made" "$(t_entry_kind "$RUN_DIR/owned")" symlink
+            t_reason="its owned list is a symbolic link"
+            ;;
+        "owned list a hard link")
+            ln "$RUN_DIR/owned" "$T_CASE_DIR/owned.other"
+            t_reason="its owned list has another hard link"
+            ;;
+        "owned list writable by its group")
+            # The run directory open to others, so the file's own mode counts.
+            T_MODES["$RUN_DIR"]=755
+            T_MODES["$RUN_DIR/owned"]=664
+            t_reason="its owned list is writable by its group or others"
+            ;;
+        "owned list made group-writable by chmod")
+            chmod 755 "$RUN_DIR"
+            chmod g+w "$RUN_DIR/owned"
+            t_mode="$(stat -c %a "$RUN_DIR/owned")"
+            if (((8#$t_mode & 8#020) == 0)); then
+                t_skip="chmod g+w left $RUN_DIR/owned at mode $t_mode, as on an NTFS volume Git Bash mounts without ACLs (noacl)"
+            fi
+            t_reason="its owned list is writable by its group or others"
+            ;;
+        "owned list owned by another user")
+            chown 65534 "$RUN_DIR/owned" 2>/dev/null || true
+            if [[ -O "$RUN_DIR/owned" ]]; then
+                t_skip="only root can give $RUN_DIR/owned another owner"
+            fi
+            t_reason="its owned list is not owned by this user"
+            ;;
+        "deleted list not inspectable")
+            T_MODES["$RUN_DIR/deleted"]=fail
+            t_reason="its deleted list could not be inspected"
+            ;;
+        "observed set a symbolic link")
+            mv "$RUN_DIR/observed-created-B" "$T_CASE_DIR/observed.target"
+            MSYS=winsymlinks:sys ln -s "$T_CASE_DIR/observed.target" "$RUN_DIR/observed-created-B"
+            t_expect "$row: entry made" "$(t_entry_kind "$RUN_DIR/observed-created-B")" symlink
+            t_reason="its file observed-created-B is a symbolic link"
+            ;;
+        "window log a hard link")
+            t_visit_line v2 "Created alert [$ID2] threshold [1000000.12345672]" >"$RUN_DIR/B.log"
+            chmod go-w "$RUN_DIR/B.log"
+            ln "$RUN_DIR/B.log" "$T_CASE_DIR/B.log.other"
+            t_reason="its file B.log has another hard link"
+            ;;
+        "window log not a regular file")
+            mkdir "$RUN_DIR/B-flag-off.log"
+            t_reason="its file B-flag-off.log is not a regular file"
+            ;;
+        "copies directory not made")
+            T_STEP_FAILS="mktemp"
+            t_reason="no directory for the copies of its lists could be made in it"
+            ;;
+        "copies directory writable by others")
+            T_STEP_FAILS="journal"
+            T_MODES["$RUN_DIR/resume.fixed"]=777
+            t_copies="copies"
+            t_reason="the directory $RUN_DIR/resume.fixed made for the copies of its lists is writable by its group or others"
+            ;;
+        "creation evidence not read")
+            T_STEP_FAILS="evidence"
+            t_copies="copies"
+            t_reason="its creation evidence could not be read from the copies in @COPIES@"
+            ;;
+        "deleted list not copied")
+            T_STEP_FAILS="cat"
+            t_copies="copies"
+            t_reason="its deleted list could not be copied"
+            ;;
+        "owned list replaced while copied" | "observed set replaced while copied")
+            # Another list that owns ID4 and ID5 and shows them created, as trusted as the first.
+            T_STEP_FAILS="swap"
+            T_SWAP_FILE="$RUN_DIR/owned"
+            t_reason="its owned list was replaced while it was copied"
+            if [[ "$row" == "observed set"* ]]; then
+                T_SWAP_FILE="$RUN_DIR/observed-created-B"
+                t_reason="its file observed-created-B was replaced while it was copied"
+            fi
+            printf '%s\n' "$ID4" "$ID5" >"$T_SWAP_FILE.swap"
+            chmod go-w "$T_SWAP_FILE.swap"
+            t_copies="copies"
+            ;;
+        "copies not compared")
+            T_STEP_FAILS="comm"
+            t_copies="copies"
+            t_reason="the copies of its lists in @COPIES@ could not be compared"
+            ;;
+        "no owned id left shown created")
+            # ID2 and ID3 are left; no kept output or observed set shows any of them created.
+            rm "$RUN_DIR/observed-created-B"
+            t_copies="copies"
+            t_reason="none of the owned alerts it has not deleted is shown created by a kept output or observed set of run A, run B or the flag-off phase"
+            ;;
+        "owned ids left shown created only at start")
+            # The alerts found at start are reported, never owned, so that output is no evidence.
+            mv "$RUN_DIR/observed-created-B" "$RUN_DIR/observed-created-at-start"
+            t_visit_line v2 "Created alert [$ID2] threshold [1000000.12345672]" >"$RUN_DIR/at-start.log"
+            t_copies="copies"
+            t_reason="none of the owned alerts it has not deleted is shown created by a kept output or observed set of run A, run B or the flag-off phase"
+            ;;
+        "owned lines left not ids")
+            # Only ID1 is an id, and it is deleted; the lines left are no ids, so none is shown.
+            printf '%s\n' "$ID1" "not-an-id" "$ID2 $ID3" >"$RUN_DIR/owned"
+            t_copies="copies"
+            t_reason="none of the owned alerts it has not deleted is shown created by a kept output or observed set of run A, run B or the flag-off phase"
+            ;;
     esac
-    t_run_sub t_resume --project "$t_project" --base-url "$t_base"
-    t_expect "$row" "$T_STATUS|$(<"$T_CASE_DIR/err")|$(<"$STUB_DIR/http.calls")" \
-        "2|Cannot resume the cleanup of $RUN_DIR: $t_reason.|"
+    if [[ -n "$t_skip" ]]; then
+        echo "INFO $check: row [$row] skipped: $t_skip"
+        continue
+    fi
+    t_run_sub t_main_checking --compose-file "$T_CASE_DIR/compose.yaml" --project "$t_project" \
+        --base-url "$t_base" --resume-cleanup "$t_dir"
+    t_made="no copies"
+    if t_journal="$(compgen -G "$RUN_DIR/resume.*")"; then
+        t_made="copies"
+        t_reason="${t_reason//@COPIES@/$t_journal}"
+    fi
+    t_expect "$row" "$T_STATUS|$(<"$T_CASE_DIR/err")|$(<"$STUB_DIR/http.calls")|$t_made" \
+        "2|Cannot resume the cleanup of $t_dir: $t_reason.||$t_copies"
     if [[ -f "$RUN_DIR/deleted" ]]; then
         chmod u+w "$RUN_DIR/deleted"
     fi
 done
+t_conclude "$check"
+
+check="main_resumeCleanupOwnerOnlyState_proceeds"
+# ROW|RUN|FILES|PARENT|SYSTEM: run directory states only this user can write, with the modes
+# stat shows (t_main_checking) for the run directory, for the files a resume checks and for the
+# case directory holding the run directory, under the rules of SYSTEM, the host's when empty. In
+# the Windows rows the run directory and those files, or the case directory, have an ACL that
+# grants other accounts what lets them change none of it: a deny ACE, an ACE inherit-only (IO),
+# which applies only to entries made later, or, on a directory above, only the rights to add
+# entries and to read.
+for row in "modes as Git Bash shows every entry|755|644|755|" \
+    "run directory as mktemp -d makes it, its files writable by their group|700|664|755|" \
+    "parent writable by all, but sticky as /tmp is|700|600|1777|posix" \
+    "Windows ACLs that deny others or grant them only inherit-only rights|755|644|755|windows" \
+    "parent whose Windows ACL lets others only add entries and read|755|644|755|windows"; do
+    IFS='|' read -r t_label t_run t_files t_parent t_system <<<"$row"
+    t_new_case
+    t_resumable_run_dir
+    T_SYSTEM="$t_system"
+    T_MODES=(["$RUN_DIR"]="$t_run" ["$T_CASE_DIR"]="$t_parent")
+    for t_file in recovery owned deleted observed-created-B; do
+        T_MODES["$RUN_DIR/$t_file"]="$t_files"
+    done
+    case "$t_label" in
+        "Windows ACLs that deny"*)
+            for t_entry in "$RUN_DIR" "$RUN_DIR"/{recovery,owned,deleted,observed-created-B}; do
+                T_DACLS["$t_entry"]="D:(D;;FA;;;BU)(A;OICIIO;FA;;;BU)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;$T_SID)"
+            done
+            ;;
+        "parent whose Windows ACL"*)
+            T_DACLS["$(t_win_path "$T_CASE_DIR")"]="D:(A;;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)(A;CIID;LC;;;BU)(A;CIID;DC;;;BU)"
+            ;;
+    esac
+    T_OWNERS=()
+    T_STEP_FAILS=""
+    t_respond GET "$FLAG_URL" 200 "$T_FLAG_ON"
+    t_respond DELETE "$ALERTS_URL/$ID2" 204
+    t_respond DELETE "$ALERTS_URL/$ID3" 204
+    t_run_sub t_main_checking --compose-file "$T_CASE_DIR/compose.yaml" --project et-test \
+        --base-url "$T_RESUME_BASE" --resume-cleanup "$RUN_DIR"
+    t_expect "$t_label: exit status and deleted list" "$T_STATUS|$(t_lines "$RUN_DIR/deleted")" \
+        "0|$ID1 $ID2 $ID3"
+done
+T_MODES=()
+t_conclude "$check"
+
+check="main_resumeCleanupCreationEvidence_deletesOnlyOwnedIdsAWindowShowsCreated"
+# ROW|FILE|OUTCOME: the one file of the run directory that shows ID2 created, none in the last
+# row, and whether the resume sends ID2's DELETE or refuses it. Only the observed sets and kept
+# output of runs A and B and the flag-off phase count, since the alerts found at start are
+# reported, never owned. A refused id is left and never sent; the other owned ids are deleted.
+for row in "observed set of run A|observed-created-A|sent" \
+    "observed set of run B|observed-created-B|sent" \
+    "observed set of the flag-off phase|observed-created-B-flag-off|sent" \
+    "kept output of run A|A.log|sent" "kept output of run B|B.log|sent" \
+    "kept output of the flag-off phase|B-flag-off.log|sent" \
+    "observed set at start|observed-created-at-start|refused" \
+    "kept output at start|at-start.log|refused" "no file||refused"; do
+    IFS='|' read -r t_label t_file t_outcome <<<"$row"
+    t_new_case
+    t_resumable_run_dir
+    printf '%s\n' "$ID1" "$ID3" >"$RUN_DIR/observed-created-B"
+    case "$t_file" in
+        "") ;;
+        observed-created-*) echo "$ID2" >>"$RUN_DIR/$t_file" ;;
+        *) t_visit_line v2 "Created alert [$ID2] threshold [1000000.12345672]" >>"$RUN_DIR/$t_file" ;;
+    esac
+    if [[ -n "$t_file" ]]; then
+        chmod go-w "$RUN_DIR/$t_file"
+    fi
+    t_respond GET "$FLAG_URL" 200 '@flag'
+    t_respond PUT "$FLAG_URL" 200 '@flag'
+    t_respond DELETE "$ALERTS_URL/$ID2" 204
+    t_respond DELETE "$ALERTS_URL/$ID3" 204
+    t_run_sub t_resume --project et-test --base-url "$T_RESUME_BASE"
+    t_deletes="$(grep '^DELETE ' "$STUB_DIR/http.calls" | join_lines)"
+    if [[ "$t_outcome" == "sent" ]]; then
+        t_expect "$t_label: exit status, DELETEs and deleted list" \
+            "$T_STATUS|$t_deletes|$(t_lines "$RUN_DIR/deleted")" \
+            "0|DELETE $ALERTS_URL/$ID2 DELETE $ALERTS_URL/$ID3|$ID1 $ID2 $ID3"
+    else
+        t_expect "$t_label: exit status, DELETEs and deleted list" \
+            "$T_STATUS|$t_deletes|$(t_lines "$RUN_DIR/deleted")" \
+            "1|DELETE $ALERTS_URL/$ID3|$ID1 $ID3"
+        t_expect_line "$t_label: refusal" "$T_CASE_DIR/out" \
+            "INFO cleanup refused alert $ID2: no kept output or observed set of run A, run B or the flag-off phase shows it created, never sent"
+        t_expect_line "$t_label: ids deleted" "$T_CASE_DIR/out" \
+            "INFO cleanup: 1 of 2 owned alerts deleted or already absent"
+        t_expect_line "$t_label: cleanup verdict" "$T_CASE_DIR/out" \
+            "FAIL cleanup: 1 owned alerts left in place"
+        t_expect_no_match "$t_label: no resume command" "$T_CASE_DIR/out" '^INFO cleanup: to delete'
+    fi
+done
+t_conclude "$check"
+
+# t_resume_replacing_lists ARGS...: t_resume ARGS, for the subshell t_run_sub makes, with the run
+# directory's owned list, deleted list and run B's observed set replaced, once the resume has
+# checked and copied them and before its first Docker or HTTP call, by lists that own ID4 and ID5,
+# show them created and record no deletion. The resume names the run directory RUN_HOME then.
+t_resume_replacing_lists() {
+    eval "t_resume_origin_bound() $(declare -f resume_origin_bound | sed 1d)"
+    # shellcheck disable=SC2329 # Invoked by resume_cleanup.
+    resume_origin_bound() {
+        printf '%s\n' "$ID4" "$ID5" >"$RUN_HOME/owned.new"
+        mv -f "$RUN_HOME/owned.new" "$RUN_HOME/owned"
+        : >"$RUN_HOME/deleted"
+        printf '%s\n' "$ID4" "$ID5" >"$RUN_HOME/observed-created-B"
+        t_resume_origin_bound
+    }
+    t_resume "$@"
+}
+
+check="main_resumeCleanupListsReplacedAfterChecks_deletesOnlyWhatTheCheckedCopiesHold"
+# The resume deletes from the copies it made of the lists it checked, which it leaves in the run
+# directory, and records each deletion in the run directory's deleted list.
+t_new_case
+t_resumable_run_dir
+t_respond GET "$FLAG_URL" 200 '@flag'
+t_respond PUT "$FLAG_URL" 200 '@flag'
+for t_id in "$ID2" "$ID3" "$ID4" "$ID5"; do
+    t_respond DELETE "$ALERTS_URL/$t_id" 204
+done
+t_run_sub t_resume_replacing_lists --project et-test --base-url "$T_RESUME_BASE"
+t_expect "exit status and DELETEs" "$T_STATUS|$(grep '^DELETE ' "$STUB_DIR/http.calls" | join_lines)" \
+    "0|DELETE $ALERTS_URL/$ID2 DELETE $ALERTS_URL/$ID3"
+if t_journal="$(compgen -G "$RUN_DIR/resume.*")"; then
+    t_expect "checked copies kept" \
+        "$(t_lines "$t_journal/owned")|$(t_lines "$t_journal/deleted")|$(t_lines "$t_journal/created")" \
+        "$ID3 $ID1 $ID2 $ID1|$ID1|$ID1 $ID2 $ID3"
+else
+    t_reasons+=("checked copies kept: no $RUN_DIR/resume.* directory")
+fi
+t_expect "deleted list" "$(t_lines "$RUN_DIR/deleted")" "$ID2 $ID3"
+t_conclude "$check"
+
+check="main_resumeCleanupThroughTrustedLink_worksAtThePhysicalPath"
+# The run directory named through a link only this user can change, to the case directory: the
+# resume checks, copies and records at the physical path, which it names from then on.
+t_new_case
+t_resumable_run_dir
+MSYS=winsymlinks:sys ln -s "$T_CASE_DIR" "$T_CASE_DIR/via"
+t_expect "entry made" "$(t_entry_kind "$T_CASE_DIR/via")" symlink
+t_respond GET "$FLAG_URL" 200 "$T_FLAG_ON"
+t_respond DELETE "$ALERTS_URL/$ID2" 204
+t_respond DELETE "$ALERTS_URL/$ID3" 204
+t_run_sub main --compose-file "$T_CASE_DIR/compose.yaml" --project et-test --base-url "$T_RESUME_BASE" \
+    --resume-cleanup "$T_CASE_DIR/via/run"
+t_expect "exit status and deleted list" "$T_STATUS|$(t_lines "$RUN_DIR/deleted")" "0|$ID1 $ID2 $ID3"
+t_expect_line "run dir named by its physical path" "$T_CASE_DIR/out" "INFO run dir $RUN_DIR"
+t_expect "copies at the physical path" "$(compgen -G "$RUN_DIR/resume.*/owned" | wc -l)" 1
+t_conclude "$check"
+
+check="main_resumeCleanupWorkFiles_writtenOnlyInTheDirectoryItMakes"
+# Each working file a resume writes, its requests' bodies, headers and errors, Docker's errors, the
+# sorted lists and the ids it deletes, is planted in the run directory as a link to one file: the
+# resume writes them all in the directory it makes, never through those links, and adds the ids it
+# deletes to the run directory's own deleted list.
+t_new_case
+t_resumable_run_dir
+echo planted >"$T_CASE_DIR/planted"
+t_work_files=(body headers curl-error compose.log owned.sorted deleted.sorted to-delete)
+for t_file in "${t_work_files[@]}"; do
+    rm -f "$RUN_DIR/$t_file"
+    MSYS=winsymlinks:sys ln -s "$T_CASE_DIR/planted" "$RUN_DIR/$t_file"
+done
+t_respond GET "$FLAG_URL" 200 '@flag'
+t_respond PUT "$FLAG_URL" 200 '@flag'
+t_respond DELETE "$ALERTS_URL/$ID2" 204
+t_respond DELETE "$ALERTS_URL/$ID3" 204
+t_run_sub t_resume --project et-test --base-url "$T_RESUME_BASE"
+t_expect "exit status and deleted list" "$T_STATUS|$(t_lines "$RUN_DIR/deleted")" "0|$ID1 $ID2 $ID3"
+t_expect "planted file untouched" "$(<"$T_CASE_DIR/planted")" planted
+t_kinds=""
+t_journal_kinds=""
+t_journal="$(compgen -G "$RUN_DIR/resume.*")" || t_journal="$RUN_DIR/resume.?"
+for t_file in "${t_work_files[@]}"; do
+    t_kinds+="$t_file=$(t_entry_kind "$RUN_DIR/$t_file") "
+    t_journal_kinds+="$t_file=$(t_entry_kind "$t_journal/$t_file") "
+done
+t_expect "planted links kept" "$t_kinds" \
+    "body=symlink headers=symlink curl-error=symlink compose.log=symlink owned.sorted=symlink deleted.sorted=symlink to-delete=symlink "
+t_expect "working files in the directory the resume made" "$t_journal_kinds" \
+    "body=file headers=file curl-error=file compose.log=file owned.sorted=file deleted.sorted=file to-delete=file "
+t_conclude "$check"
+
+check="openResumedRunDir_realWindowsAcl_refusesRunDirOthersMayModify"
+# The one case that reads a real Windows ACL, with whoami.exe and icacls.exe: the run directory
+# grants the Users group modify access, as every directory under a folder that grants it does, so
+# the resume is refused for it before any request. Skipped off Windows.
+t_new_case
+if [[ $T_HOST_WINDOWS -eq 1 ]]; then
+    t_resumable_run_dir
+    t_system="$(cygpath -u -S)"
+    if MSYS2_ARG_CONV_EXCL='*' "$t_system/icacls.exe" "$(cygpath -w -- "$RUN_DIR")" \
+        /grant '*S-1-5-32-545:(OI)(CI)M' /q >"$T_CASE_DIR/icacls.out" 2>&1; then
+        T_REAL_ACL=1
+        t_run_sub t_resume --project et-test --base-url "$T_RESUME_BASE"
+        t_expect "exit status, message and requests" \
+            "$T_STATUS|$(<"$T_CASE_DIR/err")|$(<"$STUB_DIR/http.calls")" \
+            "2|Cannot resume the cleanup of $RUN_DIR: the run directory has a Windows ACL that lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it.|"
+        T_REAL_ACL=0
+    else
+        t_reasons+=("icacls /grant failed: $(t_text "$(<"$T_CASE_DIR/icacls.out")")")
+    fi
+else
+    echo "INFO $check: skipped: only Windows has Windows ACLs"
+fi
 t_conclude "$check"
 
 check="main_resumeCleanup_deletesOnlyOwnedIdsNotDeletedAndRestoresFlag"
@@ -3365,7 +4332,7 @@ reverse-proxy
 80
 --"
 t_expect_line "origin bound" "$T_CASE_DIR/out" \
-    "INFO resume: --base-url reaches reverse-proxy of project [et-test], port 80 published at $T_RESUME_PUBLISHED"
+    "INFO resume: reverse-proxy of project [et-test] has port 80 published at $T_RESUME_PUBLISHED, matching --base-url"
 t_expect "earlier evidence" \
     "$(<"$RUN_DIR/verdicts")|$([[ -e "$RUN_DIR/loadgen-families.md" ]] && echo table || echo no table)" \
     "earlier verdict|no table"
@@ -3398,18 +4365,31 @@ for row in "flag service fails|500 {\"error\":\"internal\"}|GET $FLAG_ID gave st
 done
 t_conclude "$check"
 
+# t_resume_with_unwritable_ledger ARGS...: t_resume ARGS, for the subshell t_run_sub makes, with
+# the sorted owned list in the directory the resume works in, its RUN_DIR then, made a directory,
+# so it cannot be written, once the resume has checked and copied the run directory's files.
+t_resume_with_unwritable_ledger() {
+    eval "t_resume_origin_bound() $(declare -f resume_origin_bound | sed 1d)"
+    # shellcheck disable=SC2329 # Invoked by resume_cleanup.
+    resume_origin_bound() {
+        rm -f "$RUN_DIR/owned.sorted"
+        mkdir "$RUN_DIR/owned.sorted"
+        t_resume_origin_bound
+    }
+    t_resume "$@"
+}
+
 check="main_resumeCleanupLedgerUnwritable_printsNoCountAndFailsCleanup"
 # The sorted owned list cannot be written, here because it is a directory, so remaining_owned
 # fails: the resume prints no count of the ids left, and cleanup deletes none, switches no flag
 # and fails on the lists, printing the resume command again.
 t_new_case
 t_resumable_run_dir
-mkdir "$RUN_DIR/owned.sorted"
 t_respond GET "$FLAG_URL" 200 '@flag'
 t_respond PUT "$FLAG_URL" 200 '@flag'
 t_respond DELETE "$ALERTS_URL/$ID2" 204
 t_respond DELETE "$ALERTS_URL/$ID3" 204
-t_run_sub t_resume --project et-test --base-url "$T_RESUME_BASE"
+t_run_sub t_resume_with_unwritable_ledger --project et-test --base-url "$T_RESUME_BASE"
 t_expect "exit status and requests" "$T_STATUS|$(<"$STUB_DIR/http.calls")" "1|GET $FLAG_URL"
 t_expect_line "flag read" "$T_CASE_DIR/out" "PASS resume flag: enabled=false"
 t_expect_no_match "no count of the ids left" "$T_CASE_DIR/out" '^INFO resume: .*owned alerts'
@@ -3445,7 +4425,7 @@ for row in "wildcard binding, localhost|http://localhost:20480|0.0.0.0:20480" \
     t_expect "$t_label: exit status and deleted list" "$T_STATUS|$(t_lines "$RUN_DIR/deleted")" \
         "0|$ID1 $ID2 $ID3"
     t_expect_line "$t_label: origin bound" "$T_CASE_DIR/out" \
-        "INFO resume: --base-url reaches reverse-proxy of project [et-test], port 80 published at $t_published"
+        "INFO resume: reverse-proxy of project [et-test] has port 80 published at $t_published, matching --base-url"
 done
 t_conclude "$check"
 
@@ -3479,13 +4459,14 @@ for row in "reverse-proxy not running in --project" "running services unreadable
             printf '%s\n' broker-service db db-adapter feature-flag-service >"$STUB_DIR/running"
             t_reason="reverse-proxy is not running in --project, so the stack at --base-url may be another project's"
             ;;
+        # Docker's errors go to compose.log in the directory the resume works in (@JOURNAL@).
         "running services unreadable")
             STUB_PS_STATUS=1
-            t_reason="listing the running services of --project failed, exit 1 (see $RUN_DIR/compose.log)"
+            t_reason="listing the running services of --project failed, exit 1 (see @JOURNAL@/compose.log)"
             ;;
         "port call fails")
             STUB_PORT_STATUS=1
-            t_reason="reading where --project publishes port 80 of reverse-proxy failed, exit 1 (see $RUN_DIR/compose.log)"
+            t_reason="reading where --project publishes port 80 of reverse-proxy failed, exit 1 (see @JOURNAL@/compose.log)"
             ;;
         "port call cut off")
             STUB_PORT_STATUS=124
@@ -3502,11 +4483,13 @@ for row in "reverse-proxy not running in --project" "running services unreadable
             ;;
     esac
     t_run_sub t_resume --project et-test --base-url "$t_base"
+    t_journal="$(compgen -G "$RUN_DIR/resume.*")" || t_journal="$RUN_DIR/resume.?"
     t_expect "$row" "$T_STATUS|$(<"$T_CASE_DIR/err")|$(<"$STUB_DIR/http.calls")|$(t_lines "$RUN_DIR/deleted")" \
-        "2|Cannot resume the cleanup of $RUN_DIR: $t_reason.||$ID1"
+        "2|Cannot resume the cleanup of $RUN_DIR: ${t_reason//@JOURNAL@/$t_journal}.||$ID1"
     if [[ "$row" == "port call fails" ]]; then
-        t_expect_line "$row: Docker's error kept in compose.log" "$RUN_DIR/compose.log" \
+        t_expect_line "$row: Docker's error kept in compose.log" "$t_journal/compose.log" \
             'service "reverse-proxy" is not running'
+        t_expect "$row: no compose.log in the run directory" "$(t_entry_kind "$RUN_DIR/compose.log")" absent
     fi
 done
 t_conclude "$check"

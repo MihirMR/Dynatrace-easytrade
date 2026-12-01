@@ -39,11 +39,21 @@
 # naming the account, type, instrument, direction and threshold.
 # It keeps state under ${TMPDIR:-/tmp}/pi-perf-state.<project>: a record of every run
 # directory whose owned alerts are not all deleted or whose unknown creates are not all
-# reconciled. Each create is written to the run directory before its POST is sent, so the one in
-# flight when a run is killed outright, which runs no cleanup, is among its unknown creates. The
-# next run on the project with the same base url and compose file deletes those alerts by id and
-# looks for those creates' alerts first, as its "recovery" check, before it measures; a record
-# made with another base url or compose file stops it before it changes anything.
+# reconciled. A run directory's created file holds the evidence of each alert id it owns: the 201
+# reply, the exact match of an unknown create or the adoption that gave it. Each create is
+# written to the run directory before its POST is sent, so the one in flight when a run is killed
+# outright, which runs no cleanup, is among its unknown creates. The next run on the project with
+# the same base url and compose file deletes by id those alerts that evidence shows, reports the
+# others, and looks for those creates' alerts first, as its "recovery" check, before it measures;
+# a record made with another base url or compose file stops it before it changes anything, as
+# does state that is a link, has another owner or hard link, or that another user may write, on
+# Windows by a Windows ACL that lets an account but this user, SYSTEM, Administrators and
+# TrustedInstaller change it; and so does a state directory or recorded run directory reached
+# through a link another user may change or under a directory that lets another user replace what
+# it holds. So that state must be in a private location, on Windows one that only this user,
+# SYSTEM and Administrators can modify, such as the user's own temporary directory,
+# %LOCALAPPDATA%\Temp, which Git Bash mounts as /tmp by default. It reads only copies of that
+# state, each still the file checked once copied.
 #
 # Prints one PASS or FAIL line per check, a REPORT block and a final SUMMARY line, on the run's
 # own stdout even when an interrupt or an error ends the run while a step writes to a file.
@@ -175,7 +185,10 @@ same project is refused while the first holds its run lock, a stopped container 
 pi-perf-lock.NAME on the project's Docker engine. The next run on the same host reclaims the
 lock container of a run that was killed. Owned alerts a run could not
 delete are recorded under ${TMPDIR:-/tmp}/pi-perf-state.NAME, and the next run on NAME with
-the same --base-url and --compose-file deletes them by id before it measures.
+the same --base-url and --compose-file deletes by id, before it measures, those the run's
+created file shows it made. It uses that state only in a private location, on Windows one only
+this user, SYSTEM and Administrators can modify, such as %LOCALAPPDATA%\Temp, Git Bash's
+default /tmp.
 
 Examples:
   scripts/portfolio-insights/perf.sh --project pi-dev-postgres
@@ -733,7 +746,8 @@ nearest_rank() {
 
 # create_alert ACCOUNT TYPE INSTRUMENT DIRECTION THRESHOLD: POST /v1/alerts with the threshold
 # written into the body as the exact JSON number token, never converted. On 201 the id is
-# recorded as owned at once, so cleanup deletes it whatever happens next, and id,1 is appended
+# recorded as owned at once, with its creation evidence (record_created), so cleanup deletes it
+# whatever happens next, and id,1 is appended
 # to the expected armed set once the receipt shows the alert enabled at revision 1. A create
 # whose outcome is unknown is recorded for cleanup to reconcile (record_unknown_create). Sets
 # CREATE_ERROR on failure.
@@ -807,6 +821,7 @@ post_alert() {
         return 1
     fi
     echo "$REPLY_ID" >>"$RUN_DIR/owned"
+    record_created "$REPLY_ID" created "$@"
     : >"$RUN_DIR/in-flight-create"
     if [[ "$REPLY_ENABLED" != "true" ]]; then
         CREATE_ERROR="201 for alert [$REPLY_ID] whose enabled is not the JSON boolean true"
@@ -824,6 +839,16 @@ post_alert() {
 # its POST ended, for cleanup_all to reconcile (reconcile_unknown_creates).
 record_unknown_create() {
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$SECONDS" "$1" "$2" "$3" "$4" "$5" >>"$RUN_DIR/unknown-creates"
+}
+
+# record_created ID HOW ACCOUNT TYPE INSTRUMENT DIRECTION THRESHOLD: appends the evidence that the
+# owned alert ID is this run's to $RUN_DIR/created as one tab-separated line: the id, how it was
+# shown, created when a 201 reply gave it (post_alert), reconciled when reconcile_unknown_creates
+# matched it exactly, adopted when adopt_earlier_runs took it over with an earlier run's line, and
+# the account, type, instrument, direction and threshold it was created with. A later run adopts an
+# owned id this run leaves undeleted only when this file shows it.
+record_created() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >>"$RUN_DIR/created"
 }
 
 # count_unknown_creates DIR: sets UNKNOWN_COUNT to the number of lines of DIR/unknown-creates, 0
@@ -1466,7 +1491,8 @@ unowned_matching_alerts() {
 # its createdAt not being a readable UTC time included, or there are more than N exact ones, the
 # creates' alerts cannot be told from others: nothing is deleted for the group and the check
 # fails naming it. Once there are N exact ones, or the group's settle deadline has passed, the
-# exact ones join the owned set, for delete_owned_alerts to delete by id, and any shortfall is
+# exact ones join the owned set, with their creation evidence (record_created), for
+# delete_owned_alerts to delete by id, and any shortfall is
 # reported as not created. This run's deadline is UNKNOWN_CREATE_SETTLE_SECONDS after the
 # group's last POST ended, and until then the list is read again every
 # UNKNOWN_CREATE_STEP_SECONDS; a carried create's deadline is CARRIED_SETTLE_UNTIL, set when
@@ -1475,7 +1501,7 @@ unowned_matching_alerts() {
 reconcile_unknown_creates() {
     local label="${1:-cleanup}" source="${2:-own}"
     local creates="$RUN_DIR/unknown-creates" resolved="$RUN_DIR/unknown-resolved"
-    local -a records=() state=() keys=() deadlines=() descs=()
+    local -a records=() state=() keys=() deadlines=() descs=() thresholds=()
     local -a members=() exact=()
     local line n i j start deadline pending loose unreadable id token revision created value
     local account type instrument direction units since
@@ -1504,6 +1530,7 @@ reconcile_unknown_creates() {
             continue
         fi
         descs[i]="$CR_TYPE $CR_DIRECTION $CR_THRESHOLD on instrument [$CR_INSTRUMENT] for account [$CR_ACCOUNT]"
+        thresholds[i]="$CR_THRESHOLD"
         if [[ "$source" == "own" ]]; then
             start="$PRECONDITION_AT"
             deadlines[i]=$((CR_FIRST + UNKNOWN_CREATE_SETTLE_SECONDS))
@@ -1574,6 +1601,8 @@ reconcile_unknown_creates() {
             fi
             for id in "${exact[@]}"; do
                 echo "$id" >>"$RUN_DIR/owned"
+                record_created "$id" reconciled "$account" "$type" "$instrument" "$direction" \
+                    "${thresholds[i]}"
                 info "$label: alert [$id] is the create of ${descs[i]}, whose outcome was unknown; it is deleted as an owned alert"
             done
             if [[ ${#exact[@]} -lt ${#members[@]} ]]; then
@@ -1976,61 +2005,541 @@ earlier_open_creates() {
     fi
 }
 
+# on_windows: whether this shell runs on Windows, under Git Bash, MSYS2 or Cygwin. There the
+# owner and mode stat shows for an entry do not tell who may change it; its Windows ACL does.
+on_windows() {
+    local system
+    # OSTYPE answers without a process, which is slow to start there.
+    if [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]]; then
+        return 0
+    fi
+    system="$(uname -s 2>/dev/null)" || system=""
+    case "$system" in
+        MINGW* | MSYS* | CYGWIN*) return 0 ;;
+    esac
+    return 1
+}
+
+# windows_user_sid: prints the SID of the Windows account this shell runs as, read with
+# whoami.exe from the Windows system directory (cygpath -S), since the whoami Git Bash puts first
+# on PATH prints no SID. Fails, printing nothing, when either cannot be run or whoami prints
+# anything but one account and its SID.
+windows_user_sid() {
+    local system out sid_re='^"[^"]+","(S-1-[0-9]+(-[0-9]+)+)"$'
+    if ! system="$(cygpath -u -S 2>/dev/null)"; then
+        return 1
+    fi
+    # Git Bash would rewrite /user and the other options into Windows paths.
+    if ! out="$(MSYS2_ARG_CONV_EXCL='*' "$system/whoami.exe" /user /fo csv /nh 2>/dev/null |
+        tr -d '\r')" || [[ ! "$out" =~ $sid_re ]]; then
+        return 1
+    fi
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# path_dacl PATH [link]: prints the DACL of PATH as icacls.exe /save stores it, in SDDL, a line
+# that starts with D:; with link, that of a symbolic link or junction itself rather than of what it
+# points to (icacls /L). icacls writes it, as UTF-16, to a file in a directory mktemp -d makes in
+# this user's local application data Temp folder (cygpath -F 28, CSIDL_LOCAL_APPDATA), never
+# under TMPDIR, since a file in a TMPDIR other accounts may modify could be replaced before it is
+# read; the directory is removed once read. That folder is taken as private as Windows makes it,
+# granting only this user, SYSTEM and Administrators, as the POSIX walk takes root's directories.
+# Fails, printing nothing, when cygpath, mktemp or icacls from the Windows system directory
+# cannot be run or fails, cygpath names no absolute local application data folder, or icacls's
+# output holds no DACL.
+path_dacl() {
+    local system win local_data probe sddl="" read_rc=1
+    local -a options=(/q)
+    if [[ "${2:-}" == "link" ]]; then
+        options=(/L /q)
+    fi
+    # cygpath -F prints nothing, and still exits 0, for a folder it cannot find.
+    if ! system="$(cygpath -u -S 2>/dev/null)" || ! win="$(cygpath -w -- "$1" 2>/dev/null)" ||
+        ! local_data="$(cygpath -u -F 28 2>/dev/null)" || [[ "$local_data" != /* ]] ||
+        ! probe="$(mktemp -d "$local_data/Temp/pi-dacl.XXXXXX" 2>/dev/null)"; then
+        return 1
+    fi
+    # Git Bash would rewrite /save and the other options into Windows paths.
+    if MSYS2_ARG_CONV_EXCL='*' "$system/icacls.exe" "$win" /save "$(cygpath -w -- "$probe/dacl")" \
+        "${options[@]}" >/dev/null 2>&1; then
+        # Line 1 names the entry, line 2 holds its DACL.
+        sddl="$(tr -d '\000\r' <"$probe/dacl" 2>/dev/null | sed -n '2p')" && read_rc=0
+    fi
+    rm -rf -- "$probe"
+    if [[ $read_rc -ne 0 || "$sddl" != D:* ]]; then
+        return 1
+    fi
+    printf '%s\n' "$sddl"
+}
+
+# dacl_untrusted_rights SDDL SID: prints, as a decimal number, the access rights the DACL in SDDL
+# grants over the entry itself to accounts other than SID, the local system (SY), the
+# Administrators group (BA) and TrustedInstaller: those of every allow ACE for another account.
+# Deny ACEs, which only take rights away, are skipped, as are inherit-only ones (IO), which apply
+# only to entries later made inside a directory. A null DACL (NO_ACCESS_CONTROL) grants every
+# right; a SACL that may follow the DACL (S:) is not read. Rights are a hexadecimal mask or SDDL
+# right codes, generic ones kept as they are. Fails, printing nothing, on text it cannot read in
+# full: an ACE type, flag, right or account it does not know, or a conditional ACE.
+dacl_untrusted_rights() {
+    local rest="$1" type flags rights account mask=0 ace_mask right inherit_only i
+    local trusted_installer="S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+    local ace_re='^\(([A-Z]+);([A-Z]*);([0-9A-Za-z]+);[^();]*;[^();]*;([A-Z]{2}|S-1-[0-9]+(-[0-9]+)*)\)'
+    if [[ ! "$rest" =~ ^D:((P|AI|AR|NO_ACCESS_CONTROL)*)(.*)$ ]]; then
+        return 1
+    fi
+    if [[ "${BASH_REMATCH[1]}" == *NO_ACCESS_CONTROL* ]]; then
+        echo $((16#FFFFFFFF))
+        return 0
+    fi
+    rest="${BASH_REMATCH[3]}"
+    while [[ "$rest" == \(* ]]; do
+        if [[ ! "$rest" =~ $ace_re ]]; then
+            return 1
+        fi
+        type="${BASH_REMATCH[1]}"
+        flags="${BASH_REMATCH[2]}"
+        rights="${BASH_REMATCH[3]}"
+        account="${BASH_REMATCH[4]}"
+        rest="${rest:${#BASH_REMATCH[0]}}"
+        inherit_only=0
+        if ((${#flags} % 2 != 0)); then
+            return 1
+        fi
+        for ((i = 0; i < ${#flags}; i += 2)); do
+            case "${flags:i:2}" in
+                IO) inherit_only=1 ;;
+                OI | CI | NP | ID | SA | FA | TP | CR) ;;
+                *) return 1 ;;
+            esac
+        done
+        if [[ "$rights" =~ ^0[xX][0-9A-Fa-f]{1,8}$ ]]; then
+            ace_mask=$((16#${rights:2}))
+        elif ((${#rights} % 2 == 0)); then
+            ace_mask=0
+            for ((i = 0; i < ${#rights}; i += 2)); do
+                case "${rights:i:2}" in
+                    CC) right=16#1 ;;
+                    DC) right=16#2 ;;
+                    LC) right=16#4 ;;
+                    SW) right=16#8 ;;
+                    RP) right=16#10 ;;
+                    WP) right=16#20 ;;
+                    DT) right=16#40 ;;
+                    LO) right=16#80 ;;
+                    CR) right=16#100 ;;
+                    SD) right=16#10000 ;;
+                    RC) right=16#20000 ;;
+                    WD) right=16#40000 ;;
+                    WO) right=16#80000 ;;
+                    GA) right=16#10000000 ;;
+                    GX) right=16#20000000 ;;
+                    GW) right=16#40000000 ;;
+                    GR) right=16#80000000 ;;
+                    FA) right=16#1F01FF ;;
+                    FR) right=16#120089 ;;
+                    FW) right=16#120116 ;;
+                    FX) right=16#1200A0 ;;
+                    *) return 1 ;;
+                esac
+                ace_mask=$((ace_mask | right))
+            done
+        else
+            return 1
+        fi
+        case "$type" in
+            A | OA | XA | ZA) ;;
+            D | OD | XD) continue ;;
+            *) return 1 ;;
+        esac
+        if [[ $inherit_only -eq 1 ]]; then
+            continue
+        fi
+        case "$account" in
+            "$2" | SY | S-1-5-18 | BA | S-1-5-32-544 | "$trusted_installer") ;;
+            *) mask=$((mask | ace_mask)) ;;
+        esac
+    done
+    if [[ -n "$rest" && "$rest" != S:* ]]; then
+        return 1
+    fi
+    echo "$mask"
+}
+
+# windows_acl_trusted PATH entry|link|ancestor: whether the Windows ACL of PATH grants accounts
+# other than this user, SYSTEM, Administrators and TrustedInstaller (dacl_untrusted_rights) no
+# right that lets them change what a run reads there. An entry, a run's directory or one of its
+# files, and a link, whose own ACL is read (path_dacl link), must grant them no right to write or
+# append data or add entries (0x2, 0x4), to write extended attributes or attributes (0x10,
+# 0x100), to delete it or entries in it (DELETE, 0x40), to change its ACL or owner (WRITE_DAC,
+# WRITE_OWNER), nor GENERIC_ALL, GENERIC_WRITE or MAXIMUM_ALLOWED. A directory above one must
+# grant them no right to delete, rename or reassign it or an entry in it (DELETE, 0x40, WRITE_DAC,
+# WRITE_OWNER, GENERIC_ALL, MAXIMUM_ALLOWED); adding entries to it replaces none. Windows does not
+# show an entry's owner through icacls /save, so the ACL stands for it: another account's entry
+# can only be in a directory that let it add one, which no run directory does. Fails when the
+# ACL cannot be read or parsed, setting WINDOWS_ACL_PROBLEM, fixed text that follows "whose
+# Windows ACL", to why.
+windows_acl_trusted() {
+    local sid sddl rights forbidden=$((16#520D0156)) how=""
+    WINDOWS_ACL_PROBLEM=""
+    case "$2" in
+        ancestor) forbidden=$((16#120D0040)) ;;
+        link) how="link" ;;
+    esac
+    if ! sid="$(windows_user_sid)" || ! sddl="$(path_dacl "$1" "$how")"; then
+        WINDOWS_ACL_PROBLEM="could not be read"
+        return 1
+    fi
+    if ! rights="$(dacl_untrusted_rights "$sddl" "$sid")"; then
+        WINDOWS_ACL_PROBLEM="could not be parsed"
+        return 1
+    fi
+    if ((rights & forbidden)) && [[ "$2" == "ancestor" ]]; then
+        WINDOWS_ACL_PROBLEM="lets an account other than this user, SYSTEM, Administrators or TrustedInstaller delete, rename or reassign what it holds"
+        return 1
+    fi
+    if ((rights & forbidden)); then
+        WINDOWS_ACL_PROBLEM="lets an account other than this user, SYSTEM, Administrators or TrustedInstaller change it"
+        return 1
+    fi
+}
+
+# trusted_entry PATH d|f [SEALED]: whether PATH is state of a run that only this user can have
+# written: a directory (d) or a regular file (f) that is not a symbolic link, is owned by this
+# user, has no other hard link when it is a file, and is writable by neither its group nor others.
+# The mode of a file in a directory that grants them no access at all (SEALED 1), as mktemp -d
+# makes it, does not count, since they cannot reach it. On Linux, a POSIX ACL entry granting write
+# access shows in the group bits, which then hold the ACL mask, so it is refused too. Git Bash
+# shows every NTFS entry as this user's, with mode 755 or 644 and no ACL (noacl), so on Windows
+# its Windows ACL must also let no other account change it (windows_acl_trusted), SEALED or not,
+# since Windows lets an account open a file by its path whatever the directories above grant.
+# Sets TRUST_MODE to the octal mode of an entry it trusts and TRUST_ID to its device, inode and
+# link count, which tell whether a later look at PATH finds the same entry; otherwise
+# TRUST_PROBLEM, fixed text, says why not.
+trusted_entry() {
+    local facts links mode id type
+    TRUST_MODE=""
+    TRUST_ID=""
+    TRUST_PROBLEM=""
+    if [[ -L "$1" ]]; then
+        TRUST_PROBLEM="is a symbolic link"
+        return 1
+    fi
+    if [[ ! -e "$1" ]]; then
+        TRUST_PROBLEM="does not exist"
+        return 1
+    fi
+    # stat does not follow a link. GNU stat names an empty regular file "regular empty file".
+    if ! facts="$(LC_ALL=C stat -c '%h %a %d:%i:%h %F' -- "$1" 2>/dev/null)"; then
+        TRUST_PROBLEM="could not be inspected"
+        return 1
+    fi
+    read -r links mode id type <<<"$facts"
+    if [[ ! "$links" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]+$ || ! "$id" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]; then
+        TRUST_PROBLEM="could not be inspected"
+        return 1
+    fi
+    case "$2:$type" in
+        "d:directory" | "f:regular file" | "f:regular empty file") ;;
+        d:*)
+            TRUST_PROBLEM="is not a directory"
+            return 1
+            ;;
+        *)
+            TRUST_PROBLEM="is not a regular file"
+            return 1
+            ;;
+    esac
+    if [[ ! -O "$1" ]]; then
+        TRUST_PROBLEM="is not owned by this user"
+        return 1
+    fi
+    if [[ "$2" == "f" && "$links" != "1" ]]; then
+        TRUST_PROBLEM="has another hard link"
+        return 1
+    fi
+    if [[ "${3:-0}" != "1" ]] && ((8#$mode & 8#022)); then
+        TRUST_PROBLEM="is writable by its group or others"
+        return 1
+    fi
+    if on_windows && ! windows_acl_trusted "$1" entry; then
+        TRUST_PROBLEM="has a Windows ACL that $WINDOWS_ACL_PROBLEM"
+        return 1
+    fi
+    TRUST_MODE="$mode"
+    TRUST_ID="$id"
+}
+
+# trusted_ancestors DIR: whether DIR, a physical path, and every directory above it let no user
+# but this one or root replace what they hold: each owned by one of them, and writable by neither
+# its group nor others unless sticky, as /tmp is, which lets only an entry's owner rename or
+# remove it. On Windows, where Git Bash shows every one as this user's, each must instead have a
+# Windows ACL that lets no other account delete, rename or reassign what it holds
+# (windows_acl_trusted ancestor), up the Windows path, since Git Bash's / is its own install
+# directory, to the root of its drive or share. Otherwise sets TRUST_PROBLEM, which names the
+# directory and the broken rule.
+trusted_ancestors() {
+    local dir="$1" facts uid mode
+    if on_windows; then
+        if ! dir="$(cygpath -m -- "$1" 2>/dev/null)" || [[ "$dir" != [A-Za-z]:/* && "$dir" != //?*/?* ]]; then
+            TRUST_PROBLEM="is under $1, whose Windows path could not be read"
+            return 1
+        fi
+        while :; do
+            if ! windows_acl_trusted "$dir" ancestor; then
+                TRUST_PROBLEM="is under $dir, whose Windows ACL $WINDOWS_ACL_PROBLEM"
+                return 1
+            fi
+            if [[ "$dir" =~ ^[A-Za-z]:/?$ || "$dir" =~ ^//[^/]+/[^/]+/?$ ]]; then
+                return 0
+            fi
+            dir="${dir%/}"
+            dir="${dir%/*}"
+            if [[ "$dir" =~ ^[A-Za-z]:$ ]]; then
+                dir="$dir/"
+            fi
+        done
+    fi
+    while :; do
+        if ! facts="$(LC_ALL=C stat -c '%u %a' -- "$dir" 2>/dev/null)" ||
+            ! read -r uid mode <<<"$facts" || [[ ! "$uid" =~ ^[0-9]+$ || ! "$mode" =~ ^[0-7]+$ ]]; then
+            TRUST_PROBLEM="is under $dir, which could not be inspected"
+            return 1
+        fi
+        if [[ "$uid" != "$EUID" && "$uid" != "0" ]]; then
+            TRUST_PROBLEM="is under $dir, which a user other than this one or root owns"
+            return 1
+        fi
+        if ((8#$mode & 8#022)) && ! ((8#$mode & 8#1000)); then
+            TRUST_PROBLEM="is under $dir, which its group or others may write and which is not sticky"
+            return 1
+        fi
+        if [[ "$dir" == "/" ]]; then
+            return 0
+        fi
+        dir="${dir%/*}"
+        dir="${dir:-/}"
+    done
+}
+
+# trusted_location DIR: whether DIR, as given, names a directory that no user but this one or root
+# can replace while a run reads it: each symbolic link the given path runs through must be one
+# only they can change, on Windows one whose own Windows ACL lets no other account change it
+# (windows_acl_trusted link), elsewhere one this user or root owns, and the directory holding it
+# must pass trusted_ancestors; so must every directory above DIR's physical path, which DIR is
+# then resolved to, without symbolic links (cd -P, pwd -P). Sets TRUST_PATH to that path, for
+# every later read or write, when it does; otherwise TRUST_PROBLEM names the link or directory
+# and the broken rule. The caller checks DIR itself (trusted_entry).
+trusted_location() {
+    local path=. part holder owner
+    local -a parts=()
+    TRUST_PATH=""
+    TRUST_PROBLEM=""
+    if [[ "$1" == *$'\n'* ]]; then
+        TRUST_PROBLEM="could not be resolved to a physical path"
+        return 1
+    fi
+    if [[ "$1" == /* ]]; then
+        path=""
+    fi
+    IFS=/ read -r -a parts <<<"$1"
+    # Each prefix of the path as given, as the system resolves it, from the first part on.
+    for part in "${parts[@]}"; do
+        if [[ -z "$part" || "$part" == "." ]]; then
+            continue
+        fi
+        path="$path/$part"
+        if [[ ! -L "$path" ]]; then
+            continue
+        fi
+        if on_windows && ! windows_acl_trusted "$path" link; then
+            TRUST_PROBLEM="is reached through the symbolic link $path, whose Windows ACL $WINDOWS_ACL_PROBLEM"
+            return 1
+        fi
+        if ! on_windows; then
+            if ! owner="$(LC_ALL=C stat -c '%u' -- "$path" 2>/dev/null)" || [[ ! "$owner" =~ ^[0-9]+$ ]]; then
+                TRUST_PROBLEM="is reached through the symbolic link $path, which could not be inspected"
+                return 1
+            fi
+            if [[ "$owner" != "$EUID" && "$owner" != "0" ]]; then
+                TRUST_PROBLEM="is reached through the symbolic link $path, which a user other than this one or root owns"
+                return 1
+            fi
+        fi
+        if ! holder="$(cd -P -- "${path%/*}/" 2>/dev/null && pwd -P)" || ! trusted_ancestors "$holder"; then
+            TRUST_PROBLEM="${TRUST_PROBLEM:-is reached through the symbolic link $path, whose directory could not be resolved}"
+            return 1
+        fi
+    done
+    if ! TRUST_PATH="$(cd -P -- "$1" 2>/dev/null && pwd -P)" || [[ "$TRUST_PATH" != /* ]]; then
+        TRUST_PATH=""
+        TRUST_PROBLEM="could not be resolved to a physical path"
+        return 1
+    fi
+    holder="${TRUST_PATH%/*}"
+    if [[ "$TRUST_PATH" != "/" ]] && ! trusted_ancestors "${holder:-/}"; then
+        TRUST_PATH=""
+        return 1
+    fi
+}
+
+# trusted_copy SOURCE COPY [SEALED]: copies SOURCE, a regular file trusted_entry trusts (SEALED as
+# there), to COPY, then looks at SOURCE again: COPY holds what was checked only when the entry
+# found there is still trusted and is the same one, by device, inode and link count (TRUST_ID).
+# Otherwise SOURCE was replaced, or made into what is not trusted, while it was copied, and it
+# fails, as it does when the copy fails, setting TRUST_PROBLEM.
+trusted_copy() {
+    local before
+    if ! trusted_entry "$1" f "${3:-0}"; then
+        return 1
+    fi
+    before="$TRUST_ID"
+    if ! cat -- "$1" >"$2" 2>/dev/null; then
+        TRUST_PROBLEM="could not be copied"
+        return 1
+    fi
+    if ! trusted_entry "$1" f "${3:-0}"; then
+        return 1
+    fi
+    if [[ "$TRUST_ID" != "$before" ]]; then
+        TRUST_PROBLEM="was replaced while it was copied"
+        return 1
+    fi
+}
+
 # adopt_earlier_runs: adopts the owned alerts that earlier runs on this project left undeleted,
 # and carries on the creates whose outcome they left unknown. Every other record is checked
 # first, and one that cannot be read, whose run directory is gone, that names another base URL
 # or compose file, or whose run directory lists unreconciled creates that cannot be read
 # (earlier_open_creates) aborts the run as "recovery" before anything is changed: those alerts
 # can only be deleted through the stack that record names, and only by what that run recorded.
-# Then the owned ids of each recorded run that are canonical UUIDs and not in its deleted file
-# are appended to this run's owned set and to $RUN_DIR/recovered, its unreconciled creates are
-# appended to $RUN_DIR/carried-creates, and that record is removed, since this run's own record
-# now stands for them. recover_earlier_alerts reconciles those creates and deletes those alerts
-# once the flag is on. Carried creates are looked for until CARRIED_SETTLE_UNTIL, which is
-# HTTP_TIMEOUT_SECONDS + UNKNOWN_CREATE_SETTLE_SECONDS after they were carried: the run lock
-# shows that run ended, but a POST its kill left in flight may run on until its curl's --max-time.
+# So does any entry read here that is not state only this user can have written (trusted_entry):
+# the state directory and its runs directory, a record, a recorded run directory or one of its
+# files this reads; and the state directory or a recorded run directory at a location where a
+# user other than this one or root can replace it (trusted_location), by whose physical path it
+# is read from then on. A state directory that holds no record of another run is not read, so
+# nothing about it is judged then. Each record and the files of its run directory are copied, each
+# checked again once copied (trusted_copy), into a directory mktemp -d makes in $RUN_DIR,
+# adopt.XXXXXX, and only those copies are read, so a file replaced at any time after its check
+# changes nothing adopted. A run directory's created file holds the evidence of each id its owned
+# list holds (record_created): the 201 reply that gave it, the exact match of
+# reconcile_unknown_creates, or the adoption from an earlier run. Then the owned ids of each
+# recorded run that are canonical UUIDs, not in its deleted file and shown by its created file are
+# appended to this run's owned set and to $RUN_DIR/recovered, with their evidence to
+# $RUN_DIR/created, so a later run can adopt them in turn; each other such id is reported by itself
+# and neither adopted nor deleted. Its unreconciled creates are appended to
+# $RUN_DIR/carried-creates, and that record is removed, since this run's own record now stands for
+# them. recover_earlier_alerts reconciles those creates and deletes those alerts once the flag is
+# on. Carried creates are looked for until CARRIED_SETTLE_UNTIL, which is HTTP_TIMEOUT_SECONDS +
+# UNKNOWN_CREATE_SETTLE_SECONDS after they were carried: the run lock shows that run ended, but a
+# POST its kill left in flight may run on until its curl's --max-time.
 adopt_earlier_runs() {
-    local record count carried i
-    local -a checked=() checked_dirs=()
+    local record count carried i dir name state sealed=0 dir_sealed copy id account type instrument
+    local direction threshold others=0
+    local -a checked=() checked_dirs=() checked_copies=()
     for record in "$STATE_DIR"/runs/*; do
-        if [[ ! -f "$record" || "$record" == "$RUN_RECORD" ]]; then
+        if [[ "${record##*/}" != "${RUN_RECORD##*/}" ]] && [[ -L "$record" || -f "$record" ]]; then
+            others=1
+        fi
+    done
+    if [[ $others -eq 0 ]]; then
+        return 0
+    fi
+    if ! trusted_entry "$STATE_DIR" d || ! trusted_location "$STATE_DIR"; then
+        abort "recovery" "the state directory $STATE_DIR $TRUST_PROBLEM, so the records of earlier runs on project [$PROJECT] cannot be trusted; nothing was changed"
+    fi
+    state="$TRUST_PATH"
+    if ! trusted_entry "$state/runs" d; then
+        abort "recovery" "the state directory $state/runs $TRUST_PROBLEM, so the records of earlier runs on project [$PROJECT] cannot be trusted; nothing was changed"
+    fi
+    if (((8#$TRUST_MODE & 8#077) == 0)); then
+        sealed=1
+    fi
+    for record in "$state"/runs/*; do
+        if [[ "${record##*/}" == "${RUN_RECORD##*/}" ]] || [[ ! -L "$record" && ! -f "$record" ]]; then
             continue
         fi
-        if ! read_run_record "$record"; then
+        # The record's copy keeps its name, which read_run_record compares with its run directory's.
+        if ! copy="$(mktemp -d "$RUN_DIR/adopt.XXXXXX" 2>/dev/null)" || ! mkdir -- "$copy/record" 2>/dev/null; then
+            abort "recovery" "no directory for the copies of the record $record of an earlier run on project [$PROJECT] and of its run's files could be made in $RUN_DIR; nothing was changed"
+        fi
+        if ! trusted_entry "$copy" d; then
+            abort "recovery" "the directory $copy made for the copies of the record $record of an earlier run on project [$PROJECT] and of its run's files $TRUST_PROBLEM; nothing was changed"
+        fi
+        if ! trusted_copy "$record" "$copy/record/${record##*/}" "$sealed"; then
+            abort "recovery" "the record $record of an earlier run on project [$PROJECT] $TRUST_PROBLEM, so it cannot be trusted to name that run's alerts; remove it once no alert of that run remains"
+        fi
+        if ! read_run_record "$copy/record/${record##*/}"; then
             abort "recovery" "the record $record of an earlier run on project [$PROJECT] cannot be read; remove it once no alert of that run remains"
         fi
         if [[ "$RECORD_BASE_URL" != "$BASE_URL" || "$RECORD_COMPOSE" != "$COMPOSE_PATH" ]]; then
             abort "recovery" "run dir ${RECORD_RUN_DIR//[[:cntrl:]]/?} of an earlier run on project [$PROJECT] may hold alerts created through base url $RECORD_BASE_URL with compose file ${RECORD_COMPOSE//[[:cntrl:]]/?}; this run uses $BASE_URL with $COMPOSE_PATH, so it changes nothing. Run perf.sh with that run's base url and compose file to delete them, or remove $record once they are gone"
         fi
-        if [[ ! -d "$RECORD_RUN_DIR" ]]; then
+        if [[ ! -L "$RECORD_RUN_DIR" && ! -d "$RECORD_RUN_DIR" ]]; then
             abort "recovery" "run dir ${RECORD_RUN_DIR//[[:cntrl:]]/?}, recorded by an earlier run on project [$PROJECT], no longer exists, so the alerts it may hold cannot be deleted by id; remove $record once they are gone"
         fi
-        if ! earlier_open_creates "$RECORD_RUN_DIR" >"$RUN_DIR/adopt.creates.${record##*/}"; then
+        if ! trusted_entry "$RECORD_RUN_DIR" d; then
+            abort "recovery" "run dir ${RECORD_RUN_DIR//[[:cntrl:]]/?}, recorded by an earlier run on project [$PROJECT], $TRUST_PROBLEM, so its lists cannot be trusted to name that run's alerts; remove $record once they are gone"
+        fi
+        dir_sealed=0
+        if (((8#$TRUST_MODE & 8#077) == 0)); then
+            dir_sealed=1
+        fi
+        if ! trusted_location "$RECORD_RUN_DIR"; then
+            abort "recovery" "run dir ${RECORD_RUN_DIR//[[:cntrl:]]/?}, recorded by an earlier run on project [$PROJECT], $TRUST_PROBLEM, so its lists cannot be trusted to name that run's alerts; remove $record once they are gone"
+        fi
+        dir="$TRUST_PATH"
+        for name in owned deleted in-flight-create unknown-creates unknown-resolved precondition-at \
+            carried-creates carried-resolved created; do
+            if [[ -e "$dir/$name" || -L "$dir/$name" ]] &&
+                ! trusted_copy "$dir/$name" "$copy/$name" "$dir_sealed"; then
+                abort "recovery" "the file $name of run dir ${RECORD_RUN_DIR//[[:cntrl:]]/?}, recorded by an earlier run on project [$PROJECT], $TRUST_PROBLEM, so it cannot be trusted to name that run's alerts; remove $record once they are gone"
+            fi
+        done
+        if ! earlier_open_creates "$copy" >"$copy/carried.adopt"; then
             abort "recovery" "run dir ${RECORD_RUN_DIR//[[:cntrl:]]/?} of an earlier run on project [$PROJECT] lists creates whose outcome is unknown that cannot be read, or lacks the precondition time they are matched by, so their alerts cannot be told from others; remove $record once no alert of that run remains"
         fi
+        : >"$copy/owned.adopt"
+        : >"$copy/deleted.adopt"
+        : >"$copy/created.adopt"
+        if [[ -f "$copy/owned" ]]; then
+            { grep -E "$UUID_RE" "$copy/owned" || true; } | LC_ALL=C sort -u >"$copy/owned.adopt"
+        fi
+        if [[ -f "$copy/deleted" ]]; then
+            LC_ALL=C sort -u "$copy/deleted" >"$copy/deleted.adopt"
+        fi
+        if [[ -f "$copy/created" ]]; then
+            { cut -f1 "$copy/created" | grep -E "$UUID_RE" || true; } | LC_ALL=C sort -u >"$copy/created.adopt"
+        fi
+        LC_ALL=C comm -23 "$copy/owned.adopt" "$copy/deleted.adopt" >"$copy/undeleted.adopt"
+        LC_ALL=C comm -12 "$copy/undeleted.adopt" "$copy/created.adopt" >"$copy/ids.adopt"
+        LC_ALL=C comm -23 "$copy/undeleted.adopt" "$copy/created.adopt" >"$copy/unshown.adopt"
         checked+=("$record")
         checked_dirs+=("$RECORD_RUN_DIR")
+        checked_copies+=("$copy")
     done
-    # Only the records checked above are adopted, with what was read from them then.
+    # Only the records checked above are adopted, with what was read from their copies then.
     for ((i = 0; i < ${#checked[@]}; i++)); do
         record="${checked[i]}"
         RECORD_RUN_DIR="${checked_dirs[i]}"
-        : >"$RUN_DIR/adopt.owned"
-        : >"$RUN_DIR/adopt.deleted"
-        if [[ -f "$RECORD_RUN_DIR/owned" ]]; then
-            { grep -E "$UUID_RE" "$RECORD_RUN_DIR/owned" || true; } | LC_ALL=C sort -u >"$RUN_DIR/adopt.owned"
+        copy="${checked_copies[i]}"
+        count=$(($(wc -l <"$copy/ids.adopt")))
+        carried=$(($(wc -l <"$copy/carried.adopt")))
+        cat "$copy/ids.adopt" >>"$RUN_DIR/owned"
+        cat "$copy/ids.adopt" >>"$RUN_DIR/recovered"
+        # The first evidence line of each adopted id, its fields kept.
+        if [[ $count -gt 0 ]]; then
+            while IFS=$'\t' read -r id _ account type instrument direction threshold; do
+                record_created "$id" adopted "$account" "$type" "$instrument" "$direction" "$threshold"
+            done < <(awk -F '\t' 'FILENAME == ARGV[1] { ids[$1]; next } ($1 in ids) && !seen[$1]++' \
+                "$copy/ids.adopt" "$copy/created")
         fi
-        if [[ -f "$RECORD_RUN_DIR/deleted" ]]; then
-            LC_ALL=C sort -u "$RECORD_RUN_DIR/deleted" >"$RUN_DIR/adopt.deleted"
-        fi
-        LC_ALL=C comm -23 "$RUN_DIR/adopt.owned" "$RUN_DIR/adopt.deleted" >"$RUN_DIR/adopt.ids"
-        count=$(($(wc -l <"$RUN_DIR/adopt.ids")))
-        carried=$(($(wc -l <"$RUN_DIR/adopt.creates.${record##*/}")))
-        cat "$RUN_DIR/adopt.ids" >>"$RUN_DIR/owned"
-        cat "$RUN_DIR/adopt.ids" >>"$RUN_DIR/recovered"
-        cat "$RUN_DIR/adopt.creates.${record##*/}" >>"$RUN_DIR/carried-creates"
+        cat "$copy/carried.adopt" >>"$RUN_DIR/carried-creates"
         rm -f "$record"
         info "recovery: adopted $count owned alert ids that run dir $RECORD_RUN_DIR left undeleted"
+        # Each id here is a canonical UUID, so it is printed as it is.
+        while IFS= read -r id; do
+            info "recovery: owned alert id $id that run dir $RECORD_RUN_DIR left undeleted is not adopted, nor deleted: its created file does not show that run made it"
+        done <"$copy/unshown.adopt"
         if [[ $carried -gt 0 ]]; then
             CARRIED_SETTLE_UNTIL=$((SECONDS + HTTP_TIMEOUT_SECONDS + UNKNOWN_CREATE_SETTLE_SECONDS))
             info "recovery: carried $carried creates whose outcome run dir $RECORD_RUN_DIR left unknown"
