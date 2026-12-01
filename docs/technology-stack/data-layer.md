@@ -65,10 +65,11 @@ existing database safely, so it needs one of the procedures below.
   violations, while the inserts with generated ids add the preset accounts and the seeded
   holdings again. Restarting a persistent MSSQL database is therefore **not** a safe way to
   get the table.
-- **Compose:** run `make clean`, which runs `down --volumes` and so removes the
-  database's anonymous volume, then `make build services=db && make start`, which starts
-  the stack only once the rebuild has succeeded. **This deletes the stack's data.** The
-  build is required: `make clean` does not reliably remove the custom-tagged
+- **Compose:** run `make build services=db`, then `make clean`, which runs `down --volumes`
+  and so removes the database's anonymous volume, then `make start`, each only once the
+  step before it has succeeded. **This deletes the stack's data**, but only after the
+  rebuild has succeeded: a failed rebuild deletes nothing and leaves the old image and data
+  in place. The build is required: `make clean` does not reliably remove the custom-tagged
   `easytrade-db-${DB_TYPE}` image, and `make start` (`up` without `--build`) reuses it, so
   an image built before `Alerts` existed would leave it out. Once the PostgreSQL `db`
   container has been recreated (for example by `make restart services=db`), its data
@@ -81,22 +82,30 @@ existing database safely, so it needs one of the procedures below.
   [`src/db/README.md`](https://github.com/Dynatrace/easytrade/blob/main/src/db/README.md#compose):
 
   ```sh
-  cid=$(docker compose -f compose.dev.yaml ps -aq db)
-  vol=
-  if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
-    vol=$(docker inspect --format \
-      '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
-      "$cid")
-  fi
-  # Keep vol only if it is the anonymous volume the image created, never a named or external one
-  if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
-      --filter "name=$vol")" != "$vol" ]; then
+  # Rebuild the db image first; nothing is deleted unless the rebuild succeeds
+  if make build services=db; then
+    cid=$(docker compose -f compose.dev.yaml ps -aq db)
     vol=
+    if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
+      vol=$(docker inspect --format \
+        '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
+        "$cid")
+    fi
+    # Keep vol only if it is the anonymous volume the image created, never a named or external one
+    if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
+        --filter "name=$vol")" != "$vol" ]; then
+      vol=
+    fi
+    # Start only after a successful clean
+    if make clean; then
+      if [ -n "$vol" ]; then docker volume rm "$vol"; fi
+      make start
+    else
+      echo "make clean failed; not starting" >&2
+    fi
+  else
+    echo "db image build failed; nothing was deleted" >&2
   fi
-  make clean
-  if [ -n "$vol" ]; then docker volume rm "$vol"; fi
-  # Start only after a successful rebuild
-  make build services=db && make start
   ```
 
 - **Helm:** persistence is off by default, so a new database pod starts empty. With

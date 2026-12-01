@@ -88,7 +88,7 @@ POST {{baseUrl}}/v1/trade/long/process
 GET {{baseUrl}}/v1/portfolio/insights/00000000-0000-0000-0000-000000000000
 
 ### Create alert
-# type: TARGET_PRICE or PROFIT_LOSS (threshold is a percentage, needs a held instrument); direction: ABOVE or BELOW; threshold: a plain JSON number with at most 10 integer and 8 fractional digits; the seeded instrument c0000000-0000-4000-8000-000000000001 exists in both database seeds.
+# type: TARGET_PRICE or PROFIT_LOSS (threshold is a percentage, needs a held instrument); direction: ABOVE or BELOW; threshold: a plain JSON number with at most 10 integer and 8 fractional digits once trailing zeros are removed; the seeded instrument c0000000-0000-4000-8000-000000000001 exists in both database seeds.
 POST {{baseUrl}}/v1/alerts
 Content-Type: application/json
 

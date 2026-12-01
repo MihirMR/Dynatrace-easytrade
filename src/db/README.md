@@ -184,9 +184,11 @@ repository root (on PostgreSQL, run the full sequence further below instead, whi
 removes a data volume left behind by a recreated `db` container):
 
 ```sh
-make clean               # down --remove-orphans --volumes --rmi local
-# Rebuild the db image from the current scripts; start only after a successful rebuild
-make build services=db && make start
+# Rebuild the db image from the current scripts before anything is deleted; each step runs
+# only once the one before it has succeeded
+make build services=db &&
+  make clean &&          # down --remove-orphans --volumes --rmi local
+  make start
 ```
 
 `make clean` removes the stack's containers and their volumes, anonymous ones included, so
@@ -196,8 +198,11 @@ one PostgreSQL exception below. The build step is required. `--rmi local` remove
 name built any other way, for example with `docker build` or under another Compose project
 name, survives. `make start` runs `up` without `--build`, which reuses an image that is
 already present, so an image built before a script existed would initialise the new
-database without that table. For the same reason `&&` runs `make start` only once
-`make build services=db` has succeeded: a failed build leaves the old image in place.
+database without that table. When `make clean` removes the image the build has just made,
+`make start` builds it again from the same scripts. The build runs before anything is
+deleted, and `&&` runs `make clean` only once `make build services=db` has succeeded: a
+failed build deletes nothing and leaves the old image and data in place. `make start` runs
+only once `make clean` has succeeded.
 
 Once the PostgreSQL `db` container has been recreated, the volume Compose carried over (see
 [above](#why-existing-databases-are-not-upgraded-automatically)) is mounted by name, and
@@ -214,26 +219,34 @@ removes a named volume the Compose files declare and keeps an external one on pu
 This sequence replaces the one above and is safe on both dialects:
 
 ```sh
-# Before teardown: the volume at /var/lib/postgresql/data of the one db container
-cid=$(docker compose -f compose.dev.yaml ps -aq db)
-vol=
-if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
-  vol=$(docker inspect --format \
-    '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
-    "$cid")
-fi
-# Keep vol only if it is the anonymous volume the image created, never a named or external one
-if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
-    --filter "name=$vol")" != "$vol" ]; then
+# Rebuild the db image first; nothing is deleted unless the rebuild succeeds
+if make build services=db; then
+  # Before teardown: the volume at /var/lib/postgresql/data of the one db container
+  cid=$(docker compose -f compose.dev.yaml ps -aq db)
   vol=
+  if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
+    vol=$(docker inspect --format \
+      '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
+      "$cid")
+  fi
+  # Keep vol only if it is the anonymous volume the image created, never a named or external one
+  if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
+      --filter "name=$vol")" != "$vol" ]; then
+    vol=
+  fi
+  echo "db volume to remove: ${vol:-none}"
+  # Start only after a successful clean
+  if make clean; then
+    if [ -n "$vol" ]; then
+      docker volume rm "$vol"   # "no such volume" means make clean already removed it
+    fi
+    make start
+  else
+    echo "make clean failed; not starting" >&2
+  fi
+else
+  echo "db image build failed; nothing was deleted" >&2
 fi
-echo "db volume to remove: ${vol:-none}"
-make clean
-if [ -n "$vol" ]; then
-  docker volume rm "$vol"   # "no such volume" means make clean already removed it
-fi
-# Start only after a successful rebuild
-make build services=db && make start
 ```
 
 - If the volume cannot be attributed (no `db` container, more than one, no volume at the
@@ -243,17 +256,17 @@ make build services=db && make start
 - The MSSQL `db` container mounts no volume, so `vol` stays empty and nothing is removed.
 - `ps` must see the same Compose files and project as the stack. `make` uses
   `compose.dev.yaml` under its default project name; for a stack started with override
-  files or `-p`, pass the same options to `ps` and run `down --remove-orphans --volumes`,
-  then `build db && up -d`, with them in place of the `make` targets, so that `up -d` runs
-  only once `build db` has succeeded.
+  files or `-p`, pass the same options to `ps` and run `build db`, then
+  `down --remove-orphans --volumes`, then `up -d`, with them in place of the `make`
+  targets, each only once the step before it has succeeded.
 
 With the runtime `compose.yaml`, run the same sequence with `-f compose.yaml` in the `ps`
-command, `docker compose -f compose.yaml down --volumes` in place of `make clean`, and
-`docker compose -f compose.yaml pull db && docker compose -f compose.yaml up -d` in place
-of the build and `make start`, with a `TAG` whose `db-${DB_TYPE}` image contains the
-script. The `pull` is required because `up` does not pull an image that is already present
-locally, and `&&` keeps a failed pull from starting the old image. This deletes that
-stack's data too.
+command, `docker compose -f compose.yaml pull db` in place of the build,
+`docker compose -f compose.yaml down --volumes` in place of `make clean` and
+`docker compose -f compose.yaml up -d` in place of `make start`, with a `TAG` whose
+`db-${DB_TYPE}` image contains the script. This deletes that stack's data too. The `pull`
+is required because `up` does not pull an image that is already present locally, and it
+runs first, so a failed pull deletes nothing and leaves the old image and data in place.
 
 ### Helm
 

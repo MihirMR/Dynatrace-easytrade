@@ -87,7 +87,7 @@ budget has passed rather than holding the request.
 | `GET /v1/portfolio/insights/{accountId}` | none | 200 insights body | 404 unknown account; 503 pricing unavailable |
 | `POST /v1/alerts` | `{accountId, type, instrumentId, direction, threshold}` | 201 alert: `enabled: true`, `armingRevision: 1`, `triggeredAt` and `triggerValue` null, `acknowledged: false`; no `Location` header | 400 binding (malformed JSON; quoted, exponent or out-of-domain `threshold`); 400 missing field, inexact `type` or `direction`, `TARGET_PRICE` threshold ≤ 0, or `PROFIT_LOSS` for an instrument the account does not hold with quantity > 0; 404 unknown account or instrument |
 | `GET /v1/alerts?accountId=` | none | 200 `{"results": [...]}`, `createdAt` descending, then `id` descending; `{"results": []}` when none | 400 missing or non-GUID `accountId`; 404 unknown account |
-| `PATCH /v1/alerts/{id}` | `{"enabled": bool}` | 200 updated alert. `true` re-arms: clears `triggeredAt`, `triggerValue` and `acknowledged`, and sets `armingRevision + 1`. `false` only disables and keeps trigger data | 400 missing or null `enabled`; 404 unknown alert |
+| `PATCH /v1/alerts/{id}` | `{"enabled": bool}` | 200 with the alert exactly as this request wrote it: db-adapter reads it back inside the update's transaction while the row lock is held, so a racing PATCH, trigger or delete waits for the commit, and the reply never shows another PATCH's revision or a later trigger. `true` re-arms whatever the previous state: `enabled: true`, `triggeredAt` and `triggerValue` null, `acknowledged: false`, and `armingRevision + 1`. `false` sets only `enabled: false` and keeps trigger data, so a disabled triggered alert stays in the notification list | 400 missing or null `enabled`; 404 unknown alert |
 | `DELETE /v1/alerts/{id}` | none | 204; removes the alert and its notification | 404 unknown alert |
 | `GET /v1/alerts/notifications?accountId=&unacknowledged=true` | none | 200 `{"results": [...]}`: alerts whose current arming triggered, `triggeredAt` descending. `unacknowledged=true` keeps only unacknowledged ones; absent or `false` returns all | 400 missing or non-GUID `accountId`, or non-boolean `unacknowledged`; 404 unknown account |
 | `POST /v1/alerts/{id}/acknowledge` | none | 204. Acknowledges the notification of the current arming; a no-op, still 204, when it has not triggered | 404 unknown alert |
@@ -177,7 +177,8 @@ It runs one cycle at startup, then one every `ALERT_EVALUATION_INTERVAL_SECONDS`
 `PeriodicTimer`, so cycles never overlap in one process. Each cycle:
 
 1. reads the flag once, and stops when it is off or unreadable;
-2. lists the armed alerts (enabled and not triggered) of every account, and fetches the latest
+2. lists the armed alerts (enabled and not triggered) of every account. With none, the cycle
+   ends `completed` with `alerts [0]` and fetches no prices; otherwise it fetches the latest
    prices once;
 3. observes each alert's value: `TARGET_PRICE` uses the latest close and needs no holding,
    `PROFIT_LOSS` uses the holding's P/L % under the cost-basis rule;
@@ -194,9 +195,13 @@ It runs one cycle at startup, then one every `ALERT_EVALUATION_INTERVAL_SECONDS`
 
 **One notification per arming.** A trigger is a single conditional write in db-adapter
 (`TriggerAlert`) that matches only an enabled, untriggered row at the listed
-`armingRevision`. Repeated evaluation, overlapping cycles, concurrent replicas and stale
-snapshots after a re-arm therefore produce exactly one notification per
-`(id, armingRevision)`. `PATCH {"enabled": true}` re-arms the alert with a new revision.
+`armingRevision`. The evaluator calls it only on a strict crossing, and only a call that
+matches the row records the notification. An evaluation without a crossing records none,
+and so does a call that loses because another evaluator won or the alert was disabled,
+deleted or re-armed meanwhile. Repeated evaluation, overlapping cycles, concurrent replicas
+and stale snapshots after a re-arm therefore give at most one notification per
+`(id, armingRevision)`: exactly one for the arming whose trigger wins.
+`PATCH {"enabled": true}` re-arms the alert with a new revision.
 
 Scripts read the cycle summary line, which starts with the marker
 `Alert evaluation cycle finished`:
@@ -226,15 +231,33 @@ Meter `EasyTrade.BrokerService`, created through `IMeterFactory`
 | `easytrade.broker.alerts.triggered` | `Counter<long>` | `{alert}` | `alert.type` | Each successful trigger |
 | `easytrade.broker.alerts.evaluation.failed` | `Counter<long>` | `{alert}` | `alert.type` | Each per-alert failure |
 
-The insights and alert log events carry `accountId` and `alertId` as named fields, and the
-insights line ends with `trace [<id>]`. Request-path calls carry the request's trace context
-through the existing HTTP and gRPC clients; evaluator calls carry none.
+The insights and alert log events use `ILogger` message templates: each placeholder is a named
+field in the log state, and the console prints the rendered message.
+
+| Event | Level | Named fields |
+| --- | --- | --- |
+| Insights computed | Information | `accountId`, `holdingCount`, `totalValue`, `riskLevel`, `durationMs`, `traceId`, no `alertId`; the line ends with `trace [<id>]` |
+| Holding without a latest price, valued at 0 | Warning | `instrumentId`, `accountId` |
+| Alert created, enabled changed, deleted, acknowledgement accepted | Information | `alertId`, `accountId`; plus `type`, `instrumentId`, `direction`, `threshold` on create, and `enabled`, `armingRevision` on change |
+| Alerts or notifications listed | Debug | `count`, `accountId` |
+| Alert triggered | Information | `alertId`, `accountId`, `type`, `direction`, `threshold`, `triggerValue`, `armingRevision` |
+| Alert skipped | Warning | `alertId`, `accountId`, `reason` |
+| Alert evaluation failed | Error | `alertId`, `accountId`, `reason`, plus `exception` when one caused it |
+| Cycle finished | Information | `alertCount`, `triggeredCount`, `failedCount`, `skippedCount`, `outcome`, `durationMs` |
+| Cycle failed | Error | `reason`, plus `exception` when one caused it |
+| Cycle skipped, flag off or unreadable | Debug | none |
+| Cycle cancelled | Debug | `alertCount`, `triggeredCount` |
+| Scheduler cycle error | Error | `exception` |
+
+Request-path calls carry the request's trace context through the existing HTTP and gRPC
+clients; evaluator calls carry none.
 
 ### Database
 
 Alerts are stored in the new `Alerts` table through db-adapter's `AlertService` (see
-[`ADAPTER_SERVICES.md`](../proto/ADAPTER_SERVICES.md)). Init scripts do not add the table to
-an existing database.
+[`ADAPTER_SERVICES.md`](../proto/ADAPTER_SERVICES.md)). PostgreSQL never applies its init
+scripts to an existing database, and restarting a persistent MSSQL database replays them,
+seed inserts included, so it is not a safe way to add the table.
 
 Database recreate note: see [Portfolio insights (demo feature)](../../README.md#portfolio-insights-demo-feature).
 Script layout and the per-dialect recreate procedure: [`src/db/README.md`](../db/README.md).
@@ -261,8 +284,15 @@ and `ALERT_EVALUATION_INTERVAL_SECONDS` at 60. No cycle sample was rejected.
   (`GET /user-service/api/accounts/presets?limit=25`) with exactly 15 positive holdings.
   After 10 warm-ups, 200 sequential `GET /broker-service/v1/portfolio/insights/{accountId}`
   go through the reverse proxy, each timed by `curl -w '%{time_total}'`; the p95 is the 190th
-  sorted time. The server side is the `duration [n] ms` of the broker's insights log line
-  for the same 200 requests.
+  sorted time. It always covers all 200 timed requests: if any request, warm-ups included,
+  fails, the check fails with no p95. Each request sends its own `traceparent`, whose trace
+  id is a per-run nonce followed by the request number. The server side is reported, not
+  checked: the median and p95 (nearest rank) of the `duration [n] ms` of the broker's
+  insights log lines for that account whose `trace [<id>]` is the trace id of a successful
+  timed request, each id counted once. A request without such a line is left out, so the
+  share can cover fewer than 200: the `REPORT` line `insights server share` states the
+  matched count as `over <m> of 200 timed requests, matched by trace id`, and reads `n/a`
+  when none matched or the broker logs could not be read.
 - Cycle: 40 alerts on each of the 25 `PRESET` accounts, 20 `TARGET_PRICE` and 20
   `PROFIT_LOSS`, all `ABOVE 9999999999.99999999`, so 1,000 are armed at revision 1. Before
   any sample is read, a database query of the armed set confirms it equals the 1,000 owned
@@ -281,10 +311,12 @@ and `ALERT_EVALUATION_INTERVAL_SECONDS` at 60. No cycle sample was rejected.
   in time.
 
 To re-measure, run this from the repository root against the running Compose dev stack, one
-dialect and one project at a time, never alongside `e2e.sh` or `loadgen-check.sh`:
+dialect and one project at a time, never alongside `e2e.sh` or `loadgen-check.sh`. Set
+`NAME` and `BASE` to that stack's Compose project and base URL first:
 
 ```bash
-bash scripts/portfolio-insights/perf.sh --project <name> --base-url <url> --compose-file compose.dev.yaml
+NAME=pi-dev-mssql BASE=http://localhost   # the project of compose.dev.yaml and its reverse proxy
+bash scripts/portfolio-insights/perf.sh --project "$NAME" --base-url "$BASE" --compose-file compose.dev.yaml
 ```
 
 The script enables the flag and stops loadgen itself, and restores both on exit. It prints
@@ -293,12 +325,12 @@ the host, and exits 0 only when every check passes.
 
 **If a limit is missed:**
 
-1. Audit the measured path against the design. A cycle makes one latest-prices call, and one
-   positions load (holdings and trades) per account with `PROFIT_LOSS` alerts, at most 8 at a
-   time. An insights request checks the balance and loads holdings, then loads instrument
-   names, trades and latest prices together, the prices in one pricing-service call. Unit
-   tests in `AlertEvaluationTests` and `PortfolioInsightsTests` pin these counts; run them
-   from `src/broker-service`:
+1. Audit the measured path against the design. A cycle with armed alerts makes one
+   latest-prices call, and one positions load (holdings and trades) per account with
+   `PROFIT_LOSS` alerts, at most 8 at a time. An insights request checks the balance and
+   loads holdings, then loads instrument names, trades and latest prices together, the
+   prices in one pricing-service call. Unit tests in `AlertEvaluationTests` and
+   `PortfolioInsightsTests` pin these counts; run them from `src/broker-service`:
 
    ```bash
    dotnet test BrokerService.sln --filter "FullyQualifiedName~RunCycle_ManyProfitLossAccounts_ShouldLoadEachOnceAtMostEightAtATime|FullyQualifiedName~GetInsights_Scenario_ShouldMatchContract|FullyQualifiedName~GetHoldingPositions_SuppliedPrices_ShouldReadOnlyHoldingsAndTradesOnce"

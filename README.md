@@ -106,27 +106,95 @@ the script layout of both dialects.
 
 ### Getting the `Alerts` table into an existing database
 
-Init scripts do not add the table to an existing database. PostgreSQL runs
-`/docker-entrypoint-initdb.d` only when its data directory is empty. MSSQL reruns its whole
-script list on every start without stopping on errors, and each rerun duplicates the seeded
-holdings. Restarting a persistent MSSQL database is therefore **not** a way to get the table.
+Whether an existing database gets the table depends on the dialect. PostgreSQL runs
+`/docker-entrypoint-initdb.d` only when its data directory is empty, so it never applies its
+init scripts, `13-alerts.sql` included, to an existing database. MSSQL reruns its whole
+script list on every container start, against the data the container already has, without
+stopping on errors. With an image that ships `sql-alerts.sql` and data that outlive the
+container (a Helm PVC, for example), that replay can add the table, because the script is
+guarded, but it also repeats every seed insert that takes generated ids: each start adds the
+preset accounts and the seeded holdings again. Restarting a persistent MSSQL database is
+therefore **not** a safe way to get the table; use one of the procedures below.
 
 - **Compose:** neither Compose file declares a named database volume, but the PostgreSQL
-  base image keeps its data in an anonymous volume. For a fresh database run `make clean`,
-  then `make start`; with the runtime `compose.yaml`, run `docker compose down --volumes`,
-  then `docker compose up -d`. **This deletes the stack's data**, except that once the
-  PostgreSQL `db` container has been recreated (`make restart services=db`,
-  `make redeploy services=db` or a configuration change), its data volume survives as a
-  dangling volume. Record its name before cleaning and remove it afterwards, with
-  `-f compose.yaml` and its `down --volumes` for the runtime stack (if you did not record
-  it, `docker volume ls -f dangling=true` lists the candidates; see
-  [`src/db/README.md`](src/db/README.md#compose)):
+  base image keeps its data in an anonymous volume. A fresh volume does not mean a fresh
+  image: the empty database is initialised by the `db` image the stack starts with, which
+  must ship the `Alerts` script. `make clean` (`down --volumes --rmi local`) does not
+  reliably remove the dev stack's `easytrade-db-${DB_TYPE}` image: `--rmi local` removes it
+  only when this Compose project built it, and an image of that name built any other way
+  survives. `make start` reuses an existing image without rebuilding it, so rebuild that
+  image from this checkout with `make build services=db` before `make start`. The
+  runtime `compose.yaml` runs `${REGISTRY}/db-${DB_TYPE}:${TAG}`: before deleting any data,
+  choose a `TAG` whose image ships the script, such as one built from this checkout with
+  `make build-prod` or a published release that includes the feature. Each check prints the
+  script's path, and fails when the image lacks it:
 
   ```sh
-  vol=$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' \
-    "$(docker compose -f compose.dev.yaml ps -aq db)")
-  make clean
-  docker volume rm "$vol"
+  # Dev images shown; runtime stack: "$REGISTRY/db-mssql:$TAG" or "$REGISTRY/db-postgres:$TAG"
+  docker run --rm --entrypoint ls easytrade-db-mssql /my-app/sql-alerts.sql                       # MSSQL
+  docker run --rm --entrypoint ls easytrade-db-postgres /docker-entrypoint-initdb.d/13-alerts.sql # PostgreSQL
+  ```
+
+  For a fresh database, build and check first, and delete only once both have succeeded:
+  `make build services=db`, then the check on the image Compose resolves, then `make clean`,
+  and `make start` only once the clean succeeded. When `make clean` removes the image the
+  build has just made, `make start` builds it again from the same checkout. With the runtime
+  `compose.yaml` the check comes first as well: run it on the image that
+  `docker compose -f compose.yaml config --format json | jq -r '.services.db.image'` names for
+  your `TAG`, and only once it prints the script's path run
+  `docker compose -f compose.yaml down --volumes && docker compose -f compose.yaml up -d`.
+  **This deletes the stack's data**, except that once the PostgreSQL `db` container has been
+  recreated (`make restart services=db`, `make redeploy services=db` or a configuration
+  change), its data volume survives as a dangling volume. Record the name of the one volume
+  the `db` container mounts at `/var/lib/postgresql/data` before cleaning, and remove exactly
+  that volume afterwards, and only if Docker labelled it `com.docker.volume.anonymous`, the
+  image's own data volume: a named or external volume that an override file mounts there is
+  never removed. Use `-f compose.yaml` in the `ps` command for the runtime stack. If you did
+  not record the name, or the volume lacks that label, leave volumes alone: the new database
+  starts on a new volume anyway (see [`src/db/README.md`](src/db/README.md#compose)). For the
+  dev stack, the block below runs these steps in that order; any failure before `make clean`
+  prints a `FAIL` line and deletes nothing:
+
+  ```sh
+  # From the repository root, with the stack's DB_TYPE and DB_URL (shell or .env); needs jq
+  (
+    # 1. Rebuild the db image from this checkout's scripts
+    make build services=db || { echo "FAIL: db image build failed; nothing was deleted"; exit 1; }
+    # 2. The image Compose will run must ship its dialect's Alerts script
+    img=$(docker compose -f compose.dev.yaml config --format json | jq -re '.services.db.image') ||
+      { echo "FAIL: Compose did not resolve the db image; nothing was deleted"; exit 1; }
+    dialect=$(docker compose -f compose.dev.yaml config --format json |
+      jq -re '.services."db-adapter".environment.DB_TYPE') ||
+      { echo "FAIL: Compose did not resolve DB_TYPE; nothing was deleted"; exit 1; }
+    case $dialect in
+      mssql) script=/my-app/sql-alerts.sql ;;
+      postgres) script=/docker-entrypoint-initdb.d/13-alerts.sql ;;
+      *) echo "FAIL: unknown DB_TYPE '$dialect'; nothing was deleted"; exit 1 ;;
+    esac
+    docker run --rm --entrypoint ls "$img" "$script" ||
+      { echo "FAIL: $img does not ship $script; nothing was deleted"; exit 1; }
+    # 3. Record the PostgreSQL data volume (MSSQL mounts none; no db container, no volume)
+    id=$(docker compose -f compose.dev.yaml ps -aq db) ||
+      { echo "FAIL: cannot list the db container; nothing was deleted"; exit 1; }
+    vol=
+    if [ -n "$id" ]; then
+      vol=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
+        "$id") || { echo "FAIL: cannot inspect the db container; nothing was deleted"; exit 1; }
+    fi
+    # Keep vol only if it is the image's anonymous volume, never a named or external one
+    if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
+        --filter "name=$vol")" != "$vol" ]; then
+      vol=
+    fi
+    # 4. Only now delete: containers and volumes (a db image this project built may go too;
+    #    make start then rebuilds it from the same scripts), then vol
+    make clean || { echo "FAIL: make clean failed; not starting"; exit 1; }
+    if [ -n "$vol" ] && docker volume inspect "$vol" > /dev/null 2>&1; then
+      docker volume rm "$vol" || { echo "FAIL: $vol still holds the old data; not starting"; exit 1; }
+    fi
+    # 5. Start on an empty database, initialised by the checked image
+    make start
+  )
   ```
 
 - **Helm:** persistence is off by default, so a new database pod starts empty. With
@@ -389,19 +457,35 @@ under `/broker-service`, for example `http://{IP_ADDRESS}/broker-service/v1/aler
 
 Alert types are `TARGET_PRICE` (the threshold is a price) and `PROFIT_LOSS` (the threshold
 is the holding's P/L percentage), and directions are `ABOVE` and `BELOW`. An alert triggers
-only when the value strictly crosses its threshold, and each arming of an alert notifies
-exactly once; re-arming starts a new arming. See
+only when the value strictly crosses its threshold, and each arming of an alert notifies at
+most once: only the trigger write that wins records a notification. An evaluation without a
+crossing records none, and so does a write that loses to another evaluator, a disable, a
+delete or a re-arm. Re-arming starts a new arming. See
 [`src/broker-service/README.md`](src/broker-service/README.md#portfolio-insights-and-alerts)
 for statuses, error bodies and the `{"results": [...]}` list envelope, and
 [`broker-service.http`](src/broker-service/broker-service.http) for runnable requests.
 
 ### Configuration
 
-| Variable                            | Service                | Default | Meaning                                                                                          |
-| ----------------------------------- | ---------------------- | ------- | ------------------------------------------------------------------------------------------------ |
-| `ENABLE_PORTFOLIO_INSIGHTS`         | `feature-flag-service` | `false` | Startup value of the flag                                                                        |
-| `ALERT_EVALUATION_INTERVAL_SECONDS` | `broker-service`       | `60`    | Seconds between alert evaluation cycles; values outside 1–4294967 fall back to 60 with a warning |
-| `PORTFOLIO_INSIGHTS_ALERT_WEIGHT`   | `loadgen`              | `0`     | Weight of the opt-in `portfolio_insights_alert` visit; 0 keeps today's workload                  |
+| Variable                            | Service                | Default | Meaning                                                                         |
+| ----------------------------------- | ---------------------- | ------- | ------------------------------------------------------------------------------- |
+| `ENABLE_PORTFOLIO_INSIGHTS`         | `feature-flag-service` | `false` | Startup value of the flag                                                       |
+| `ALERT_EVALUATION_INTERVAL_SECONDS` | `broker-service`       | `60`    | Seconds between alert evaluation cycles                                         |
+| `PORTFOLIO_INSIGHTS_ALERT_WEIGHT`   | `loadgen`              | `0`     | Weight of the opt-in `portfolio_insights_alert` visit; 0 keeps today's workload |
+
+Accepted values, and what any other value does:
+
+- `ENABLE_PORTFOLIO_INSIGHTS`: a boolean as Go's `strconv.ParseBool` reads it: `true`, `True`,
+  `TRUE`, `t`, `T` or `1`, and `false`, `False`, `FALSE`, `f`, `F` or `0`. Unset, empty or any
+  other value gives `false`, with no log line.
+- `ALERT_EVALUATION_INTERVAL_SECONDS`: a whole number of seconds from 1 to 4294967. A
+  fractional, non-numeric or out-of-range value, or none, gives 60 and the Warning
+  `Invalid ALERT_EVALUATION_INTERVAL_SECONDS [<value>], using 60`.
+- `PORTFOLIO_INSIGHTS_ALERT_WEIGHT`: a number as JavaScript's `Number()` reads it (an empty
+  value is 0). A weight of 0 or below drops the visit. A value that is not a finite number,
+  or a positive weight that, relative to the other visit weights, would give a visit more
+  than `Number.MAX_SAFE_INTEGER` runs per weighted cycle, stops loadgen at startup with a
+  `ConfigError`.
 
 All three are declared in `compose.yaml`, `compose.dev.yaml` and
 `helm/easytrade/values.yaml`, with these defaults. For a demo setup with no file edit:
@@ -422,7 +506,9 @@ More detail in [`src/feature-flag-service/README.md`](src/feature-flag-service/R
 
 ### Database schema
 
-An existing database does not get the `Alerts` table by itself; see
+An existing PostgreSQL database never gets the `Alerts` table by itself, and restarting a
+persistent MSSQL database is not a safe way to add it, because that replay also duplicates the
+seed data; see
 [Getting the `Alerts` table into an existing database](#getting-the-alerts-table-into-an-existing-database)
 in [Database](#database).
 
@@ -436,11 +522,18 @@ in [Database](#database).
 2. Log in with a demo user (see [EasyTrade users](#easytrade-users)) or a new account,
    deposit, and buy an instrument.
 3. Open **Portfolio Insights** in the sidebar. Read the figures and the risk badge.
-4. Read the instrument's current price. Before waiting, create two target-price alerts on
-   it: `ABOVE` with a threshold just below the price, and `BELOW` with a threshold just above
-   it. Whichever way the next price moves, one of the two is crossed.
-5. Within two evaluation cycles (`ALERT_EVALUATION_INTERVAL_SECONDS`, 60 s by default), a
-   Toast and a notification appear for at least one of them.
+4. Pick an instrument you hold and read its current price `c` (the **Price** column of
+   **Owned assets** on the home page), rounded to 8 decimal places. A target-price threshold
+   must be above 0 with at most 10 integer and 8 fractional digits, and generated prices can
+   be zero or negative, so pick one whose `c` lies in 0.00000002–9999999999.99999998. Before
+   waiting, create two target-price alerts on it: `ABOVE` with threshold `c` minus 0.00000001
+   and `BELOW` with threshold `c` plus 0.00000001; for a price of 152.37,
+   `ABOVE 152.36999999` and `BELOW 152.37000001`. Whatever the next price is, at least one
+   of the two is crossed.
+5. Keep the tab visible: the notification poll runs every 15 s and pauses while the tab is
+   hidden. Within two evaluation cycles (`ALERT_EVALUATION_INTERVAL_SECONDS`, 60 s by
+   default) plus the next poll, up to 15 s later, a Toast and a notification appear for at
+   least one of them.
 6. Acknowledge the notification. Re-arm an alert with its "Re-arm" or "Enable" button to
    receive a new notification on its next crossing.
 
@@ -452,9 +545,9 @@ in [Database](#database).
 
 These checks show that a stack built from this checkout renders, starts on a fresh database
 with the `Alerts` table and an intact seed, and serves the feature. They cover six targets:
-Compose dev, Compose release and Helm, each on MSSQL and on PostgreSQL. Run them in one bash
-session from the repository root, with `curl` and `jq` installed; `set -o pipefail` makes a
-failing command fail its pipeline.
+Compose dev, Compose release and Helm, each on MSSQL and on PostgreSQL. Run them in one
+session of bash 5 or later from the repository root, with `curl` and `jq` installed;
+`set -o pipefail` makes a failing command fail its pipeline.
 
 **Render.** Every command exits 0; a failure prints `FAIL`.
 
@@ -490,42 +583,77 @@ done
 
 - **One target at a time:** every Compose target publishes the same host ports.
 - **Before the first target**, `docker compose ls | grep -E 'compose(\.dev)?\.yaml'` must print
-  nothing. Stop each project it lists with `docker compose -p <name> stop`, because it would
-  hold the ports and could serve stale images.
+  nothing: a running project of either file would hold the ports and could serve stale
+  images. Each project it lists is stopped first, with
+  `docker compose -p "$NAME" -f "$FILE" stop`, `NAME` and `FILE` set to the name and file it
+  lists. Stopping keeps the project's containers and data, and nothing in these checks removes
+  a project they did not create.
 - **One name per target:** the Compose projects `pi-dev-mssql`, `pi-dev-postgres`,
   `pi-rel-mssql` and `pi-rel-postgres`, and the Helm namespaces `easytrade-pi-mssql` and
-  `easytrade-pi-postgres`. That name and the dialect select the build, the start, the checks
-  (`--project` of the scripts) and the teardown.
+  `easytrade-pi-postgres`, or another unused name where one of these is taken. Set `NAME`
+  and `FILE`, or `NS`, to it: that one name and the dialect select the build, the start, the
+  checks (`--project` of the scripts) and the teardown, and no step acts on another name.
 - **Unused name before each start:** a project that still exists, stopped included, starts
-  again on its old database. `docker compose ls -a | grep -E '^pi-(dev|rel)-'` must print
-  nothing; remove each project it lists with the Compose teardown below, `NAME` and `FILE` set
-  to that project. On Helm, `kubectl get namespace easytrade-pi-<dialect>` must fail;
-  otherwise delete it with `kubectl delete namespace easytrade-pi-<dialect>`.
-- **Dialect:** `DB_TYPE` and `DB_URL` in the shell take precedence over `.env`, which stays
-  unedited. `<url>` is
-  `'sqlserver://sa:<DB_PASSWORD>@db:1433?database=TradeManagement&encrypt=disable'` for
-  `mssql` and `'postgres://postgres:<DB_PASSWORD>@db:5432/TradeManagement?sslmode=disable'`
-  for `postgres`.
-- **Credentials:** `DB_PASSWORD`, `DB_URL` and the registry credentials are runtime inputs,
-  from `.env`, the shell, `docker login` or `--set`, and are never committed.
-  `<DB_PASSWORD>` is the `DB_PASSWORD` the stack runs with.
+  again on its old database, and a matching name does not prove the project is yours. Check
+  the exact name you chose; this prints `unused` only when the project list was read and
+  holds no project of that name. On Helm, `kubectl get namespace "$NS"` must fail with
+  `NotFound`:
 
-**Build and start.**
+  ```bash
+  if docker compose ls -a --format json | jq -e --arg n "$NAME" 'all(.[]; .Name != $n)' > /dev/null
+  then echo "$NAME unused"; else echo "STOP: $NAME is taken, or the project list was unreadable"; fi
+  ```
+
+  If the name is your own leftover from an earlier run of these checks, remove it with the
+  teardown below (on Helm, `kubectl delete namespace "$NS"`). Otherwise leave it untouched,
+  report the collision and choose another unused name.
+- **Dialect:** `DB_TYPE` and `DB_URL` in the shell take precedence over `.env`, which stays
+  unedited. The first lines below set `DIALECT` to the target's `mssql` or `postgres` and
+  build its `DB_URL`, replacing any `DB_URL` already in the shell, because each target needs
+  its own dialect's URL. The commands pass both to `make` as `DB_TYPE` and `DB_URL`, and
+  `${DB_URL:?}` stops them when no URL could be built.
+- **Credentials:** `DB_PASSWORD`, `DB_URL` and the registry credentials are runtime inputs,
+  from `.env`, the shell, `docker login` or `--set`, and are never committed. The password in
+  `DB_URL` is the one Compose resolves for the stack's `db`: the shell's exported
+  `DB_PASSWORD`, or else the one in `.env`, with Compose's own quote handling. It is
+  percent-encoded only in the URL's userinfo, so db-adapter decodes the same password even
+  when it holds `/`, `#`, `@` or `%`, and it is never printed.
+
+**Build and start.** Set the values once per target, in the shell that runs its checks and
+teardown, then run the target's commands:
 
 ```bash
-# Compose dev, per dialect
-DB_TYPE=<dialect> DB_URL=<url> make DOCKER_COMPOSE_CMD="docker compose -p pi-dev-<dialect>" build start
+# Values for this target; NAME and FILE, or NS, are the name chosen under Isolation
+DIALECT=mssql   # or postgres
+# The db password Compose resolves for the stack, percent-encoded for the URL and never
+# printed; `compose config` writes each $ as $$, which gsub undoes
+DB_URL=
+if [[ $DIALECT != mssql && $DIALECT != postgres ]]; then
+  echo "FAIL: DIALECT must be mssql or postgres"
+elif ! userinfo=$(DB_TYPE="$DIALECT" docker compose -f compose.dev.yaml config --format json |
+  jq -er '.services.db.environment.SA_PASSWORD | select(length > 0) | gsub("[$][$]"; "$") | @uri'); then
+  echo "FAIL: DB_PASSWORD is unset or empty, or Compose could not read it"
+elif [[ $DIALECT == mssql ]]; then
+  DB_URL="sqlserver://sa:$userinfo@db:1433?database=TradeManagement&encrypt=disable"
+else
+  DB_URL="postgres://postgres:$userinfo@db:5432/TradeManagement?sslmode=disable"
+fi
 
-# Compose release: build once, then start per dialect
-REGISTRY=<registry> TAG=<unique tag> make build-prod
-REGISTRY=<registry> TAG=<unique tag> DB_TYPE=<dialect> DB_URL=<url> \
-  make DOCKER_COMPOSE_CMD="docker compose -p pi-rel-<dialect>" start-remote
+# Compose dev, per dialect
+DB_TYPE="$DIALECT" DB_URL="${DB_URL:?}" make DOCKER_COMPOSE_CMD="docker compose -p ${NAME:?}" build start
+
+# Compose release: build once, then start per dialect with the same REGISTRY, one you can push
+# to, and TAG, one no earlier build used
+REGISTRY=registry.example.com/easytrade TAG="pi-$(date +%Y%m%d%H%M%S)"
+REGISTRY="$REGISTRY" TAG="$TAG" make build-prod
+REGISTRY="$REGISTRY" TAG="$TAG" DB_TYPE="$DIALECT" DB_URL="${DB_URL:?}" \
+  make DOCKER_COMPOSE_CMD="docker compose -p ${NAME:?}" start-remote
 
 # Helm: push the build-prod images once, then install per dialect on a disposable cluster,
 # adding $PG for PostgreSQL
-REGISTRY=<registry> TAG=<unique tag> make push
-helm upgrade --install easytrade helm/easytrade --namespace easytrade-pi-<dialect> --create-namespace \
-  --set global.image.baseRepository=<registry> --set global.image.tag=<unique tag> --wait --timeout 15m
+REGISTRY="$REGISTRY" TAG="$TAG" make push
+helm upgrade --install easytrade helm/easytrade --namespace "${NS:?}" --create-namespace \
+  --set global.image.baseRepository="$REGISTRY" --set global.image.tag="$TAG" --wait --timeout 15m
 ```
 
 | Target          | Why no stale image or data is used                                                                                                                      |
@@ -534,26 +662,43 @@ helm upgrade --install easytrade helm/easytrade --namespace easytrade-pi-<dialec
 | Compose release | `compose.build.yaml` builds every image under the unique tag, both database images included, and `compose.yaml` runs `db-${DB_TYPE}` under the same tag |
 | Helm            | The unique tag replaces the default `latest`, and persistence is off by default, so each database pod starts empty                                      |
 
-**Runtime checks**, on every target. Set the target and the helpers first. Every wait is a
-bounded poll with a 5-minute deadline, and any SQL error fails the check. `poll` checks the
-deadline before each attempt and fails a success that comes after it. An attempt gets
-`budget`, the time left up to 10 s, as its `curl` limit or client login timeout. `mssql` runs
-the image's own client inside the container with the container's `SA_PASSWORD`, and its `-b`
-turns any SQL error into a nonzero exit.
+**Runtime checks**, on every target, with the values above and `NAME` and `FILE`, or `NS`,
+still set. Set `BASE` and the helpers first. Every wait is a bounded poll with a 5-minute
+deadline, and any SQL error fails the check. `poll` keeps time with `EPOCHREALTIME`, a
+microsecond clock that needs bash 5 or later; without it `poll` fails at once. An attempt
+starts only while at least 1 s is left and gets `budget`, the whole seconds left, up to 30 s.
+A success at or after the deadline fails. The pause after a failed attempt is 5 s or the
+time left, whichever is shorter, so a failing `poll` returns by the deadline.
+`curl` takes `budget` as its limit. `bound`, which needs GNU `timeout` (coreutils), has a
+Docker or kubectl call ended by `budget`: TERM 5 s before it when the budget allows, KILL at
+it. In the container, the SQL client gets `(budget - 12) / 2` s, rounded down and at least 1,
+to log in and as much for each statement, and the container's `timeout` kills it 2 s after
+both. With a 30 s budget that is 9 s each and a kill at 20 s, so the client reports its own
+timeout before `bound` sends TERM at 25 s. A helper called outside `poll`, as for the
+catalog, has a 30 s budget. `db` detaches stdin, so Docker never reads the terminal. `mssql`
+runs the image's own client with the container's `SA_PASSWORD`, and its `-b` turns any SQL
+error into a nonzero exit; `pgsql` stops at the first error with `ON_ERROR_STOP=1`.
 
 ```bash
-NAME=pi-dev-mssql FILE=compose.dev.yaml BASE=http://localhost   # pi-rel-*: FILE=compose.yaml
-db() { docker compose -p "$NAME" -f "$FILE" exec -T db "$@"; }
-dblog() { docker compose -p "$NAME" -f "$FILE" logs db; }
-# Helm instead: NS=easytrade-pi-<dialect> POD=easytrade-db-<dialect>-0 BASE=http://localhost:8080
+BASE=http://localhost   # Helm: the port-forward below
+bound() { local b=${budget:-30}
+  if ((b > 5)); then timeout -k 5 $((b - 5)) "$@"; else timeout -s KILL "$b" "$@"; fi; }
+db() { bound docker compose -p "$NAME" -f "$FILE" exec -T db "$@" < /dev/null; }
+dblog() { bound docker compose -p "$NAME" -f "$FILE" logs db; }
+# Helm instead: POD=easytrade-db-$DIALECT-0 BASE=http://localhost:8080
 #   kubectl -n "$NS" port-forward svc/easytrade-reverse-proxy 8080:8080 & PF=$!
-#   db() { kubectl -n "$NS" exec "$POD" -- "$@"; }; dblog() { kubectl -n "$NS" logs "$POD"; }
-poll() { local end=$((SECONDS + 300)) budget
-  while ((budget = end - SECONDS, budget > 0)); do ((budget < 10)) || budget=10
-    "$@" && { ((SECONDS <= end)) && return 0; break; }; sleep 5
+#   db() { bound kubectl -n "$NS" exec "$POD" -- "$@"; }; dblog() { bound kubectl -n "$NS" logs "$POD"; }
+poll() { local now=${EPOCHREALTIME/[.,]/} end left budget pause
+  [[ $now =~ ^[0-9]+$ ]] || { echo "FAIL: poll needs bash 5 or later" >&2; return 1; }
+  end=$((now + 300000000))
+  while ((left = end - now, (budget = left / 1000000) >= 1)); do ((budget < 30)) || budget=30
+    "$@" && { now=${EPOCHREALTIME/[.,]/}; ((now < end)) && return 0; break; }
+    now=${EPOCHREALTIME/[.,]/}; ((left = end - now, left > 0)) || break; ((left < 5000000)) || left=5000000
+    printf -v pause '%d.%06d' $((left / 1000000)) $((left % 1000000)); sleep "$pause"; now=${EPOCHREALTIME/[.,]/}
   done; echo "FAIL: $*" >&2; return 1; }
-mssql() { db bash -c '/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -b -l "$2" -W -s "|" -Q "$1"' _ "$1" "${budget:-10}"; }
-pgsql() { db env PGCONNECT_TIMEOUT="${budget:-10}" psql -v ON_ERROR_STOP=1 -U postgres -d TradeManagement -c "$1"; }
+sqlt() { local b=${budget:-30}; echo $((b > 14 ? (b - 12) / 2 : 1)); }
+mssql() { db sh -c 'timeout -s KILL $(($2 * 2 + 2)) /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -b -l "$2" -t "$2" -W -s "|" -Q "$1"' _ "$1" "$(sqlt)"; }
+pgsql() { local t; t=$(sqlt); db timeout -s KILL $((t * 2 + 2)) env PGCONNECT_TIMEOUT="$t" PGOPTIONS="-c statement_timeout=${t}000" psql -v ON_ERROR_STOP=1 -U postgres -d TradeManagement -c "$1"; }
 ```
 
 MSSQL targets run every check but the PostgreSQL schema; PostgreSQL targets skip the two
@@ -562,7 +707,7 @@ MSSQL checks.
 **Readiness** through the reverse proxy:
 
 ```bash
-ready() { [ "$(curl -s --max-time "${budget:-10}" -o /dev/null -w '%{http_code}' "$BASE$1")" = 200 ]; }
+ready() { [ "$(curl -s --max-time "${budget:-30}" -o /dev/null -w '%{http_code}' "$BASE$1")" = 200 ]; }
 poll ready /broker-service/readyz && poll ready /feature-flag-service/readyz && echo ready
 ```
 
@@ -644,28 +789,34 @@ while they run, hence the poll.
 
 **Seed intact.** `Instruments` holds 15 rows, and the first preset account owns all 15
 instruments, so the dialect's query prints 15 and 15. The two readiness endpoints do not show
-that db-adapter serves, so the preset account is read with a poll:
+that db-adapter serves, so the preset account is read with a poll. `preset` keeps the id only
+when it is a canonical lowercase GUID, the form user-service returns, and empties `ACCOUNT`
+otherwise, so nothing else from the response reaches the SQL. The query runs only after
+`poll preset` succeeded:
 
 ```bash
-preset() { ACCOUNT=$(curl -fsS --max-time "${budget:-10}" "$BASE/user-service/api/accounts/presets?limit=1" | jq -re '.results[0].id'); }
-poll preset
-# MSSQL
-mssql "SELECT (SELECT COUNT(*) FROM Instruments) AS instruments, (SELECT COUNT(DISTINCT InstrumentId)
-  FROM Ownedinstruments WHERE AccountId = '$ACCOUNT' AND Quantity > 0) AS owned"
-# PostgreSQL
-pgsql "SELECT (SELECT count(*) FROM \"Instruments\") AS instruments, (SELECT count(DISTINCT \"InstrumentId\")
-  FROM \"Ownedinstruments\" WHERE \"AccountId\" = '$ACCOUNT' AND \"Quantity\" > 0) AS owned"
+is_id() { [[ $1 =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; }
+preset() { if ACCOUNT=$(curl -fsS --max-time "${budget:-30}" "$BASE/user-service/api/accounts/presets?limit=1" |
+  jq -re '.results[0].id') && is_id "$ACCOUNT"; then return 0; fi; ACCOUNT=; return 1; }
+if poll preset; then case $DIALECT in
+  mssql) mssql "SELECT (SELECT COUNT(*) FROM Instruments) AS instruments, (SELECT COUNT(DISTINCT InstrumentId)
+    FROM Ownedinstruments WHERE AccountId = '$ACCOUNT' AND Quantity > 0) AS owned" ;;
+  postgres) pgsql "SELECT (SELECT count(*) FROM \"Instruments\") AS instruments, (SELECT count(DISTINCT \"InstrumentId\")
+    FROM \"Ownedinstruments\" WHERE \"AccountId\" = '$ACCOUNT' AND \"Quantity\" > 0) AS owned" ;;
+esac; else echo "FAIL: no preset account id"; fi
 ```
 
 **Runtime path to the table.** Record the flag, which must read `true` or `false`, enable it,
 read the same account's alerts, then restore the recorded value, even when the read fails.
-The read must print `{"results":[]} 200`, which shows db-adapter reads the new table:
+Without an account id from `preset`, the flag is left unchanged. The read must print
+`{"results":[]} 200`, which shows db-adapter reads the new table:
 
 ```bash
 FLAG="$BASE/feature-flag-service/v1/flags/portfolio-insights-enabled"
 put_flag() { curl -fsS --max-time 10 -X PUT "$FLAG" -H 'accept: application/json' -d "{\"enabled\": $1}" > /dev/null; }
 PRIOR=$(curl -fsS --max-time 10 "$FLAG" | jq -r '.enabled | booleans')
-if [[ $PRIOR =~ ^(true|false)$ ]]; then
+if ! is_id "$ACCOUNT"; then echo "FAIL: no preset account id, flag not changed"
+elif [[ $PRIOR =~ ^(true|false)$ ]]; then
   put_flag true && curl -sS --max-time 10 -w ' %{http_code}\n' "$BASE/broker-service/v1/alerts?accountId=$ACCOUNT"
   put_flag "$PRIOR" || echo "FAIL: flag not restored to $PRIOR"
 else echo "FAIL: flag state unreadable, not changed"; fi
@@ -675,7 +826,7 @@ else echo "FAIL: flag state unreadable, not changed"; fi
 
 - the db-adapter [real-database tests](src/db-adapter/README.md#real-database-tests), with the
   `localhost` form of `DB_URL`, since the dev `db` publishes 1433 and 5432;
-- `bash scripts/portfolio-insights/e2e.sh --base-url http://localhost --compose-file compose.dev.yaml --project pi-dev-<dialect>`,
+- `bash scripts/portfolio-insights/e2e.sh --base-url "$BASE" --compose-file "$FILE" --project "$NAME"`,
   after `npm ci` in `src/loadgen` for its browser check. `perf.sh` and `loadgen-check.sh`
   take the same options; run one script at a time. Each script first checks that `--base-url`
   is served by the reverse proxy of `--project`, and stops before any change otherwise.
@@ -684,18 +835,28 @@ else echo "FAIL: flag state unreadable, not changed"; fi
 
 ```bash
 # Compose
-VOL=$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' "$(docker compose -p "$NAME" -f "$FILE" ps -aq db)")
-docker compose -p "$NAME" -f "$FILE" down --volumes --remove-orphans
+VOL=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
+  "$(docker compose -p "${NAME:?}" -f "${FILE:?}" ps -aq db)")
+# Keep VOL only if it is the image's anonymous volume, never a named or external one
+if [ -n "$VOL" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
+  --filter "name=$VOL")" != "$VOL" ]; then VOL=; fi
+docker compose -p "${NAME:?}" -f "${FILE:?}" down --volumes --remove-orphans
 if [ -n "$VOL" ] && docker volume inspect "$VOL" > /dev/null 2>&1; then docker volume rm "$VOL"; fi
 # Helm
-kill "$PF"; helm uninstall easytrade -n "$NS" && kubectl delete namespace "$NS"
+kill "$PF"; helm uninstall easytrade -n "${NS:?}" && kubectl delete namespace "${NS:?}"
 ```
 
-On Compose, `down --volumes` removes the project's containers, its network and the volume
-created with its current `db` container. After a PostgreSQL `db` recreate, the current
-container mounts the earlier volume by name, which `down --volumes` leaves behind, so the
-teardown records the `db` volume first and removes it afterwards; MSSQL has none, and `VOL`
-stays empty. See
+The teardown acts only on the `NAME`, `FILE` and `NS` you chose and checked before the start.
+`${NAME:?}`, `${FILE:?}` and `${NS:?}` stop the command when that variable is unset or empty,
+since an empty `-p` falls back to Compose's default project and an empty `-n` to the kube
+context's namespace. On Compose, `down --volumes` removes the project's containers, its
+network and the volume created with its current `db` container. After a PostgreSQL `db`
+recreate, the current container mounts the earlier volume by name, which `down --volumes`
+leaves behind, so the teardown first records the one volume mounted at
+`/var/lib/postgresql/data`, the PostgreSQL data directory, and removes it afterwards, but
+only if Docker labelled it `com.docker.volume.anonymous`, the image's own data volume: a
+named or external volume that an override file mounts there is never removed. The MSSQL
+`db` mounts no volume, and `VOL` stays empty. See
 [Getting the `Alerts` table into an existing database](#getting-the-alerts-table-into-an-existing-database).
 On Helm, deleting the namespace also deletes any PVC.
 
@@ -710,7 +871,7 @@ EasyTrade application has been developed in order to showcase business events. U
 - directly - using one of Dynatrace SDKs in the code - so for example in Javascript or Java
 - indirectly - configure catch rules for request that are monitored by Dynatrace
 
-If you want to learn more about business events then we suggest looking at the information on our website: [Business event capture](https://www.dynatrace.com/support/help/platform-modules/business-analytics/ba-events-capturing). There you will find information on how to create events directly (with OpenKit, Javascript, Android and more) and indirectly with capture rules in Dynatrace.
+If you want to learn more about business events then we suggest looking at the information on our website: [Business event capture](https://docs.dynatrace.com/docs/observe/business-observability/bo-events-capturing). There you will find information on how to create events directly (with OpenKit, Javascript, Android and more) and indirectly with capture rules in Dynatrace.
 
 For those interested in creating capturing rules for easyTrade we suggest to have a look at the configuration exported with Monaco in this repository. Have a look at the [README](./monaco/README.md)
 
