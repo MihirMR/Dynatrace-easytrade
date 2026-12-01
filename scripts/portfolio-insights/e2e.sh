@@ -2484,7 +2484,17 @@ step5_figures() {
 # jq definitions for the property checks of steps 6 and 8. want(KEY; OK; EXPECTED) yields nothing
 # when the object has KEY and its value passes OK, otherwise why not: has() keeps an absent
 # property from passing as null. verdict(REASONS) prints "ok" or every reason, as jcheck needs.
-WANT_JQ='def show: tojson | if length > 60 then .[0:60] + "..." else . end;
+# show, the value a reason names: its JSON text when that is at most 60 characters long, which
+# fail() then redacts if it holds a fixture password, and otherwise only its type and size, such
+# as "a JSON string of 80 characters". It never prints a prefix: a cut can split a password, and
+# fail() replaces only whole occurrences.
+WANT_JQ='def show: tojson as $text
+        | def count($n; $noun): "\($n) \($noun)\(if $n == 1 then "" else "s" end)";
+        if ($text | length) <= 60 then $text
+        elif type == "object" then "a JSON object with \(count(length; "key"))"
+        elif type == "array" then "a JSON array of \(count(length; "item"))"
+        elif type == "string" then "a JSON string of \(count(length; "character"))"
+        else "a JSON \(type) of \(count($text | length; "character"))" end;
     def want($key; ok; $expected):
         if has($key) | not then "\($key) missing, expected \($expected)"
         elif .[$key] | ok then empty

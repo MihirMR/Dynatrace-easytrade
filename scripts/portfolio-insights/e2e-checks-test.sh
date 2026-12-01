@@ -1319,6 +1319,34 @@ step6_row twoPropertiesWrong_failsWithBoth 200 "$(mutate_empty 'del(.riskLevel) 
 step6_row bodyArray_fails 200 '[]' "the body is a JSON array, expected an object"
 step6_row status404_fails 404 '{"statusCode":404,"message":"Account not found"}' \
     'status 404, expected 200; body [48 bytes, JSON object with 2 keys [statusCode,message]]'
+# A value whose JSON text exceeds 60 characters shows only its type and size, never a prefix,
+# which in the first three rows would end inside a fixture password; a shorter value shows
+# whole, and fail() redacts a password in it. The passwords follow random_secret's format,
+# assembled so no literal resembles a credential.
+HOLDER_PASSWORD="Pi-$(printf '%02x' {32..47})"
+EMPTY_PASSWORD="Pi-$(printf '%02x' {48..63})"
+step6_row riskLevelLongStringHoldingPassword_failsWithSummary 200 \
+    "$(mutate_empty ".riskLevel = \"$(printf 'x%.0s' {1..45})$HOLDER_PASSWORD\"")" \
+    "riskLevel [a JSON string of 80 characters], expected null"
+step6_row allocationsLongArrayHoldingPassword_failsWithSummary 200 \
+    "$(mutate_empty ".allocations = [{\"name\":\"EasyPlanes\",\"instrumentId\":\"$EMPTY_PASSWORD\"}]")" \
+    "allocations [a JSON array of 1 item], expected []"
+step6_row largestPositionLongObjectHoldingPassword_failsWithSummary 200 \
+    "$(mutate_empty ".largestPosition = {\"name\":\"EasyPlanes\",\"instrumentId\":\"$HOLDER_PASSWORD\"}")" \
+    "largestPosition [a JSON object with 2 keys], expected null"
+step6_row totalValueSeventyOneDigits_failsWithSummary 200 \
+    "${EMPTY_OK/\"totalValue\":0/\"totalValue\":$(printf '9%.0s' {1..71})}" \
+    "totalValue [a JSON number of 71 characters], expected the number 0"
+step6_row riskLevelJsonTextOfSixtyCharacters_failsWithWholeValue 200 \
+    "$(mutate_empty ".riskLevel = \"$(printf 'r%.0s' {1..58})\"")" \
+    "riskLevel [\"$(printf 'r%.0s' {1..58})\"], expected null"
+step6_row riskLevelJsonTextOfSixtyOneCharacters_failsWithSummary 200 \
+    "$(mutate_empty ".riskLevel = \"$(printf 'r%.0s' {1..59})\"")" \
+    "riskLevel [a JSON string of 59 characters], expected null"
+step6_row riskLevelHolderPassword_failsRedacted 200 \
+    "$(mutate_empty ".riskLevel = \"$HOLDER_PASSWORD\"")" 'riskLevel ["<redacted>"], expected null'
+HOLDER_PASSWORD=""
+EMPTY_PASSWORD=""
 
 # ---------------------------------------------------------------------------------------------
 # ALERT_JQ alert(ENABLED; REVISION; KEPT): the step-8 AlertDTO check.
@@ -1358,6 +1386,9 @@ alert_row create createThresholdString_fails "$(jq -c '.threshold = "1"' <<<"$CR
     'threshold ["1"], expected a number'
 alert_row create createIdNotGuid_fails "$(jq -c '.id = "x"' <<<"$CREATED_BODY" | tr -d '\r')" \
     'id ["x"], expected a GUID string'
+alert_row create createIdLong_failsWithSummary \
+    "$(jq -c ".id = \"$(printf 'i%.0s' {1..70})\"" <<<"$CREATED_BODY" | tr -d '\r')" \
+    'id [a JSON string of 70 characters], expected a GUID string'
 alert_row create createBodyArray_fails '[1]' "the body is a JSON array, expected an object"
 alert_row disable disableKeptTrigger_ok "$TRIGGERED_ALERT" ok
 alert_row disable disableKeptTwentyDigitTrigger_ok \
