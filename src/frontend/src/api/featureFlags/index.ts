@@ -5,6 +5,7 @@ import {
     isReadDeadlineAbort,
     MalformedJsonError,
     put,
+    ResponseTooLargeError,
     services,
 } from "../http"
 import { Config, FeatureFlag, HandlerResponse } from "./types"
@@ -36,8 +37,18 @@ const PORTFOLIO_INSIGHTS_FLAG_TIMEOUT_MS = 2000
 
 const PORTFOLIO_INSIGHTS_FLAG_STATUS = 200
 
+// The flag service's reply for one flag is a few hundred bytes; a larger one
+// is not a flag answer and is never buffered or parsed.
+const PORTFOLIO_INSIGHTS_FLAG_MAX_BODY_BYTES = 4096
+
 type FlagReadFailureReason =
-    "status" | "aborted" | "timeout" | "network" | "unreadable_json" | "error"
+    | "status"
+    | "aborted"
+    | "timeout"
+    | "network"
+    | "unreadable_json"
+    | "too_large"
+    | "error"
 
 type FlagResponseCheck = "not_object" | "id_mismatch" | "enabled_not_boolean"
 
@@ -107,7 +118,10 @@ function isAbortError(error: unknown): boolean {
 // `getJsonWithTimeoutExactStatus` in http.ts already makes that error
 // content-safe: a `MalformedJsonError`, whose message is fixed and whose
 // stack holds frames but no body text. Only that error counts as unreadable
-// JSON; a SyntaxError raised anywhere else is unrecognised.
+// JSON; a SyntaxError raised anywhere else is unrecognised. A body over the
+// byte limit is cut off unparsed with a `ResponseTooLargeError`, whose
+// message is fixed too. A redirect the read refuses rejects with fetch's
+// TypeError, so it counts as a network failure.
 function describeFlagReadFailure(
     error: unknown,
     signal?: AbortSignal
@@ -125,6 +139,14 @@ function describeFlagReadFailure(
     if (error instanceof MalformedJsonError) {
         return {
             reason: "unreadable_json",
+            status: PORTFOLIO_INSIGHTS_FLAG_STATUS,
+            errorName: error.name,
+            error,
+        }
+    }
+    if (error instanceof ResponseTooLargeError) {
+        return {
+            reason: "too_large",
             status: PORTFOLIO_INSIGHTS_FLAG_STATUS,
             errorName: error.name,
             error,
@@ -154,13 +176,16 @@ export async function getPortfolioInsightsFlag(
     let body: unknown
     try {
         // `getJsonWithTimeoutExactStatus`, not `getJsonWithTimeout`: the flag
-        // counts only for a 200, and an unparsable body must fail as the
-        // content-safe `MalformedJsonError`, while `getJsonWithTimeout` keeps
-        // its signature and parser error for the version page.
+        // counts only for a 200 from the flag route itself, read fresh, never
+        // through a redirect or the HTTP cache, and with a body within the
+        // byte limit. An unparsable body must fail as the content-safe
+        // `MalformedJsonError`, while `getJsonWithTimeout` keeps its
+        // signature, fetch defaults and parser error for the version page.
         body = await getJsonWithTimeoutExactStatus<unknown>(
             `${services.featureFlag()}/flags/${PortfolioInsightsFlagId}`,
             PORTFOLIO_INSIGHTS_FLAG_TIMEOUT_MS,
             PORTFOLIO_INSIGHTS_FLAG_STATUS,
+            PORTFOLIO_INSIGHTS_FLAG_MAX_BODY_BYTES,
             signal
         )
     } catch (error) {

@@ -39,6 +39,76 @@ function textResponse(text: string, status = 200): Response {
     })
 }
 
+/**
+ * A 200 enabling the flag, padded with the leak marker past the read's
+ * 4,096-byte limit. Its length is either declared by Content-Length or, as
+ * in a chunked reply, unannounced, with the body streamed in 1,024-byte
+ * chunks.
+ */
+function oversizedResponse(declared: boolean): Response {
+    const bytes = new TextEncoder().encode(
+        JSON.stringify({ ...enabledFlag, padding: LEAK_MARKER.repeat(600) })
+    )
+    if (declared) {
+        return new Response(bytes, {
+            status: 200,
+            headers: {
+                "Content-Type": "application/json",
+                "Content-Length": String(bytes.length),
+            },
+        })
+    }
+    let offset = 0
+    const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+            if (offset >= bytes.length) {
+                controller.close()
+                return
+            }
+            controller.enqueue(bytes.slice(offset, offset + 1024))
+            offset += 1024
+        },
+    })
+    return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+    })
+}
+
+/**
+ * A 200 over the read's 4,096-byte limit whose download fails with a
+ * TypeError, as fetch errors the body of a dropped connection, so cancelling
+ * the body rejects with that error. With its length declared by
+ * Content-Length it has failed before any read; unannounced, it fails right
+ * after a first chunk that is over the limit by itself.
+ */
+function failedOversizedResponse(declared: boolean): Response {
+    const excess = new TextEncoder().encode(LEAK_MARKER.repeat(600))
+    const body = new ReadableStream<Uint8Array>(
+        {
+            start(controller) {
+                if (declared) {
+                    controller.error(new TypeError("network error"))
+                }
+            },
+            pull(controller) {
+                controller.enqueue(excess)
+                controller.error(new TypeError("network error"))
+            },
+        },
+        { highWaterMark: 0 }
+    )
+    return new Response(body, {
+        status: 200,
+        headers: declared
+            ? {
+                  "Content-Type": "application/json",
+                  "Content-Length": String(excess.length),
+              }
+            : { "Content-Type": "application/json" },
+    })
+}
+
 /** Never settles on its own; rejects with AbortError once its signal aborts. */
 function hangUntilAborted(init: RequestInit | undefined): Promise<Response> {
     return new Promise<Response>((_, reject) => {
@@ -187,6 +257,40 @@ it("getPortfolioInsightsFlag_request_usesHyphenatedFlagPath", async () => {
     ])
 })
 
+// Each stub answers as the browser would for the request's fetch options: a
+// redirect is followed unless refused, which rejects with a TypeError, and a
+// stored reply is served unless the cache is bypassed.
+it.each<{ label: string; respond: Respond }>([
+    {
+        label: "redirect to an enabled flag",
+        respond: (init) =>
+            init?.redirect === "error"
+                ? Promise.reject(new TypeError("Failed to fetch"))
+                : Promise.resolve(jsonResponse(enabledFlag)),
+    },
+    {
+        label: "cached enabled flag, now disabled",
+        respond: (init) =>
+            Promise.resolve(
+                jsonResponse(
+                    init?.cache === "no-store"
+                        ? { ...enabledFlag, enabled: false }
+                        : enabledFlag
+                )
+            ),
+    },
+])(
+    "getPortfolioInsightsFlag_redirectedOrCachedTrue_returnsFalse ($label)",
+    async ({ respond }) => {
+        spyConsole()
+        stubFetch(respond)
+
+        const enabled = await getPortfolioInsightsFlag()
+
+        expect(enabled).toBe(false)
+    }
+)
+
 const failures: {
     label: string
     read: () => Promise<boolean>
@@ -273,6 +377,88 @@ const failures: {
             status: 200,
             errorName: "MalformedJsonError",
             error: { name: "MalformedJsonError", hasCause: false },
+        },
+    },
+    {
+        label: "enabled flag, then a multi-byte character cut off at the end",
+        read: () => {
+            const bytes = new Uint8Array([
+                ...new TextEncoder().encode(JSON.stringify(enabledFlag)),
+                0xe2,
+                0x82,
+            ])
+            stubFetch(
+                respondWith(
+                    new Response(bytes, {
+                        status: 200,
+                        headers: { "Content-Type": "application/json" },
+                    })
+                )
+            )
+            return getPortfolioInsightsFlag()
+        },
+        message: READ_FAILED,
+        diagnostic: {
+            reason: "unreadable_json",
+            status: 200,
+            errorName: "MalformedJsonError",
+            error: { name: "MalformedJsonError", hasCause: false },
+        },
+    },
+    {
+        label: "oversized reply with Content-Length",
+        read: () => {
+            stubFetch(respondWith(oversizedResponse(true)))
+            return getPortfolioInsightsFlag()
+        },
+        message: READ_FAILED,
+        diagnostic: {
+            reason: "too_large",
+            status: 200,
+            errorName: "ResponseTooLargeError",
+            error: { name: "ResponseTooLargeError", hasCause: false },
+        },
+    },
+    {
+        label: "oversized chunked reply",
+        read: () => {
+            stubFetch(respondWith(oversizedResponse(false)))
+            return getPortfolioInsightsFlag()
+        },
+        message: READ_FAILED,
+        diagnostic: {
+            reason: "too_large",
+            status: 200,
+            errorName: "ResponseTooLargeError",
+            error: { name: "ResponseTooLargeError", hasCause: false },
+        },
+    },
+    {
+        label: "oversized reply with Content-Length, download failed",
+        read: () => {
+            stubFetch(respondWith(failedOversizedResponse(true)))
+            return getPortfolioInsightsFlag()
+        },
+        message: READ_FAILED,
+        diagnostic: {
+            reason: "too_large",
+            status: 200,
+            errorName: "ResponseTooLargeError",
+            error: { name: "ResponseTooLargeError", hasCause: false },
+        },
+    },
+    {
+        label: "oversized chunked reply, download failed after the excess",
+        read: () => {
+            stubFetch(respondWith(failedOversizedResponse(false)))
+            return getPortfolioInsightsFlag()
+        },
+        message: READ_FAILED,
+        diagnostic: {
+            reason: "too_large",
+            status: 200,
+            errorName: "ResponseTooLargeError",
+            error: { name: "ResponseTooLargeError", hasCause: false },
         },
     },
     {
@@ -369,8 +555,9 @@ it.each<{ label: string; thrown: Error }>([
 )
 
 // The parse error's stack is set by hand, so each engine's format is covered
-// on any engine. Blink rejects `Response.json()` with a message that gains a
-// binding prefix its stack header lacks.
+// on any engine; the read's parser throws it in place of its own. Blink
+// rejects `Response.json()` with a message that gains a binding prefix its
+// stack header lacks.
 const unreadableBodies: {
     label: string
     message: string
@@ -397,9 +584,10 @@ it.each(unreadableBodies)(
         const spies = spyConsole()
         const parseError = new SyntaxError(message)
         parseError.stack = `${header}\n${frames}`
-        const response = jsonResponse(enabledFlag)
-        vi.spyOn(response, "json").mockRejectedValue(parseError)
-        stubFetch(respondWith(response))
+        stubFetch(respondWith(jsonResponse(enabledFlag)))
+        vi.spyOn(JSON, "parse").mockImplementationOnce(() => {
+            throw parseError
+        })
 
         await getPortfolioInsightsFlag()
 
@@ -524,6 +712,38 @@ it("getPortfolioInsightsFlag_deadlineThenCallerAbort_logsTimeoutError", async ()
     })
 })
 
+// An AbortError that neither a caller signal nor the deadline raised, such as
+// the browser aborting the fetch, is not a caller cancellation.
+it("getPortfolioInsightsFlag_abortWithoutCallerSignal_logsTimeoutError", async () => {
+    const spies = spyConsole()
+    stubFetch(() => Promise.reject(new DOMException("Aborted", "AbortError")))
+
+    const enabled = await getPortfolioInsightsFlag()
+
+    expect({
+        enabled,
+        errors: spies.error.mock.calls.map(
+            ([logMessage, logged]: unknown[]) => [
+                logMessage,
+                withErrorShape(logged),
+            ]
+        ),
+        debug: spies.debug.mock.calls.length,
+    }).toEqual({
+        enabled: false,
+        errors: [
+            [
+                READ_FAILED,
+                expect.objectContaining({
+                    reason: "timeout",
+                    error: { name: "AbortError", hasCause: false },
+                }),
+            ],
+        ],
+        debug: 0,
+    })
+})
+
 const untrustedResponses: { label: string; response: () => Response }[] = [
     {
         label: "markup body",
@@ -556,6 +776,14 @@ const untrustedResponses: { label: string; response: () => Response }[] = [
     {
         label: "non-200 body",
         response: () => jsonResponse({ message: LEAK_MARKER }, 503),
+    },
+    {
+        label: "oversized reply with Content-Length",
+        response: () => oversizedResponse(true),
+    },
+    {
+        label: "oversized chunked reply",
+        response: () => oversizedResponse(false),
     },
 ]
 

@@ -135,8 +135,10 @@ function endpointTemplate(url: string, identifiers: readonly string[]): string {
         return "{unparsed url}"
     }
     const named = new Set(identifiers.filter((id) => id !== ""))
+    // URL parsing percent-encodes braces in the path, so a braced GUID
+    // segment is matched in its decoded form.
     const redact = (part: string): string =>
-        GUID_SEGMENT.test(part) ||
+        GUID_SEGMENT.test(decodedUrlPart(part)) ||
         named.has(part) ||
         named.has(decodedUrlPart(part))
             ? "{id}"
@@ -214,6 +216,15 @@ const XML_HEADERS = {
     "Content-Type": "application/xml",
 }
 
+/**
+ * Fetch options of the feature's own reads and writes, which only the route
+ * they were sent to may answer: a redirect is refused, not followed, so every
+ * status and body a caller checks comes from that route. A refused redirect
+ * rejects as a network failure does, with fetch's `TypeError`. The legacy
+ * helpers keep fetch's defaults.
+ */
+const NO_REDIRECT: Pick<RequestInit, "redirect"> = { redirect: "error" }
+
 async function request(
     url: string,
     init: RequestInit,
@@ -233,26 +244,35 @@ export async function getJson<T>(url: string): Promise<T> {
 }
 
 /**
+ * The `MalformedJsonError` that stands in for `parseError`: it keeps the
+ * parse error's stack frames without its message; when the engine gives the
+ * parse error no frames, as Chrome does for a fetched body, it keeps the
+ * frames of the body read that calls this instead, so the error still names
+ * where the body was read.
+ */
+function malformedJsonError(parseError: SyntaxError): MalformedJsonError {
+    const parseFailure = new MalformedJsonError()
+    const callSite = parseFailure.stack
+    withStackFramesOf(parseFailure, parseError)
+    // Only the header is left when the parse error had no frames.
+    if (parseFailure.stack === String(parseFailure)) {
+        parseFailure.stack = callSite
+    }
+    return parseFailure
+}
+
+/**
  * The JSON body of `response`. A body that is not valid JSON rejects with a
- * `MalformedJsonError` that keeps the parse error's stack frames without its
- * message; when the engine gives the parse error no frames, as Chrome does
- * for a fetched body, it keeps the frames of this call instead, so the error
- * still names where it was read. Any other rejection of the read, such as
- * the `AbortError` of an aborted request, is rethrown as it is.
+ * content-safe `MalformedJsonError` (see `malformedJsonError`). Any other
+ * rejection of the read, such as the `AbortError` of an aborted request, is
+ * rethrown as it is.
  */
 async function readJsonBody<T>(response: Response): Promise<T> {
     try {
         return (await response.json()) as T
     } catch (error) {
         if (!(error instanceof SyntaxError)) throw error
-        const parseFailure = new MalformedJsonError()
-        const callSite = parseFailure.stack
-        withStackFramesOf(parseFailure, error)
-        // Only the header is left when the parse error had no frames.
-        if (parseFailure.stack === String(parseFailure)) {
-            parseFailure.stack = callSite
-        }
-        throw parseFailure
+        throw malformedJsonError(error)
     }
 }
 
@@ -260,13 +280,18 @@ async function readJsonBody<T>(response: Response): Promise<T> {
  * GET JSON as `getJson` does, with `signal` passed to `fetch`, so aborting it
  * cancels the request and its body read; the rejection is then the standard
  * `AbortError`. Lets a query hand its cancellation signal to the transport.
- * A body that is not valid JSON rejects with `MalformedJsonError`.
+ * A body that is not valid JSON rejects with `MalformedJsonError`. A redirect
+ * is refused (see `NO_REDIRECT`).
  */
 export async function getJsonWithSignal<T>(
     url: string,
     signal?: AbortSignal
 ): Promise<T> {
-    const response = await request(url, { headers: JSON_HEADERS, signal })
+    const response = await request(url, {
+        ...NO_REDIRECT,
+        headers: JSON_HEADERS,
+        signal,
+    })
     return await readJsonBody<T>(response)
 }
 
@@ -301,6 +326,22 @@ export class MalformedJsonError extends SyntaxError {
     }
 }
 
+/**
+ * A successful response whose body is larger than its reader allows, raised
+ * instead of reading the rest of the body, so it is never parsed. `limit` is
+ * the number of bytes the reader allows. The message is fixed and holds
+ * neither the body nor the request URL, so the error can be logged whole.
+ */
+export class ResponseTooLargeError extends Error {
+    readonly limit: number
+
+    constructor(limit: number) {
+        super("Response body exceeds the size limit")
+        this.name = "ResponseTooLargeError"
+        this.limit = limit
+    }
+}
+
 export async function postJson<T>(url: string, body: unknown): Promise<T> {
     const response = await request(url, {
         method: "POST",
@@ -328,7 +369,7 @@ export async function post(url: string, body: unknown): Promise<void> {
  * non-2xx `status`; without it, any 2xx resolves. A response body that is not
  * valid JSON rejects with `MalformedJsonError`. `signal` is passed to `fetch`,
  * so aborting it cancels the request and its body read with the standard
- * `AbortError`.
+ * `AbortError`. A redirect is refused (see `NO_REDIRECT`).
  */
 export async function postJsonText<T>(
     url: string,
@@ -337,6 +378,7 @@ export async function postJsonText<T>(
     signal?: AbortSignal
 ): Promise<T> {
     const init: RequestInit = {
+        ...NO_REDIRECT,
         method: "POST",
         headers: JSON_HEADERS,
         body: bodyText,
@@ -367,7 +409,8 @@ export async function put<T>(
  * equal to it resolves and any other response rejects with `ApiError` before
  * the body is read; without it, any 2xx resolves. A response body that is not
  * valid JSON rejects with `MalformedJsonError`, and aborting `signal` cancels
- * the request and its body read with the standard `AbortError`.
+ * the request and its body read with the standard `AbortError`. A redirect is
+ * refused (see `NO_REDIRECT`).
  */
 export async function patchJson<T>(
     url: string,
@@ -376,6 +419,7 @@ export async function patchJson<T>(
     signal?: AbortSignal
 ): Promise<T> {
     const init: RequestInit = {
+        ...NO_REDIRECT,
         method: "PATCH",
         headers: JSON_HEADERS,
         body: JSON.stringify(body),
@@ -414,7 +458,7 @@ async function requestExactStatus(
  * DELETE whose one success is a 2xx equal to `status`: any other response,
  * 2xx included, rejects with `ApiError`, and so does a non-2xx `status`. The
  * body is never read. Aborting `signal` cancels the request with the standard
- * `AbortError`.
+ * `AbortError`. A redirect is refused (see `NO_REDIRECT`).
  */
 export async function delExactStatus(
     url: string,
@@ -423,7 +467,7 @@ export async function delExactStatus(
 ): Promise<void> {
     await requestExactStatus(
         url,
-        { method: "DELETE", headers: JSON_HEADERS, signal },
+        { ...NO_REDIRECT, method: "DELETE", headers: JSON_HEADERS, signal },
         status
     )
 }
@@ -434,7 +478,7 @@ export async function delExactStatus(
  * rejects with `ApiError`, and so does a non-2xx `status`. It sends no
  * `Content-Type`, since there is no body to describe, and never reads the
  * response body. Aborting `signal` cancels the request with the standard
- * `AbortError`.
+ * `AbortError`. A redirect is refused (see `NO_REDIRECT`).
  */
 export async function postExactStatus(
     url: string,
@@ -443,7 +487,12 @@ export async function postExactStatus(
 ): Promise<void> {
     await requestExactStatus(
         url,
-        { method: "POST", headers: { Accept: "application/json" }, signal },
+        {
+            ...NO_REDIRECT,
+            method: "POST",
+            headers: { Accept: "application/json" },
+            signal,
+        },
         status
     )
 }
@@ -475,12 +524,16 @@ export function isReadDeadlineAbort(error: unknown): boolean {
  * standard `AbortError`; `isReadDeadlineAbort` tells which one aborted it. The
  * caller signal is linked by hand because `AbortSignal.any` is missing from
  * older browsers; its listener is removed once the read settles.
+ * `fetchOptions` adds a redirect or cache mode to the request; without it the
+ * request carries only the `Accept` header and the signal, as fetch's
+ * defaults apply.
  */
 async function readWithTimeout<T>(
     url: string,
     timeoutMs: number,
     signal: AbortSignal | undefined,
-    read: (response: Response) => Promise<T>
+    read: (response: Response) => Promise<T>,
+    fetchOptions: Pick<RequestInit, "cache" | "redirect"> = {}
 ): Promise<T> {
     const controller = new AbortController()
     // Decided when the deadline fires, since the caller may also abort before
@@ -498,6 +551,7 @@ async function readWithTimeout<T>(
     }
     try {
         const response = await request(url, {
+            ...fetchOptions,
             headers: { Accept: "application/json" },
             signal: controller.signal,
         })
@@ -536,21 +590,105 @@ export async function getJsonWithTimeout<T>(
 }
 
 /**
+ * The text of `response`'s body, decoded from UTF-8 as `Response.json()`
+ * decodes it, read only while it holds at most `maxBytes` bytes. A
+ * `Content-Length` above the limit rejects before any of the body is read,
+ * and a body that grows past it rejects as soon as the excess arrives, so
+ * neither is ever held whole; either way the body's cancel is started, which
+ * stops its download, and the rejection is a `ResponseTooLargeError`, at once
+ * and whatever the cancel's outcome. A response without a body reads as empty
+ * text. Aborting the request errors the body stream, so a pending read
+ * rejects with the standard `AbortError`.
+ */
+async function readBodyTextWithin(
+    response: Response,
+    maxBytes: number
+): Promise<string> {
+    const { body } = response
+    if (body === null) return ""
+    // The overflow is already decided when the body is cancelled, and the
+    // cancel only stops the download, so it is not awaited: it may never
+    // settle, and its failure must not replace the size error. A fetched
+    // body's cancel fails only with the network or abort error its stream
+    // already failed with, which holds none of the body, so it is logged
+    // whole.
+    const stopDownload = (cancel: Promise<void>): void => {
+        void cancel.catch((error: unknown) => {
+            console.debug("[readBodyTextWithin] body cancel failed", error)
+        })
+    }
+    const declared = response.headers.get("Content-Length")
+    if (declared !== null && Number(declared) > maxBytes) {
+        stopDownload(body.cancel())
+        throw new ResponseTooLargeError(maxBytes)
+    }
+    const reader = body.getReader()
+    const decoder = new TextDecoder()
+    let text = ""
+    let received = 0
+    let chunk = await reader.read()
+    while (!chunk.done) {
+        received += chunk.value.byteLength
+        if (received > maxBytes) {
+            stopDownload(reader.cancel())
+            throw new ResponseTooLargeError(maxBytes)
+        }
+        text += decoder.decode(chunk.value, { stream: true })
+        chunk = await reader.read()
+    }
+    return text + decoder.decode()
+}
+
+/**
+ * `readJsonBody` for a body of at most `maxBytes` bytes, which is parsed only
+ * once it has been read whole within that limit (see `readBodyTextWithin`).
+ */
+async function readJsonBodyWithin<T>(
+    response: Response,
+    maxBytes: number
+): Promise<T> {
+    const text = await readBodyTextWithin(response, maxBytes)
+    try {
+        return JSON.parse(text) as T
+    } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error
+        throw malformedJsonError(error)
+    }
+}
+
+/**
  * `getJsonWithTimeout` for a read whose one success is a 2xx equal to
  * `status`: any other response, 2xx included, rejects with `ApiError` before
- * the body is read, and so does a non-2xx `status`. A body that is not valid
- * JSON rejects with the content-safe `MalformedJsonError`.
+ * the body is read, and so does a non-2xx `status`. The body may hold at most
+ * `maxBodyBytes` bytes; a larger one rejects with `ResponseTooLargeError`
+ * without being read whole (see `readBodyTextWithin`), and a `maxBodyBytes`
+ * that is not a non-negative integer rejects with a `RangeError` before any
+ * request. The body read runs inside the deadline. A body that is not valid
+ * JSON rejects with the content-safe `MalformedJsonError`. The answer must be
+ * the route's own and current: a redirect is refused (see `NO_REDIRECT`), so
+ * the read rejects with fetch's `TypeError`, and the HTTP cache is neither
+ * read nor written.
  */
 export async function getJsonWithTimeoutExactStatus<T>(
     url: string,
     timeoutMs: number,
     status: number,
+    maxBodyBytes: number,
     signal?: AbortSignal
 ): Promise<T> {
-    return await readWithTimeout(url, timeoutMs, signal, async (response) => {
-        if (response.status !== status) {
-            throw new ApiError(response.status, url)
-        }
-        return await readJsonBody<T>(response)
-    })
+    if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes < 0) {
+        throw new RangeError("maxBodyBytes must be a non-negative integer")
+    }
+    return await readWithTimeout(
+        url,
+        timeoutMs,
+        signal,
+        async (response) => {
+            if (response.status !== status) {
+                throw new ApiError(response.status, url)
+            }
+            return await readJsonBodyWithin<T>(response, maxBodyBytes)
+        },
+        { ...NO_REDIRECT, cache: "no-store" }
+    )
 }

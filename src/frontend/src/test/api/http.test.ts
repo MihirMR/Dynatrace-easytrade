@@ -3,15 +3,21 @@ import {
     ApiError,
     del,
     delExactStatus,
+    getJson,
     getJsonWithSignal,
     getJsonWithTimeout,
     getJsonWithTimeoutExactStatus,
+    getXml,
     isReadDeadlineAbort,
     loggableError,
     MalformedJsonError,
     patchJson,
+    post,
     postExactStatus,
+    postJson,
     postJsonText,
+    put,
+    ResponseTooLargeError,
     services,
     withStackFramesOf,
 } from "../../api/http"
@@ -58,6 +64,9 @@ function settle(pending: Promise<unknown>): Promise<unknown> {
 }
 
 const url = `${services.featureFlag()}/flags/portfolio-insights-enabled`
+
+// The byte limit the exact-status reads pass, as the flag read does.
+const BODY_LIMIT = 4096
 
 afterEach(() => {
     vi.restoreAllMocks()
@@ -164,7 +173,7 @@ const abortSources: {
         source: "deadline, getJsonWithTimeoutExactStatus",
         run: async () => {
             const pending = settle(
-                getJsonWithTimeoutExactStatus(url, 2000, 200)
+                getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT)
             )
             await vi.advanceTimersByTimeAsync(2000)
             return pending
@@ -176,7 +185,13 @@ const abortSources: {
             const caller = new AbortController()
             caller.abort()
             return settle(
-                getJsonWithTimeoutExactStatus(url, 2000, 200, caller.signal)
+                getJsonWithTimeoutExactStatus(
+                    url,
+                    2000,
+                    200,
+                    BODY_LIMIT,
+                    caller.signal
+                )
             )
         },
     },
@@ -185,7 +200,13 @@ const abortSources: {
         run: async () => {
             const caller = new AbortController()
             const pending = settle(
-                getJsonWithTimeoutExactStatus(url, 2000, 200, caller.signal)
+                getJsonWithTimeoutExactStatus(
+                    url,
+                    2000,
+                    200,
+                    BODY_LIMIT,
+                    caller.signal
+                )
             )
             await vi.advanceTimersByTimeAsync(100)
             caller.abort()
@@ -278,7 +299,7 @@ it.each([
         stubFetch(() => Promise.resolve(response))
 
         const error = await settle(
-            getJsonWithTimeoutExactStatus(url, 2000, exact)
+            getJsonWithTimeoutExactStatus(url, 2000, exact, BODY_LIMIT)
         )
 
         expect({
@@ -294,9 +315,526 @@ it.each([200, 203])(
     async (status) => {
         stubFetch(() => Promise.resolve(jsonResponse({ version: "1" }, status)))
 
-        const value = await getJsonWithTimeoutExactStatus(url, 2000, status)
+        const value = await getJsonWithTimeoutExactStatus(
+            url,
+            2000,
+            status,
+            BODY_LIMIT
+        )
 
         expect(value).toEqual({ version: "1" })
+    }
+)
+
+const JSON_HEADERS = {
+    Accept: "application/json",
+    "Content-Type": "application/json",
+}
+
+/** The init of the one request `call` sends, without its signal. */
+async function sentOptions(
+    call: () => Promise<unknown>,
+    response: () => Response
+): Promise<Record<string, unknown>> {
+    let sent: RequestInit | undefined
+    stubFetch((init) => {
+        sent = init
+        return Promise.resolve(response())
+    })
+    await settle(call())
+    return Object.fromEntries(
+        Object.entries(sent ?? {}).filter(([key]) => key !== "signal")
+    )
+}
+
+it("getJsonWithTimeoutExactStatus_request_refusesRedirectAndBypassesCache", async () => {
+    const options = await sentOptions(
+        () => getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT),
+        () => jsonResponse({ id: "portfolio-insights-enabled", enabled: true })
+    )
+
+    expect(options).toEqual({
+        redirect: "error",
+        cache: "no-store",
+        headers: { Accept: "application/json" },
+    })
+})
+
+const featureRequests: {
+    helper: string
+    call: () => Promise<unknown>
+    status: number
+}[] = [
+    {
+        helper: "getJsonWithSignal",
+        call: () => getJsonWithSignal(alertsUrl),
+        status: 200,
+    },
+    {
+        helper: "postJsonText",
+        call: () => postJsonText(alertsUrl, "{}"),
+        status: 201,
+    },
+    {
+        helper: "postJsonText with exact status",
+        call: () => postJsonText(alertsUrl, "{}", 201),
+        status: 201,
+    },
+    {
+        helper: "patchJson",
+        call: () => patchJson(alertsUrl, { enabled: true }),
+        status: 200,
+    },
+    {
+        helper: "patchJson with exact status",
+        call: () => patchJson(alertsUrl, { enabled: true }, 200),
+        status: 200,
+    },
+    {
+        helper: "delExactStatus",
+        call: () => delExactStatus(alertsUrl, 204),
+        status: 204,
+    },
+    {
+        helper: "postExactStatus",
+        call: () => postExactStatus(`${alertsUrl}/a/ack`, 204),
+        status: 204,
+    },
+]
+
+// Only the flag read also bypasses the HTTP cache.
+it.each(featureRequests)(
+    "featureRequestHelper_request_refusesRedirect ($helper)",
+    async ({ call, status }) => {
+        const options = await sentOptions(call, () => statusResponse(status))
+
+        expect({ redirect: options.redirect, cache: options.cache }).toEqual({
+            redirect: "error",
+            cache: undefined,
+        })
+    }
+)
+
+const legacyRequests: {
+    helper: string
+    call: () => Promise<unknown>
+    options: Record<string, unknown>
+}[] = [
+    {
+        helper: "getJsonWithTimeout",
+        call: () => getJsonWithTimeout(url, 2000),
+        options: { headers: { Accept: "application/json" } },
+    },
+    {
+        helper: "getJson",
+        call: () => getJson(alertsUrl),
+        options: { headers: JSON_HEADERS },
+    },
+    {
+        helper: "postJson",
+        call: () => postJson(alertsUrl, { enabled: true }),
+        options: {
+            method: "POST",
+            headers: JSON_HEADERS,
+            body: '{"enabled":true}',
+        },
+    },
+    {
+        helper: "post",
+        call: () => post(alertsUrl, { enabled: true }),
+        options: {
+            method: "POST",
+            headers: JSON_HEADERS,
+            body: '{"enabled":true}',
+        },
+    },
+    {
+        helper: "put",
+        call: () => put(alertsUrl, { enabled: true }),
+        options: {
+            method: "PUT",
+            headers: JSON_HEADERS,
+            body: '{"enabled":true}',
+        },
+    },
+    {
+        helper: "del",
+        call: () => del(alertsUrl),
+        options: { method: "DELETE", headers: JSON_HEADERS },
+    },
+    {
+        helper: "getXml",
+        call: () => getXml(alertsUrl),
+        options: {
+            headers: {
+                Accept: "application/xml",
+                "Content-Type": "application/xml",
+            },
+        },
+    },
+]
+
+// The legacy helpers keep fetch's redirect and cache defaults.
+it.each(legacyRequests)(
+    "legacyRequestHelper_request_keepsFetchDefaults ($helper)",
+    async ({ call, options }) => {
+        const sent = await sentOptions(call, () => jsonResponse({}))
+
+        expect(sent).toEqual(options)
+    }
+)
+
+/**
+ * An endless body of spaces, `chunkBytes` per read, that records how many
+ * reads it served and whether it was cancelled. It queues nothing until a
+ * read asks, so `pulls` is exactly the number of reads. Cancelling it settles
+ * as the promise `cancelOutcome` returns does, by default at once.
+ */
+function endlessBody(
+    chunkBytes: number,
+    cancelOutcome: () => Promise<void> = () => Promise.resolve()
+) {
+    const state = { pulls: 0, cancelled: false }
+    const stream = new ReadableStream<Uint8Array>(
+        {
+            pull(controller) {
+                state.pulls += 1
+                controller.enqueue(new Uint8Array(chunkBytes).fill(0x20))
+            },
+            cancel() {
+                state.cancelled = true
+                return cancelOutcome()
+            },
+        },
+        { highWaterMark: 0 }
+    )
+    return { stream, state }
+}
+
+/** A cancel that fails, as cancelling a body whose download failed does. */
+function rejectingCancel(): Promise<void> {
+    return Promise.reject(new TypeError("network error"))
+}
+
+/** A cancel that never settles. */
+function pendingCancel(): Promise<void> {
+    return new Promise<void>(() => undefined)
+}
+
+/** What `settledOrPending` resolves with for a call still pending. */
+const STILL_PENDING = "still pending"
+
+/**
+ * `settle(pending)` once the promise jobs queued so far, and every job they
+ * queue in turn, have run, with no time advanced, or `STILL_PENDING` if
+ * `pending` has not settled by then, so a call that waits on something that
+ * never settles fails its check instead of hanging. Needs fake timers.
+ */
+async function settledOrPending(pending: Promise<unknown>): Promise<unknown> {
+    return await Promise.race([
+        settle(pending),
+        vi.advanceTimersByTimeAsync(0).then(() => STILL_PENDING),
+    ])
+}
+
+/**
+ * The UTF-8 bytes of `text` as a body stream of `chunkBytes`-byte reads,
+ * which calls `onCancel`, if given, once it is cancelled.
+ */
+function chunkedBody(
+    text: string,
+    chunkBytes: number,
+    onCancel?: () => void
+): ReadableStream<Uint8Array> {
+    const bytes = new TextEncoder().encode(text)
+    let offset = 0
+    return new ReadableStream<Uint8Array>({
+        pull(controller) {
+            if (offset >= bytes.length) {
+                controller.close()
+                return
+            }
+            controller.enqueue(bytes.slice(offset, offset + chunkBytes))
+            offset += chunkBytes
+        },
+        cancel() {
+            onCancel?.()
+        },
+    })
+}
+
+/** A JSON string literal of exactly `bytes` UTF-8 bytes. */
+function jsonTextOfBytes(bytes: number): string {
+    return `"${"a".repeat(bytes - 2)}"`
+}
+
+// A declared length over the limit is refused before any read; a streamed
+// body is cut off by the read that takes it past the limit. The cancel only
+// stops the download, so however it settles, or if it never does, the read
+// rejects as soon as the excess is known, without advancing time.
+it.each<{
+    label: string
+    headers: Record<string, string>
+    pulls: number
+    cancel?: () => Promise<void>
+}>([
+    {
+        label: "Content-Length over the limit",
+        headers: { "Content-Length": String(BODY_LIMIT + 1) },
+        pulls: 0,
+    },
+    {
+        label: "streamed body past the limit",
+        headers: {},
+        pulls: BODY_LIMIT / 1024 + 1,
+    },
+    {
+        label: "Content-Length over the limit, cancel rejects",
+        headers: { "Content-Length": String(BODY_LIMIT + 1) },
+        pulls: 0,
+        cancel: rejectingCancel,
+    },
+    {
+        label: "streamed body past the limit, cancel rejects",
+        headers: {},
+        pulls: BODY_LIMIT / 1024 + 1,
+        cancel: rejectingCancel,
+    },
+    {
+        label: "Content-Length over the limit, cancel never settles",
+        headers: { "Content-Length": String(BODY_LIMIT + 1) },
+        pulls: 0,
+        cancel: pendingCancel,
+    },
+    {
+        label: "streamed body past the limit, cancel never settles",
+        headers: {},
+        pulls: BODY_LIMIT / 1024 + 1,
+        cancel: pendingCancel,
+    },
+])(
+    "getJsonWithTimeoutExactStatus_bodyOverLimit_rejectsAndCancelsBody ($label)",
+    async ({ headers, pulls, cancel }) => {
+        vi.useFakeTimers()
+        // Quiets the logged cancel failure of the rows whose cancel rejects.
+        vi.spyOn(console, "debug").mockImplementation(() => undefined)
+        const body = endlessBody(1024, cancel)
+        stubFetch(() =>
+            Promise.resolve(new Response(body.stream, { status: 200, headers }))
+        )
+
+        const error = await settledOrPending(
+            getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT)
+        )
+
+        expect({
+            isTooLarge: error instanceof ResponseTooLargeError,
+            message: (error as Error).message,
+            limit: (error as ResponseTooLargeError).limit,
+            read: body.state,
+        }).toEqual({
+            isTooLarge: true,
+            message: "Response body exceeds the size limit",
+            limit: BODY_LIMIT,
+            read: { pulls, cancelled: true },
+        })
+    }
+)
+
+// A failed cancel does not decide the read, so it is logged, whole, at debug
+// level instead of being dropped.
+it.each<{ label: string; headers: Record<string, string> }>([
+    {
+        label: "Content-Length over the limit",
+        headers: { "Content-Length": String(BODY_LIMIT + 1) },
+    },
+    { label: "streamed body past the limit", headers: {} },
+])(
+    "getJsonWithTimeoutExactStatus_bodyCancelRejects_logsFailureAtDebug ($label)",
+    async ({ headers }) => {
+        vi.useFakeTimers()
+        const debug = vi
+            .spyOn(console, "debug")
+            .mockImplementation(() => undefined)
+        const failure = new TypeError("network error")
+        const body = endlessBody(1024, () => Promise.reject(failure))
+        stubFetch(() =>
+            Promise.resolve(new Response(body.stream, { status: 200, headers }))
+        )
+
+        await settle(getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT))
+        // Advancing no time runs every promise job still queued, the failed
+        // cancel's included.
+        await vi.advanceTimersByTimeAsync(0)
+
+        expect(debug.mock.calls).toEqual([
+            ["[readBodyTextWithin] body cancel failed", failure],
+        ])
+    }
+)
+
+// The streamed rows arrive in 1,000-byte reads, so the count spans reads.
+it.each<{ label: string; bytes: number; declared: boolean; resolves: boolean }>(
+    [
+        {
+            label: "declared, at the limit",
+            bytes: BODY_LIMIT,
+            declared: true,
+            resolves: true,
+        },
+        {
+            label: "declared, one byte over",
+            bytes: BODY_LIMIT + 1,
+            declared: true,
+            resolves: false,
+        },
+        {
+            label: "streamed, at the limit",
+            bytes: BODY_LIMIT,
+            declared: false,
+            resolves: true,
+        },
+        {
+            label: "streamed, one byte over",
+            bytes: BODY_LIMIT + 1,
+            declared: false,
+            resolves: false,
+        },
+    ]
+)(
+    "getJsonWithTimeoutExactStatus_bodySize_limitIsInclusive ($label)",
+    async ({ bytes, declared, resolves }) => {
+        stubFetch(() =>
+            Promise.resolve(
+                new Response(chunkedBody(jsonTextOfBytes(bytes), 1000), {
+                    status: 200,
+                    headers: declared
+                        ? { "Content-Length": String(bytes) }
+                        : {},
+                })
+            )
+        )
+
+        const result = await settle(
+            getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT)
+        )
+
+        expect(
+            result instanceof ResponseTooLargeError ? "too large" : result
+        ).toEqual(resolves ? { resolved: "a".repeat(bytes - 2) } : "too large")
+    }
+)
+
+// A Content-Length under the limit does not stand in for the count: a body
+// that outgrows it is cut off once it passes the limit. The body is twice the
+// limit, so it is still arriving when it is cut off, and it ends, so a read
+// that stopped counting would resolve rather than read forever.
+it("getJsonWithTimeoutExactStatus_bodyOutgrowsDeclaredLength_rejectsAndCancelsBody", async () => {
+    let cancelled = false
+    stubFetch(() =>
+        Promise.resolve(
+            new Response(
+                chunkedBody(jsonTextOfBytes(2 * BODY_LIMIT), 1024, () => {
+                    cancelled = true
+                }),
+                { status: 200, headers: { "Content-Length": "2" } }
+            )
+        )
+    )
+
+    const error = await settle(
+        getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT)
+    )
+
+    expect({
+        isTooLarge: error instanceof ResponseTooLargeError,
+        cancelled,
+    }).toEqual({ isTooLarge: true, cancelled: true })
+})
+
+// The limit counts bytes, not characters: two-byte characters reach it at
+// half the length.
+it("getJsonWithTimeoutExactStatus_multiByteTextOverLimitInBytes_rejectsTooLarge", async () => {
+    stubFetch(() =>
+        Promise.resolve(
+            new Response(`"${"é".repeat(BODY_LIMIT / 2)}"`, { status: 200 })
+        )
+    )
+
+    const error = await settle(
+        getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT)
+    )
+
+    expect(error).toBeInstanceOf(ResponseTooLargeError)
+})
+
+// Read in one-byte chunks, so a multi-byte character spans reads.
+it.each([
+    { label: "byte order mark", text: '\uFEFF{"enabled":true}' },
+    { label: "multi-byte characters", text: '{"name":"Zürich €"}' },
+])(
+    "getJsonWithTimeoutExactStatus_utf8Body_decodesAsResponseJson ($label)",
+    async ({ text }) => {
+        stubFetch(() =>
+            Promise.resolve(
+                new Response(chunkedBody(text, 1), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" },
+                })
+            )
+        )
+
+        const value = await getJsonWithTimeoutExactStatus(
+            url,
+            2000,
+            200,
+            BODY_LIMIT
+        )
+
+        expect(value).toEqual(await new Response(text).json())
+    }
+)
+
+// The last body ends inside a multi-byte character. The decoder is flushed at
+// the end of the body, as `Response.json()` decodes it, so that character
+// becomes U+FFFD and the valid JSON before it no longer parses.
+it.each([
+    { label: "no body", body: null },
+    { label: "empty body", body: "" },
+    {
+        label: "valid JSON, then a multi-byte character cut off at the end",
+        body: new Uint8Array([
+            ...new TextEncoder().encode('{"enabled":true}'),
+            0xe2,
+            0x82,
+        ]),
+    },
+])(
+    "getJsonWithTimeoutExactStatus_bodyTextNotJson_rejectsMalformedJson ($label)",
+    async ({ body }) => {
+        stubFetch(() => Promise.resolve(new Response(body, { status: 200 })))
+
+        const error = await settle(
+            getJsonWithTimeoutExactStatus(url, 2000, 200, BODY_LIMIT)
+        )
+
+        expect(error).toBeInstanceOf(MalformedJsonError)
+    }
+)
+
+it.each([Number.NaN, -1, 1.5, Number.POSITIVE_INFINITY])(
+    "getJsonWithTimeoutExactStatus_invalidByteLimit_rejectsRangeErrorBeforeRequest (%s)",
+    async (maxBodyBytes) => {
+        const fetchSpy = stubFetch(() => Promise.resolve(jsonResponse({})))
+
+        const error = await settle(
+            getJsonWithTimeoutExactStatus(url, 2000, 200, maxBodyBytes)
+        )
+
+        expect({
+            isRangeError: error instanceof RangeError,
+            requests: fetchSpy.mock.calls.length,
+        }).toEqual({ isRangeError: true, requests: 0 })
     }
 )
 
@@ -393,6 +931,18 @@ const redactedUrls: {
         endpoint: "/broker-service/v1/portfolio/insights/{id}",
     },
     {
+        label: "parenthesised GUID path segment",
+        url: `${services.broker()}/portfolio/insights/(${SESSION_ID})`,
+        identifiers: [],
+        endpoint: "/broker-service/v1/portfolio/insights/{id}",
+    },
+    {
+        label: "braced GUID path segment",
+        url: `${services.broker()}/portfolio/insights/{${SESSION_ID}}`,
+        identifiers: [],
+        endpoint: "/broker-service/v1/portfolio/insights/{id}",
+    },
+    {
         label: "query values",
         url: `${services.broker()}/alerts/notifications?accountId=${SESSION_ID}&unacknowledged=true`,
         identifiers: [],
@@ -416,6 +966,18 @@ const redactedUrls: {
         url: `${services.broker()}/alerts?acct-1`,
         identifiers: ["acct-1"],
         endpoint: "/broker-service/v1/alerts?{id}",
+    },
+    {
+        label: "valueless query part that is a braced GUID",
+        url: `${services.broker()}/alerts?{${SESSION_ID}}`,
+        identifiers: [],
+        endpoint: "/broker-service/v1/alerts?{id}",
+    },
+    {
+        label: "empty identifier, which names no segment",
+        url: `${services.broker()}/alerts/notifications`,
+        identifiers: [""],
+        endpoint: "/broker-service/v1/alerts/notifications",
     },
     {
         label: "relative URL",
@@ -637,6 +1199,15 @@ const stackSources: {
         stack: "parse@http.ts:1:1\nread@http.ts:2:2",
     },
     {
+        label: "message shaped like a Firefox frame, above Firefox frames",
+        original: () => {
+            const error = new SyntaxError(`${SESSION_ID}@evil`)
+            error.stack = `${error.message}\nparse@http.ts:1:1`
+            return error
+        },
+        stack: "SyntaxError: Fixed message",
+    },
+    {
         label: "async frames ending in a line break, as in Firefox",
         original: () => {
             const error = new SyntaxError(SESSION_ID)
@@ -687,17 +1258,31 @@ const MALFORMED_HEADER = "MalformedJsonError: Response body is not valid JSON"
 
 const insightsUrl = `${services.broker()}/portfolio/insights/${SESSION_ID}`
 
+// `failParse` makes the helper's parser reject with `parseError`: that is
+// `Response.json()` for a helper that reads through it, and `JSON.parse` for
+// the exact-status read, which parses the text it read within its limit.
 const jsonReaders: {
     helper: string
     read: (target: string) => Promise<unknown>
+    failParse: (parseError: SyntaxError) => void
 }[] = [
     {
         helper: "getJsonWithSignal",
         read: (target) => getJsonWithSignal(target),
+        failParse: (parseError) => {
+            stubFetch(() => Promise.resolve(bodyReadRejecting(parseError)))
+        },
     },
     {
         helper: "getJsonWithTimeoutExactStatus",
-        read: (target) => getJsonWithTimeoutExactStatus(target, 2000, 200),
+        read: (target) =>
+            getJsonWithTimeoutExactStatus(target, 2000, 200, BODY_LIMIT),
+        failParse: (parseError) => {
+            stubFetch(() => Promise.resolve(jsonResponse({})))
+            vi.spyOn(JSON, "parse").mockImplementationOnce(() => {
+                throw parseError
+            })
+        },
     },
 ]
 
@@ -728,7 +1313,8 @@ const malformedBodyReads: {
     },
     {
         helper: "getJsonWithTimeoutExactStatus",
-        read: (target) => getJsonWithTimeoutExactStatus(target, 2000, 200),
+        read: (target) =>
+            getJsonWithTimeoutExactStatus(target, 2000, 200, BODY_LIMIT),
         expected: {
             name: "MalformedJsonError",
             isSyntaxError: true,
@@ -795,12 +1381,12 @@ const PARSE_FRAMES =
 
 it.each(jsonReaders)(
     "jsonReader_parseErrorWithFrames_keepsFramesUnderFixedHeader ($helper)",
-    async ({ read }) => {
+    async ({ read, failParse }) => {
         const parseError = new SyntaxError(
             `Failed to execute 'json' on 'Response': Unexpected token '<', "${MALFORMED_BODY}" is not valid JSON`
         )
         parseError.stack = `SyntaxError: Unexpected token '<', "${MALFORMED_BODY}" is not valid JSON\n${PARSE_FRAMES}`
-        stubFetch(() => Promise.resolve(bodyReadRejecting(parseError)))
+        failParse(parseError)
 
         const error = await settle(read(insightsUrl))
 
@@ -813,12 +1399,12 @@ it.each(jsonReaders)(
 // Chrome gives the parse error of a fetched body a header and no frames.
 it.each(jsonReaders)(
     "jsonReader_parseErrorWithoutFrames_keepsCallSiteFrames ($helper)",
-    async ({ read }) => {
+    async ({ read, failParse }) => {
         const parseError = new SyntaxError(
             `Unexpected token '<', "${MALFORMED_BODY}" is not valid JSON`
         )
         parseError.stack = `SyntaxError: ${parseError.message}`
-        stubFetch(() => Promise.resolve(bodyReadRejecting(parseError)))
+        failParse(parseError)
 
         const error = await settle(read(insightsUrl))
 
@@ -860,6 +1446,37 @@ function bodyReadUntilAborted(
             })
     )
     return response
+}
+
+/**
+ * A 200 whose body stream delivers the start of a JSON object and then, as
+ * fetch errors the body of an aborted request, errors with a new AbortError,
+ * recorded in `aborts`, once the request's signal aborts. It never ends
+ * otherwise.
+ */
+function streamedBodyUntilAborted(
+    init: RequestInit | undefined,
+    aborts: unknown[]
+): Response {
+    const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"id":'))
+            const abort = (): void => {
+                const error = new DOMException("Aborted", "AbortError")
+                aborts.push(error)
+                controller.error(error)
+            }
+            if (init?.signal?.aborted) {
+                abort()
+                return
+            }
+            init?.signal?.addEventListener("abort", abort, { once: true })
+        },
+    })
+    return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+    })
 }
 
 // The abort rows let the response arrive before aborting, so the rejection
@@ -946,10 +1563,15 @@ const bodyReadRejections: {
         run: async () => {
             const aborts: unknown[] = []
             stubFetch((init) =>
-                Promise.resolve(bodyReadUntilAborted(init, aborts))
+                Promise.resolve(streamedBodyUntilAborted(init, aborts))
             )
             const pending = settle(
-                getJsonWithTimeoutExactStatus(insightsUrl, 2000, 200)
+                getJsonWithTimeoutExactStatus(
+                    insightsUrl,
+                    2000,
+                    200,
+                    BODY_LIMIT
+                )
             )
             await vi.advanceTimersByTimeAsync(100)
             await vi.advanceTimersByTimeAsync(1900)
@@ -962,7 +1584,7 @@ const bodyReadRejections: {
         run: async () => {
             const aborts: unknown[] = []
             stubFetch((init) =>
-                Promise.resolve(bodyReadUntilAborted(init, aborts))
+                Promise.resolve(streamedBodyUntilAborted(init, aborts))
             )
             const caller = new AbortController()
             const pending = settle(
@@ -970,6 +1592,7 @@ const bodyReadRejections: {
                     insightsUrl,
                     2000,
                     200,
+                    BODY_LIMIT,
                     caller.signal
                 )
             )
