@@ -261,6 +261,31 @@ it("hasBeenShown_storageClearedInLaterRun_returnsFalse", async () => {
     expect(tracker.hasBeenShown(key)).toBe(false)
 })
 
+// An absent record is an empty record, not a corrupt one, whether nothing was
+// ever stored or a record read earlier is gone.
+it.each<{ scenario: string; arrange: (key: string) => Promise<void> }>([
+    { scenario: "fresh page", arrange: () => Promise.resolve() },
+    {
+        scenario: "record removed in a later run",
+        arrange: async (key) => {
+            await markShownAndEndRun(key)
+            sessionStorage.clear()
+            await nextRun()
+        },
+    },
+])(
+    "hasBeenShown_noStoredRecord_logsNothing ($scenario)",
+    async ({ arrange }) => {
+        const consoleError = silenceConsoleError()
+        const key = tracker.notificationKey(alert)
+        await arrange(key)
+
+        tracker.hasBeenShown(key)
+
+        expect(consoleError).not.toHaveBeenCalled()
+    }
+)
+
 it("markShown_storageThrows_doesNotThrow", () => {
     silenceConsoleError()
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {

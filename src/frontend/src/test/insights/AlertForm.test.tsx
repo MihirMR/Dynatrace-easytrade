@@ -451,6 +451,26 @@ describe("AlertForm", () => {
         }).toEqual({ message: serverError, marks: expectedMarks(null) })
     })
 
+    // A local validation failure outranks a server error that is still showing.
+    it("alertForm_localErrorWithServerError_showsLocalMessage", async () => {
+        const user = userEvent.setup({ delay: null })
+        renderForm({
+            serverError:
+                "The alert was rejected. Check the values and try again.",
+        })
+
+        await fillForm(user, NON_NUMERIC)
+        await user.click(byId("alert-submit"))
+
+        expect({
+            message: byId("alert-form-error").textContent,
+            marks: controlMarks(),
+        }).toEqual({
+            message: "Threshold must be a number.",
+            marks: expectedMarks("alert-threshold"),
+        })
+    })
+
     // The handler receives the validated input, its threshold the normalised
     // token the create request sends.
     it.each<{ scenario: string; input: AlertFormInput; token: string }>([

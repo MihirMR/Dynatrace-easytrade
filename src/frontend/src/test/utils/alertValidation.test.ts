@@ -489,9 +489,6 @@ describe("alertValidation", () => {
         }
     )
 
-    // formatAlertNumber is the module's display helper for thresholds and
-    // trigger values; it is covered here so every export of the module has a
-    // unit test.
     it.each(formatRows)(
         "formatAlertNumber_value_formatsDisplayText ($value)",
         ({ value, expected }) => {
