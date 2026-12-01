@@ -138,32 +138,40 @@ therefore **not** a safe way to get the table; use one of the procedures below.
   For a fresh database, build and check first, and delete only once both have succeeded:
   `make build services=db`, then the check on the image Compose resolves, then `make clean`,
   and `make start` only once the clean succeeded. When `make clean` removes the image the
-  build has just made, `make start` builds it again from the same checkout. Every step must
-  act on one stack: `make` takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE` from the
-  environment when they are set, and `COMPOSE_PROJECT_NAME` or a `docker context use` in
-  another shell changes what a bare `docker compose` addresses, so a plain `make clean` can
-  remove a project nothing inspected. The block below therefore pins the Docker context,
-  sets the Compose file `FILE` and project `NAME` once (`NAME` empty means the name Compose
-  gives this checkout; set it for a stack started with `-p`), stops with `FAIL` unless
-  `docker compose ls -a` lists `NAME` as started from exactly this checkout's `FILE`, and runs
-  every step through `docker compose -p "$NAME" -f "$FILE"` (`dc`) or
+  build has just made, `make start` builds it again from the same checkout.
+
+  Every step must act on one stack: `make` takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE`
+  from the environment when they are set, and `COMPOSE_PROJECT_NAME` or a
+  `docker context use` in another shell changes what a bare `docker compose` addresses, so a
+  plain `make clean` can remove a project nothing inspected.
+
+  The block below therefore pins the Docker context, sets the Compose file `FILE` and project
+  `NAME` once (`NAME` empty means the name Compose gives this checkout; set it for a stack
+  started with `-p`), stops with `FAIL` unless `docker compose ls -a` lists `NAME` as started
+  from exactly this checkout's `FILE`, and runs every step through
+  `docker compose -p "$NAME" -f "$FILE"` (`dc`) or
   `make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"` (`mk`), whose
-  command-line values override the environment. With the runtime `compose.yaml` the check
-  comes first as well: run the block with `FILE=compose.yaml`, `dc pull db` in place of
-  `mk build services=db`, `dc down --volumes` in place of `mk clean` and `dc up -d` in place
-  of `mk start`; its step 2 checks the image `compose.yaml` names for your `TAG`.
+  command-line values override the environment.
+
+  With the runtime `compose.yaml` the check comes first as well: run the block with
+  `FILE=compose.yaml`, `dc pull db` in place of `mk build services=db`, `dc down --volumes` in
+  place of `mk clean` and `dc up -d` in place of `mk start`; its step 2 checks the image
+  `compose.yaml` names for your `TAG`.
+
   **This deletes the stack's data**, except that once the PostgreSQL `db` container has been
   recreated (`make restart services=db`, `make redeploy services=db` or a configuration
-  change), its data volume survives as a dangling volume. Record the name of the one volume
-  the `db` container mounts at `/var/lib/postgresql/data` before cleaning, and remove exactly
-  that volume afterwards, and only if Docker labelled it `com.docker.volume.anonymous`, the
-  image's own data volume: a named or external volume that an override file mounts there is
-  never removed. If you did not record the name, or the volume lacks that label, leave
-  volumes alone: the new database starts on a new volume anyway (see
-  [`src/db/README.md`](src/db/README.md#compose), which also covers a stack started with
-  override files or from another checkout). For the dev stack, the block below runs these
-  steps in that order; any failure before `make clean` prints a `FAIL` line and deletes
-  nothing:
+  change), its data volume survives as a dangling volume.
+
+  Record the name of the one volume the `db` container mounts at `/var/lib/postgresql/data`
+  before cleaning, and remove exactly that volume afterwards, and only if Docker labelled it
+  `com.docker.volume.anonymous`, the image's own data volume: a named or external volume that
+  an override file mounts there is never removed. If you did not record the name, or the
+  volume lacks that label, leave volumes alone: the new database starts on a new volume anyway
+  (see [`src/db/README.md`](src/db/README.md#compose), which also covers a stack started with
+  override files or from another checkout).
+
+  For the dev stack, the block below runs these steps in that order; any failure before
+  `make clean` prints a `FAIL` line and deletes nothing:
 
   ```sh
   # From the repository root, with the stack's DB_TYPE and DB_URL (shell or .env); needs jq
@@ -721,21 +729,26 @@ else echo "STOP: a HELM_KUBE* variable is set and would override CTX for helm; n
 
 **Runtime checks**, on every target, with the values above and `NAME` and `FILE`, or `CTX`
 and `NS`, still set. Set the helpers first, then `BASE`. Every wait is a bounded poll with a
-5-minute deadline, and any SQL error fails the check. `poll` keeps time with `EPOCHREALTIME`, a
-microsecond clock that needs bash 5 or later; without it `poll` fails at once. An attempt
-starts only while at least 1 s is left and gets `budget`, the whole seconds left, up to 30 s.
-A success at or after the deadline fails. The pause after a failed attempt is 5 s or the
-time left, whichever is shorter, so a failing `poll` returns by the deadline.
+5-minute deadline, and any SQL error fails the check.
+
+`poll` keeps time with `EPOCHREALTIME`, a microsecond clock that needs bash 5 or later;
+without it `poll` fails at once. An attempt starts only while at least 1 s is left and gets
+`budget`, the whole seconds left, up to 30 s. A success at or after the deadline fails. The
+pause after a failed attempt is 5 s or the time left, whichever is shorter, so a failing
+`poll` returns by the deadline.
+
 `curl` takes `budget` as its limit. `bound`, which needs GNU `timeout` (coreutils), has a
 Docker or kubectl call ended by `budget`: TERM 5 s before it when the budget allows, KILL at
 it. In the container, the SQL client gets `(budget - 12) / 2` s, rounded down and at least 1,
 to log in and as much for each statement, and the container's `timeout` kills it 2 s after
 both. With a 30 s budget that is 9 s each and a kill at 20 s, so the client reports its own
 timeout before `bound` sends TERM at 25 s. A helper called outside `poll`, as for the
-catalog, has a 30 s budget. `db` detaches stdin, so Docker never reads the terminal. `mssql`
-runs the image's own client with the container's `SA_PASSWORD`, which reaches the client
-through `SQLCMDPASSWORD`, not its command line, and its `-b` turns any SQL error into a
-nonzero exit; `pgsql` stops at the first error with `ON_ERROR_STOP=1`.
+catalog, has a 30 s budget.
+
+`db` detaches stdin, so Docker never reads the terminal. `mssql` runs the image's own client
+with the container's `SA_PASSWORD`, which reaches the client through `SQLCMDPASSWORD`, not
+its command line, and its `-b` turns any SQL error into a nonzero exit; `pgsql` stops at the
+first error with `ON_ERROR_STOP=1`.
 
 ```bash
 bound() { local b=${budget:-30}

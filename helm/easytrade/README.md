@@ -208,24 +208,28 @@ image that contains the script has it. An existing database needs one of the ste
   `db-postgres` in `values.yaml`, so a new database pod starts empty and initialises the full
   schema, `Alerts` included, from the new image.
 - **Persistence on** (`persistence.enabled: true` with a `mountPath`, as in the example above).
-  `helm uninstall` leaves the StatefulSet's PersistentVolumeClaim in place, so a reinstall
-  reuses the old data. A fresh database needs that PVC deleted explicitly, and deleting it
-  **destroys the data**. Look the claim up before uninstalling instead of deriving its name.
-  With the default names it is `data-easytrade-db-mssql-0` (claim template `data`, StatefulSet
-  `easytrade-db-mssql`), but `fullnameOverride`, `nameOverride`, a release name that already
-  contains `db-mssql` or `db-postgres`, and truncation to 63 characters all change it. From
-  the repository root, set the kube context of the release's cluster, the release, its
-  namespace and the database's label. Every command below names that context, helm with
-  `--kube-context` and kubectl with `--context`, so both act on one cluster whatever
-  `HELM_KUBECONTEXT` or the current context say. Helm also reads the `HELM_KUBE*` variables,
-  such as `HELM_KUBEAPISERVER` and `HELM_KUBETOKEN`, and applies them over the context's own
-  server and credentials, while kubectl reads none of them, so the block removes every
-  `HELM_KUBE*` variable from the shell and both clients take the server and credentials from
-  the same kubeconfig context; keep `KUBECONFIG` unchanged in that shell. The block sets
-  `verified` and lists the release's StatefulSets with their `app.kubernetes.io/name` label in
-  the last column only when no `HELM_KUBE*` variable is left, `ctx` is exactly one of the
-  kubeconfig's contexts, its cluster answers within 20 s and `helm status` finds the release
-  there:
+  - `helm uninstall` leaves the StatefulSet's PersistentVolumeClaim in place, so a reinstall
+    reuses the old data. A fresh database needs that PVC deleted explicitly, and deleting it
+    **destroys the data**.
+  - Look the claim up before uninstalling instead of deriving its name. With the default
+    names it is `data-easytrade-db-mssql-0` (claim template `data`, StatefulSet
+    `easytrade-db-mssql`), but `fullnameOverride`, `nameOverride`, a release name that
+    already contains `db-mssql` or `db-postgres`, and truncation to 63 characters all change
+    it.
+  - From the repository root, set the kube context of the release's cluster, the release, its
+    namespace and the database's label. Every command below names that context, helm with
+    `--kube-context` and kubectl with `--context`, so both act on one cluster whatever
+    `HELM_KUBECONTEXT` or the current context say.
+  - Helm also reads the `HELM_KUBE*` variables, such as `HELM_KUBEAPISERVER` and
+    `HELM_KUBETOKEN`, and applies them over the context's own server and credentials, while
+    kubectl reads none of them, so the block removes every `HELM_KUBE*` variable from the
+    shell and both clients take the server and credentials from the same kubeconfig context;
+    keep `KUBECONFIG` unchanged in that shell.
+
+  The block sets `verified` and lists the release's StatefulSets with their
+  `app.kubernetes.io/name` label in the last column only when no `HELM_KUBE*` variable is
+  left, `ctx` is exactly one of the kubeconfig's contexts, its cluster answers within 20 s and
+  `helm status` finds the release there:
 
   ```bash
   ctx=my-cluster       # the release's kube context, exactly as `kubectl config get-contexts -o name` lists it

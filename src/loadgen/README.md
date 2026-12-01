@@ -33,22 +33,29 @@ The copy holds the error's name, message and code and each cause's, each kept on
 
 With the flag on, the visit logs in.
 The username is part of its normal info lines: `Setting up page for user [<username>|<ip4>]`, `Logging in as user [<username>]` and `Logging out user [<username>]`.
+
 The password is never logged, at `LOG_LEVEL=debug` included: the visit writes each credential into its field in one write in the page, never through a loadgen-core input action, which logs at debug the value it types and the value it clears.
 It writes each credential only into a field of a document at the `EASYTRADE_URL` origin: the page checks the document (as `document.location.origin`) in the same synchronous step as the write, so no redirect or focus change can come between them.
 A document anywhere else, for example after a redirect, gets nothing written and fails the visit, before any later credential is written, with `Browser document not verified at the configured EasyTrade origin; credentials not entered`, an error that names no URL.
+
 Before any navigation, the visit's setup holds its page to the `EASYTRADE_URL` origin for the rest of the visit: the hold confines the page's HTTP requests, its frames' and dedicated workers' included, but not a WebSocket handshake, a speculation-rules prefetch or prerender, a service worker's own requests, WebRTC traffic or a DNS lookup.
 Each request off that origin, `data:` URLs aside, is aborted and logged at warn as `Blocked [<METHOD>] [<type>] request off the EasyTrade origin`, never by its URL; a method or resource type of another form is logged as `non-standard` or `other`.
 A tab, page or shared worker opened beside it in the visit's browser context is closed and logged at warn as `Closing a [<type>] target opened beside the portfolio insights page`, and service workers are bypassed.
+
 A failure to close such a target, or to abort such a request, breaks the hold: it closes the visit's browser context, which fails the visit, and is logged once at warn as `Portfolio insights page hold broken; closing its browser context`, a line that names no URL or origin; a context that then fails to close is logged at debug.
+
 A page that cannot be held fails the setup before any navigation; the run checks the hold after the flag read and, on a page it does not hold, fails before it opens the page or logs in with `Browser page not held to the configured EasyTrade origin; portfolio insights visit not run`, an error that names no part of either origin.
 No credential is written into a page whose hold broke: the login checks the hold right before each credential write and, on a page it no longer holds, writes nothing and fails with that same error.
 After the logout and the session end the run checks the hold once more, so a hold that broke late in the visit still fails it with that same error.
 
 It then opens Portfolio Insights and waits for the instrument options; when they never load it logs `Alert instrument options did not load, no alert created`.
+
 From the moment the page has opened until the alert is deleted, the visit holds the page to the `EASYTRADE_URL` origin: the page must show a document at that origin, and no navigation since then may have led anywhere else, even one that came back.
 It fills each form field and clicks the submit button only once the element itself is verified in the page's main document at that origin, in one synchronous step in the page.
 A document anywhere else, before the page is opened, while the options are awaited or at any of these steps, fails the visit with `Browser document not at the configured EasyTrade origin; nothing filled or clicked in it`, an error that names no URL, and nothing more is filled or clicked; it is never taken for the feature loss described below.
+
 The alert it creates carries a marker threshold, `1000000.` followed by 8 random digits.
+
 After the submit click the visit checks up to 20 times for the created-id receipt of that marker; a receipt read that fails logs `Created alert output for threshold [<marker>] unreadable, retrying` at debug and is retried within those 20 checks.
 An id counts only when the receipt shows it while the page is still held to the origin and this visit's own create request, a POST, neither a navigation nor redirected, that the page's main document at that origin sent to `<origin>/broker-service/v1/alerts` with the marker as its threshold, got a 201 whose body carries that id.
 Once a check yields such an id the visit logs `Created alert [<id>] threshold [<marker>]`; when none does, it logs `Create unconfirmed threshold [<marker>], outcome unknown` and deletes nothing, with outcome `unconfirmed`.

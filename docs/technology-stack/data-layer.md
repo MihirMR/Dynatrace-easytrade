@@ -67,30 +67,33 @@ existing database safely, so it needs one of the procedures below.
   get the table.
 - **Compose:** run `make build services=db`, then `make clean`, which runs `down --volumes`
   and so removes the database's anonymous volume, then `make start`, each only once the
-  step before it has succeeded. **This deletes the stack's data**, but only after the
-  rebuild has succeeded: a failed rebuild deletes nothing and leaves the old image and data
-  in place. The build is required: `make clean` does not reliably remove the custom-tagged
-  `easytrade-db-${DB_TYPE}` image, and `make start` (`up` without `--build`) reuses it, so
-  an image built before `Alerts` existed would leave it out. Once the PostgreSQL `db`
-  container has been recreated (for example by `make restart services=db`), its data
-  volume is mounted by name and survives `make clean` as a dangling volume that nothing
-  ties to this stack. Take its name from the one `db` container before teardown and
-  remove only that volume, and only if Docker labelled it `com.docker.volume.anonymous` as
-  the image's own data volume: a named or external volume that an override file mounts
-  there is never removed. If it cannot be attributed, leave volumes alone, as the new
-  database starts on a new volume anyway. Run every step against one verified stack, never
-  as a bare `make clean`: the Makefile takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE`
-  from the environment when they are set, and `COMPOSE_PROJECT_NAME` or a
-  `docker context use` in another shell changes what a bare `docker compose` addresses, so a
-  plain `make clean` can remove a project nothing inspected. Use the sequence in
-  [`src/db/README.md`](https://github.com/Dynatrace/easytrade/blob/main/src/db/README.md#compose):
-  it pins the Docker context, stops before anything is deleted unless `docker compose ls -a`
-  lists the project `NAME` as started from exactly this checkout's `FILE`, checks that the
-  rebuilt image ships the `Alerts` script and that the `db` container carries the project's
-  label, and passes that one target to every step: `docker compose -p "$NAME" -f "$FILE"`
-  for `config` and `ps`, and
-  `make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"` for
-  `build services=db`, `clean` and `start`.
+  step before it has succeeded.
+  - **This deletes the stack's data**, but only after the rebuild has succeeded: a failed
+    rebuild deletes nothing and leaves the old image and data in place. The build is
+    required: `make clean` does not reliably remove the custom-tagged
+    `easytrade-db-${DB_TYPE}` image, and `make start` (`up` without `--build`) reuses it, so
+    an image built before `Alerts` existed would leave it out.
+  - Once the PostgreSQL `db` container has been recreated (for example by
+    `make restart services=db`), its data volume is mounted by name and survives
+    `make clean` as a dangling volume that nothing ties to this stack. Take its name from the
+    one `db` container before teardown and remove only that volume, and only if Docker
+    labelled it `com.docker.volume.anonymous` as the image's own data volume: a named or
+    external volume that an override file mounts there is never removed. If it cannot be
+    attributed, leave volumes alone, as the new database starts on a new volume anyway.
+  - Run every step against one verified stack, never as a bare `make clean`: the Makefile
+    takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE` from the environment when they are
+    set, and `COMPOSE_PROJECT_NAME` or a `docker context use` in another shell changes what
+    a bare `docker compose` addresses, so a plain `make clean` can remove a project nothing
+    inspected.
+  - Use the sequence in
+    [`src/db/README.md`](https://github.com/Dynatrace/easytrade/blob/main/src/db/README.md#compose):
+    it pins the Docker context, stops before anything is deleted unless
+    `docker compose ls -a` lists the project `NAME` as started from exactly this checkout's
+    `FILE`, checks that the rebuilt image ships the `Alerts` script and that the `db`
+    container carries the project's label, and passes that one target to every step:
+    `docker compose -p "$NAME" -f "$FILE"` for `config` and `ps`, and
+    `make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"` for
+    `build services=db`, `clean` and `start`.
 - **Helm:** persistence is off by default, so a new database pod starts empty. With
   persistence enabled, `helm uninstall` keeps the StatefulSet's PVC; delete that PVC
   explicitly, which destroys its data.

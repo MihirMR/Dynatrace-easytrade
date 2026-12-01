@@ -318,21 +318,27 @@ With persistence enabled, `helm uninstall` (or `make k8s-uninstall`) leaves the
 StatefulSet's PersistentVolumeClaim in place. Delete it before reinstalling.
 **This destroys the data stored in it.** The claim is `data-easytrade-db-mssql-0` only with
 the default names; name overrides, a release name containing the subchart name and
-truncation change it, so look it up first. Do not reinstall with `make k8s-install`: it
-installs `HELM_RELEASE` into `HELM_NAMESPACE` (both `easytrade` unless set on the `make`
-command line or in the environment) from the chart defaults and passes none of your values.
+truncation change it, so look it up first.
+
+Do not reinstall with `make k8s-install`: it installs `HELM_RELEASE` into `HELM_NAMESPACE`
+(both `easytrade` unless set on the `make` command line or in the environment) from the chart
+defaults and passes none of your values.
+
 From the repository root, set the kube context of the release's cluster, the release, its
 namespace and the database's label. Every command below names that context, helm with
 `--kube-context` and kubectl with `--context`, so both act on one cluster whatever
-`HELM_KUBECONTEXT` or the current context say. Helm also reads the `HELM_KUBE*` variables, such
-as `HELM_KUBEAPISERVER` and `HELM_KUBETOKEN`, and applies them over the context's own server
-and credentials, while kubectl reads none of them, so the block removes every `HELM_KUBE*`
-variable from the shell and both clients take the server and credentials from the same
-kubeconfig context; keep `KUBECONFIG` unchanged in that shell, which must be bash. The block
-sets `verified` and lists the release's StatefulSets with their `app.kubernetes.io/name` label
-in the last column only when no `HELM_KUBE*` variable is left, `ctx` is exactly one of the
-kubeconfig's contexts, its cluster answers within 20 s and `helm status` finds the release
-there:
+`HELM_KUBECONTEXT` or the current context say.
+
+Helm also reads the `HELM_KUBE*` variables, such as `HELM_KUBEAPISERVER` and `HELM_KUBETOKEN`,
+and applies them over the context's own server and credentials, while kubectl reads none of
+them, so the block removes every `HELM_KUBE*` variable from the shell and both clients take the
+server and credentials from the same kubeconfig context; keep `KUBECONFIG` unchanged in that
+shell, which must be bash.
+
+The block sets `verified` and lists the release's StatefulSets with their
+`app.kubernetes.io/name` label in the last column only when no `HELM_KUBE*` variable is left,
+`ctx` is exactly one of the kubeconfig's contexts, its cluster answers within 20 s and
+`helm status` finds the release there:
 
 ```bash
 ctx=my-cluster       # the release's kube context, exactly as `kubectl config get-contexts -o name` lists it
