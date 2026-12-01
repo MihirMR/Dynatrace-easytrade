@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Reflection;
 using System.Text.Json;
 using EasyTrade.BrokerService.Entities.Alerts;
 using EasyTrade.BrokerService.Entities.Alerts.Controllers;
@@ -22,9 +23,12 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ApiExplorer;
 using Microsoft.AspNetCore.Mvc.Controllers;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Matching;
+using Microsoft.AspNetCore.Routing.Patterns;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Primitives;
 
 namespace EasyTrade.BrokerService.Test.IntegrationTests
 {
@@ -33,8 +37,10 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// model binding with the exact threshold token, the CRUD rules, the error mapping and the
     /// <c>{"results": [...]}</c> list shape. Every body is sent as raw JSON text, so threshold
     /// tokens reach the converter byte for byte. The response-metadata case reads the same
-    /// host's ApiExplorer instead of sending a request, and the two notifications routing-policy
-    /// cases call the policy with what no request can produce.
+    /// host's ApiExplorer instead of sending a request, the notifications routing-policy cases
+    /// call the policy with what no request can produce, and the filter-binder case runs the
+    /// notifications filter's binder directly, since no response shows the model-state entry it
+    /// records.
     /// </summary>
     [Collection(BrokerHostCollection.Name)]
     public class AlertsApiTests
@@ -58,12 +64,15 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             OverPrecisionThreshold,
             MissingAccountIdQuery,
             NonGuidAccountIdQuery,
+            NotificationsMissingAccountIdQuery,
+            NotificationsNonGuidAccountIdQuery,
             NonBooleanUnacknowledgedQuery,
             BlankUnacknowledgedQuery,
             WhitespaceUnacknowledgedQuery,
             RepeatedNonBooleanUnacknowledgedQuery,
             RepeatedBlankUnacknowledgedQuery,
             RepeatedWhitespaceUnacknowledgedQuery,
+            TwoNonBooleanUnacknowledgedQuery,
         }
 
         /// <summary>A create request one rule of <c>POST /v1/alerts</c> rejects with 400.</summary>
@@ -103,6 +112,21 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Instrument,
         }
 
+        /// <summary>
+        /// A routing node holding an endpoint that is no action of <see cref="AlertController"/>.
+        /// </summary>
+        public enum ForeignEndpointNode
+        {
+            /// <summary>A route endpoint without action metadata, as a health check maps.</summary>
+            NonMvcEndpoint,
+
+            /// <summary>An action whose method is GetNotifications, on another type.</summary>
+            OtherTypeGetNotifications,
+
+            /// <summary>MVC's own GetNotifications endpoint, then a non-MVC one.</summary>
+            GetNotificationsThenNonMvcEndpoint,
+        }
+
         private const string AlertsPath = "v1/alerts";
         private const string TargetPrice = "TARGET_PRICE";
         private const string ProfitLoss = "PROFIT_LOSS";
@@ -111,6 +135,10 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         private const string DisableBody = """{"enabled":false}""";
         private const string EmptyResultsBody = """{"results":[]}""";
         private const decimal HeldQuantity = 5m;
+
+        // The framework's message for a [BindRequired] accountId that binding left without a value.
+        private const string AccountIdNotBound =
+            "A value for the 'accountId' parameter or property was not provided.";
 
         private static readonly Guid ProductId = new("b2000000-0000-4000-8000-000000000001");
 
@@ -265,6 +293,10 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         [InlineData(UnbindableRequest.MissingAccountIdQuery, true)]
         [InlineData(UnbindableRequest.NonGuidAccountIdQuery, false)]
         [InlineData(UnbindableRequest.NonGuidAccountIdQuery, true)]
+        [InlineData(UnbindableRequest.NotificationsMissingAccountIdQuery, false)]
+        [InlineData(UnbindableRequest.NotificationsMissingAccountIdQuery, true)]
+        [InlineData(UnbindableRequest.NotificationsNonGuidAccountIdQuery, false)]
+        [InlineData(UnbindableRequest.NotificationsNonGuidAccountIdQuery, true)]
         [InlineData(UnbindableRequest.NonBooleanUnacknowledgedQuery, false)]
         [InlineData(UnbindableRequest.NonBooleanUnacknowledgedQuery, true)]
         [InlineData(UnbindableRequest.BlankUnacknowledgedQuery, false)]
@@ -277,6 +309,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         [InlineData(UnbindableRequest.RepeatedBlankUnacknowledgedQuery, true)]
         [InlineData(UnbindableRequest.RepeatedWhitespaceUnacknowledgedQuery, false)]
         [InlineData(UnbindableRequest.RepeatedWhitespaceUnacknowledgedQuery, true)]
+        [InlineData(UnbindableRequest.TwoNonBooleanUnacknowledgedQuery, false)]
+        [InlineData(UnbindableRequest.TwoNonBooleanUnacknowledgedQuery, true)]
         public async Task AlertEndpoints_UnbindableRequest_ShouldMatchFlagState(
             UnbindableRequest request,
             bool featureEnabled
@@ -314,6 +348,16 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     $"{AlertsPath}?accountId=not-a-guid",
                     null
                 ),
+                UnbindableRequest.NotificationsMissingAccountIdQuery => new(
+                    HttpMethod.Get,
+                    $"{AlertsPath}/notifications",
+                    null
+                ),
+                UnbindableRequest.NotificationsNonGuidAccountIdQuery => new(
+                    HttpMethod.Get,
+                    $"{AlertsPath}/notifications?accountId=not-a-guid",
+                    null
+                ),
                 UnbindableRequest.NonBooleanUnacknowledgedQuery => new(
                     HttpMethod.Get,
                     NotificationsPath(fixture.AccountId, "maybe"),
@@ -346,18 +390,46 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     NotificationsPath(fixture.AccountId, "false", "%20"),
                     null
                 ),
+                // Only the first value that is no boolean gets a message, not every such value.
+                UnbindableRequest.TwoNonBooleanUnacknowledgedQuery => new(
+                    HttpMethod.Get,
+                    NotificationsPath(fixture.AccountId, "maybe", "nope"),
+                    null
+                ),
                 _ => throw new ArgumentOutOfRangeException(nameof(request), request, null),
             };
-            // The filter value binding rejects, which the message names whether or not a valid
-            // value precedes it; null for the requests without a filter.
-            string? rejectedFilter = request switch
+            // The one query parameter binding rejects, with its exact messages; null for the body
+            // requests. A filter's one message names its first value that is no boolean, whether
+            // or not a valid value precedes it.
+            BindingError? rejected = request switch
             {
+                UnbindableRequest.MissingAccountIdQuery
+                or UnbindableRequest.NotificationsMissingAccountIdQuery => new(
+                    "accountId",
+                    [AccountIdNotBound]
+                ),
+                // The value that does not convert, then the required value that did not bind.
+                UnbindableRequest.NonGuidAccountIdQuery
+                or UnbindableRequest.NotificationsNonGuidAccountIdQuery => new(
+                    "accountId",
+                    ["The value 'not-a-guid' is not valid.", AccountIdNotBound]
+                ),
                 UnbindableRequest.NonBooleanUnacknowledgedQuery
-                or UnbindableRequest.RepeatedNonBooleanUnacknowledgedQuery => "maybe",
+                or UnbindableRequest.RepeatedNonBooleanUnacknowledgedQuery
+                or UnbindableRequest.TwoNonBooleanUnacknowledgedQuery => new(
+                    "unacknowledged",
+                    ["The value 'maybe' is not valid."]
+                ),
                 UnbindableRequest.BlankUnacknowledgedQuery
-                or UnbindableRequest.RepeatedBlankUnacknowledgedQuery => "",
+                or UnbindableRequest.RepeatedBlankUnacknowledgedQuery => new(
+                    "unacknowledged",
+                    ["The value '' is not valid."]
+                ),
                 UnbindableRequest.WhitespaceUnacknowledgedQuery
-                or UnbindableRequest.RepeatedWhitespaceUnacknowledgedQuery => " ",
+                or UnbindableRequest.RepeatedWhitespaceUnacknowledgedQuery => new(
+                    "unacknowledged",
+                    ["The value ' ' is not valid."]
+                ),
                 _ => null,
             };
 
@@ -367,7 +439,7 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             // Assert: off, the gate answers before binding; on, binding answers, not a rule.
             if (featureEnabled)
             {
-                await AssertBindingProblemAsync(response, rejectedFilter);
+                await AssertBindingProblemAsync(response, rejected);
             }
             else
             {
@@ -412,6 +484,99 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Empty(response.Content.Headers.Allow);
             Assert.Equal(0, host.Flag.CallCount);
             Assert.Equal(0, TotalAlertCalls(host.Alerts));
+        }
+
+        [Theory]
+        [InlineData(AlertEndpoint.Create, false)]
+        [InlineData(AlertEndpoint.Create, true)]
+        [InlineData(AlertEndpoint.List, false)]
+        [InlineData(AlertEndpoint.List, true)]
+        [InlineData(AlertEndpoint.Notifications, false)]
+        [InlineData(AlertEndpoint.Notifications, true)]
+        [InlineData(AlertEndpoint.UpdateEnabled, false)]
+        [InlineData(AlertEndpoint.UpdateEnabled, true)]
+        [InlineData(AlertEndpoint.Delete, false)]
+        [InlineData(AlertEndpoint.Delete, true)]
+        [InlineData(AlertEndpoint.Acknowledge, false)]
+        [InlineData(AlertEndpoint.Acknowledge, true)]
+        public async Task AlertEndpoints_MalformedMultipartBody_ShouldAnswerWithoutReadingForm(
+            AlertEndpoint endpoint,
+            bool featureEnabled
+        )
+        {
+            // Arrange: a known account holding a known instrument and an unacknowledged
+            // triggered alert of that account, so each request past the gate finds what it names.
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            host.Flag.SetEnabled(featureEnabled);
+            AccountFixture fixture = SeedAccount(host, HeldQuantity);
+            Alert alert = TriggeredFixtureAlert(
+                fixture,
+                Guid.NewGuid(),
+                CreatedTime,
+                CreatedTime.AddMinutes(1),
+                110m
+            );
+            host.Alerts.Seed(alert);
+            (HttpMethod method, string path) = endpoint switch
+            {
+                AlertEndpoint.Create => (HttpMethod.Post, AlertsPath),
+                AlertEndpoint.List => (
+                    HttpMethod.Get,
+                    $"{AlertsPath}?accountId={fixture.AccountId}"
+                ),
+                AlertEndpoint.Notifications => (
+                    HttpMethod.Get,
+                    NotificationsPath(fixture.AccountId, "true")
+                ),
+                AlertEndpoint.UpdateEnabled => (HttpMethod.Patch, $"{AlertsPath}/{alert.Id}"),
+                AlertEndpoint.Delete => (HttpMethod.Delete, $"{AlertsPath}/{alert.Id}"),
+                AlertEndpoint.Acknowledge => (
+                    HttpMethod.Post,
+                    $"{AlertsPath}/{alert.Id}/acknowledge"
+                ),
+                _ => throw new ArgumentOutOfRangeException(nameof(endpoint), endpoint, null),
+            };
+
+            // Act
+            using HttpResponseMessage response = await BrokerTestHost.SendMalformedMultipartAsync(
+                host.Client,
+                method,
+                path
+            );
+
+            // Assert: off, the gate answers before binding. On, each endpoint binds its JSON body,
+            // route and query without reading the form, a read that would have answered the 400
+            // problem of an unreadable form.
+            if (!featureEnabled)
+            {
+                await BrokerTestHost.AssertFeatureDisabledAsync(response);
+                Assert.Equal(0, TotalAlertCalls(host.Alerts));
+                Assert.Equal(alert, Assert.Single(host.Alerts.All()));
+            }
+            else if (endpoint is AlertEndpoint.Create or AlertEndpoint.UpdateEnabled)
+            {
+                // No input formatter reads a multipart body, so the JSON body is unsupported.
+                await AssertStatusAsync(response, HttpStatusCode.UnsupportedMediaType);
+                Assert.Equal(
+                    "application/problem+json",
+                    response.Content.Headers.ContentType?.MediaType
+                );
+                Assert.Equal(0, TotalAlertCalls(host.Alerts));
+                Assert.Equal(alert, Assert.Single(host.Alerts.All()));
+            }
+            else if (endpoint is AlertEndpoint.List or AlertEndpoint.Notifications)
+            {
+                AssertAlertJson(alert, Assert.Single(await ReadResultsAsync(response)));
+            }
+            else
+            {
+                await AssertStatusAsync(response, HttpStatusCode.NoContent);
+                Alert[] expected =
+                    endpoint == AlertEndpoint.Acknowledge
+                        ? [alert with { Acknowledged = true }]
+                        : [];
+                Assert.Equal(expected, host.Alerts.All());
+            }
         }
 
         [Theory]
@@ -486,6 +651,50 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         [Theory]
+        [InlineData(ForeignEndpointNode.NonMvcEndpoint)]
+        [InlineData(ForeignEndpointNode.OtherTypeGetNotifications)]
+        [InlineData(ForeignEndpointNode.GetNotificationsThenNonMvcEndpoint)]
+        public async Task AppliesToEndpoints_EndpointOutsideAlertController_ShouldNotClaimNode(
+            ForeignEndpointNode node
+        )
+        {
+            // Arrange: routing hands the policy every node it builds, the nodes of non-MVC
+            // endpoints such as the health checks included. In the mixed node MVC's own
+            // GetNotifications endpoint comes first, so the policy reads the non-MVC one too.
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            Endpoint getNotifications = Assert.Single(
+                host.Services.GetRequiredService<EndpointDataSource>().Endpoints,
+                endpoint =>
+                    endpoint.Metadata.GetMetadata<ControllerActionDescriptor>() is { } action
+                    && (action.ControllerTypeInfo.AsType() == typeof(AlertController))
+                    && (action.MethodInfo.Name == nameof(AlertController.GetNotifications))
+            );
+            RouteEndpoint nonMvc = BuildRouteEndpoint("livez");
+            Endpoint[] endpoints = node switch
+            {
+                ForeignEndpointNode.NonMvcEndpoint => [nonMvc],
+                ForeignEndpointNode.OtherTypeGetNotifications =>
+                [
+                    BuildRouteEndpoint("v1/other/notifications", OtherGetNotificationsAction()),
+                ],
+                ForeignEndpointNode.GetNotificationsThenNonMvcEndpoint =>
+                [
+                    getNotifications,
+                    nonMvc,
+                ],
+                _ => throw new ArgumentOutOfRangeException(nameof(node), node, null),
+            };
+            AlertController.NotificationsMatcherPolicy policy = new();
+
+            // Act
+            bool applies = policy.AppliesToEndpoints(endpoints);
+
+            // Assert: none is the notifications literal's node, whose endpoints are all the
+            // action's, and the policy reads the endpoints without failing.
+            Assert.False(applies);
+        }
+
+        [Theory]
         [InlineData("patch")]
         [InlineData("Delete")]
         public void GetDestination_IdRouteMethodInOtherCase_ShouldReturnExit(string method)
@@ -506,6 +715,71 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
 
             // Assert: compared as HttpMethodMatcherPolicy compares, so no 405 for these either.
             Assert.Equal(0, destination);
+        }
+
+        [Theory]
+        [InlineData("maybe,nope", null, "The value 'maybe' is not valid.", "maybe", "nope")]
+        [InlineData("true,false", true, null, "true", "false")]
+        public async Task BindModelAsync_RepeatedUnacknowledged_ShouldRecordWholeAttemptedValue(
+            string attemptedValue,
+            bool? boundModel,
+            string? error,
+            params string[] values
+        )
+        {
+            // Arrange: the binder type the filter parameter of GetNotifications names in its
+            // ModelBinder attribute, created by reflection since that type is not public; a query
+            // repeating the filter, read with the framework's default messages.
+            MethodInfo? action = typeof(AlertController).GetMethod(
+                nameof(AlertController.GetNotifications)
+            );
+            Assert.NotNull(action);
+            ParameterInfo parameter = Assert.Single(
+                action.GetParameters(),
+                candidate => candidate.Name == "unacknowledged"
+            );
+            Type? binderType = Assert
+                .Single(parameter.GetCustomAttributes<ModelBinderAttribute>())
+                .BinderType;
+            Assert.NotNull(binderType);
+            IModelBinder binder = Assert.IsAssignableFrom<IModelBinder>(
+                Activator.CreateInstance(binderType)
+            );
+            ModelStateDictionary modelState = new();
+            DefaultModelBindingContext context = new()
+            {
+                ModelMetadata = new EmptyModelMetadataProvider().GetMetadataForType(typeof(bool?)),
+                ModelName = "unacknowledged",
+                ModelState = modelState,
+                ValueProvider = new QueryStringValueProvider(
+                    BindingSource.Query,
+                    new QueryCollection(
+                        new Dictionary<string, StringValues> { ["unacknowledged"] = values }
+                    ),
+                    CultureInfo.InvariantCulture
+                ),
+            };
+
+            // Act
+            await binder.BindModelAsync(context);
+
+            // Assert: model state records every supplied value, joined as the attempted value.
+            // All booleans bind the first; otherwise only the first value that is no boolean gets
+            // a message, and nothing binds.
+            ModelStateEntry? entry = modelState["unacknowledged"];
+            Assert.NotNull(entry);
+            Assert.Equal(attemptedValue, entry.AttemptedValue);
+            Assert.Equal(values, Assert.IsType<string[]>(entry.RawValue));
+            Assert.Equal<string>(
+                error is null ? [] : [error],
+                entry.Errors.Select(modelError => modelError.ErrorMessage)
+            );
+            Assert.Equal(
+                boundModel is null
+                    ? ModelBindingResult.Failed()
+                    : ModelBindingResult.Success(boundModel),
+                context.Result
+            );
         }
 
         [Theory]
@@ -1065,14 +1339,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         [Fact]
         public async Task ListAlerts_TwoAlerts_ShouldReturnNewestFirst()
         {
-            // Arrange: four alerts, not the two the name counts, because proving the id
-            // tie-break takes two alerts created at the same time and proving newest first
-            // around them takes one newer and one older. Newest first they are newest,
-            // tiedHigherId, tiedLowerId, oldest. The strict repository answers this account's
-            // list with them in another order, so a broker that keeps the order it receives
-            // fails. Ordering by id alone, ascending or descending, or by creation time with
-            // ascending ids on the tie, also fails. The repository answers only the two list
-            // calls below, and the empty account's list holds nothing.
+            // Arrange: two alerts created at the same time, plus one older and one newer, separate
+            // creation-time order from the id tie-break. The repository answers in neither
+            // creation-time nor id order, so the broker's own sort, not repository order or id
+            // order alone, yields newest, tiedHigherId, tiedLowerId, oldest. The strict mock
+            // answers only the two list calls, the empty account's with nothing.
             Mock<IAlertRepository> repository = new(MockBehavior.Strict);
             await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
                 options.ConfigureServices = services => services.AddSingleton(repository.Object)
@@ -1807,6 +2078,35 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             return Enum.GetValues<FakeAlertRepositoryMethod>().Sum(alerts.CallCount);
         }
 
+        // A route endpoint answering as the liveness check does, carrying only the given
+        // metadata, which is all the notifications routing policy reads.
+        private static RouteEndpoint BuildRouteEndpoint(string pattern, params object[] metadata)
+        {
+            return new RouteEndpoint(
+                context => context.Response.WriteAsync("OK"),
+                RoutePatternFactory.Parse(pattern),
+                0,
+                new EndpointMetadataCollection(metadata),
+                pattern
+            );
+        }
+
+        // The descriptor MVC builds for an action, here OtherNotificationsController's.
+        private static ControllerActionDescriptor OtherGetNotificationsAction()
+        {
+            TypeInfo controllerType = typeof(OtherNotificationsController).GetTypeInfo();
+            return new ControllerActionDescriptor
+            {
+                ControllerName = "OtherNotifications",
+                ActionName = nameof(OtherNotificationsController.GetNotifications),
+                ControllerTypeInfo = controllerType,
+                MethodInfo = Assert.Single(
+                    controllerType.DeclaredMethods,
+                    method => method.Name == nameof(OtherNotificationsController.GetNotifications)
+                ),
+            };
+        }
+
         private static async Task AssertStatusAsync(
             HttpResponseMessage response,
             HttpStatusCode expected
@@ -1823,11 +2123,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         // The automatic [ApiController] answer to a binding failure, never an ErrorResponse.
-        // Given a rejected unacknowledged value, its one error is the framework's invalid-value
-        // message naming that value.
+        // Given the rejected parameter, it is the only key of the errors, and its messages are
+        // exactly the expected ones, in order.
         private static async Task AssertBindingProblemAsync(
             HttpResponseMessage response,
-            string? rejectedFilter = null
+            BindingError? rejected = null
         )
         {
             await AssertStatusAsync(response, HttpStatusCode.BadRequest);
@@ -1840,16 +2140,16 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             JsonElement errors = problem.GetProperty("errors");
             Assert.Equal(JsonValueKind.Object, errors.ValueKind);
             Assert.False(problem.TryGetProperty("statusCode", out _));
-            if (rejectedFilter is not null)
+            if (rejected is not null)
             {
                 Assert.Equal(
-                    ["unacknowledged"],
+                    [rejected.Parameter],
                     errors.EnumerateObject().Select(error => error.Name)
                 );
                 Assert.Equal(
-                    [$"The value '{rejectedFilter}' is not valid."],
+                    rejected.Messages,
                     errors
-                        .GetProperty("unacknowledged")
+                        .GetProperty(rejected.Parameter)
                         .EnumerateArray()
                         .Select(message => message.GetString())
                 );
@@ -1910,5 +2210,15 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         private sealed record AccountFixture(Guid AccountId, Guid InstrumentId);
 
         private sealed record AlertRequest(HttpMethod Method, string Path, string? Body);
+
+        // Declares a GetNotifications action as AlertController does; private and abstract, so
+        // MVC never discovers it as a controller.
+        private abstract class OtherNotificationsController : ControllerBase
+        {
+            public abstract Task<AlertsResultDTO> GetNotifications(Guid accountId);
+        }
+
+        // A query parameter binding rejected, with the messages its model-state entry holds.
+        private sealed record BindingError(string Parameter, string[] Messages);
     }
 }

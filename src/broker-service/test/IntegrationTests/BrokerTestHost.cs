@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
@@ -17,6 +18,7 @@ using EasyTrade.BrokerService.Entities.Trades.Repository;
 using EasyTrade.BrokerService.Entities.Trades.Scheduler;
 using EasyTrade.BrokerService.Helpers;
 using EasyTrade.BrokerService.Helpers.FeatureFlags;
+using EasyTrade.BrokerService.Helpers.Health;
 using EasyTrade.BrokerService.Helpers.Metrics;
 using EasyTrade.BrokerService.Middleware.CreditCardValidation;
 using EasyTrade.BrokerService.ProblemPatterns.HighCpuUsage;
@@ -103,6 +105,16 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         public bool KeepRealRepositories { get; set; }
 
         /// <summary>
+        /// Production-registration mode only: registers the broker's health checks and maps
+        /// <c>/livez</c> and <c>/readyz</c> after the controllers, as Program.cs does, so routing
+        /// builds its nodes over MVC and non-MVC endpoints together. The readiness check reports
+        /// the db-adapter channel; with the fake repositories its address has no listener, so the
+        /// check reports Unhealthy, and its connection attempt retries until the channel of the
+        /// host's <c>IDbAdapterConnector</c> is disposed.
+        /// </summary>
+        public bool MapHealthChecks { get; set; }
+
+        /// <summary>
         /// Runs the host in the Development environment, as the broker image does, and installs
         /// the developer exception page first, as Program.cs does there, so an exception left
         /// unhandled is answered with its type, message and stack. Unset, the environment is
@@ -171,7 +183,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         private const string LoopbackUrl = "http://127.0.0.1:0";
 
         // DbAdapterConnector requires an address and builds its channel lazily; with the fake
-        // repositories registered nothing resolves the connector, so this port is never dialled.
+        // repositories registered only the readiness check of MapHealthChecks resolves the
+        // connector, and it dials this port, where nothing listens.
         private const string PlaceholderDbAdapterAddress = "127.0.0.1:1";
 
         // Longer than any test, so the scheduler's startup cycle is the only one a test sees.
@@ -334,6 +347,14 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             {
                 throw new ArgumentException(
                     "KeepRealRepositories applies to production-registration hosts only.",
+                    nameof(configure)
+                );
+            }
+            if (options.MapHealthChecks)
+            {
+                throw new ArgumentException(
+                    "MapHealthChecks applies to production-registration hosts only; a composed "
+                        + "host registers no IDbAdapterConnector for the readiness check.",
                     nameof(configure)
                 );
             }
@@ -728,6 +749,31 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     }
                 }
             }
+            return await client.SendAsync(request);
+        }
+
+        /// <summary>
+        /// Sends a body in which the boundary of its Content-Type,
+        /// <c>multipart/form-data; boundary=x</c>, never occurs, so every read of the request
+        /// form fails on it. MVC binding answers such a failure with a 400 problem saying it
+        /// failed to read the request form; any other answer from past the gate shows that the
+        /// request was bound without reading the form.
+        /// </summary>
+        public static async Task<HttpResponseMessage> SendMalformedMultipartAsync(
+            HttpClient client,
+            HttpMethod method,
+            string path
+        )
+        {
+            ArgumentNullException.ThrowIfNull(client);
+            ArgumentNullException.ThrowIfNull(method);
+            ArgumentNullException.ThrowIfNull(path);
+            StringContent content = new("this is not a multipart body");
+            content.Headers.ContentType = MediaTypeHeaderValue.Parse(
+                "multipart/form-data; boundary=x"
+            );
+            // The request disposes its content.
+            using HttpRequestMessage request = new(method, path) { Content = content };
             return await client.SendAsync(request);
         }
 
@@ -1190,9 +1236,14 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 app.UseMiddleware<HighCpuUsageMiddleware>();
                 app.UseMiddleware<CreditCardValidationMiddleware>();
             }
-            // No health checks, and in composed mode no middleware but a Development host's
-            // developer page: the tests reach the controllers only.
+            // In composed mode no middleware but a Development host's developer page. The tests
+            // reach the controllers, and with MapHealthChecks the health endpoints too, mapped
+            // after them as Program.cs maps them.
             app.MapControllers();
+            if (options.MapHealthChecks)
+            {
+                app.MapBrokerServiceHealthChecks();
+            }
             app.Urls.Add(LoopbackUrl);
             return app;
         }
@@ -1259,15 +1310,19 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             );
         }
 
-        // Program.cs's registrations without CORS, health checks and console logger, so the
-        // shipped composition root, both hosted services and the middleware BuildApp adds run as
-        // they do in production.
+        // Program.cs's registrations without CORS and console logger, and without health checks
+        // unless MapHealthChecks is set, so the shipped composition root, both hosted services
+        // and the middleware BuildApp adds run as they do in production.
         private void AddProductionServices(
             IServiceCollection services,
             BrokerTestHostOptions options
         )
         {
             services.AddSingleton<IDbAdapterConnector, DbAdapterConnector>();
+            if (options.MapHealthChecks)
+            {
+                services.AddBrokerServiceHealthChecks();
+            }
             services.AddMemoryCache();
             services.AddBrokerServiceDependencyGroup();
             services.AddTransient<HighCpuUsageMiddleware>();

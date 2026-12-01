@@ -505,6 +505,41 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Equal(0, host.Flag.CallCount);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task GetInsights_MalformedMultipartBody_ShouldAnswerWithoutReadingForm(
+            bool flagEnabled
+        )
+        {
+            // Arrange: a known account holding 10 units priced at a close of 110.
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            host.Flag.SetEnabled(flagEnabled);
+            SeededAccount account = SeedAccount(host, (AlphaName, 10m));
+            host.Prices.AddPrice(new Price(account.InstrumentIds[0], Time, 100m, 112m, 99m, 110m));
+
+            // Act
+            using HttpResponseMessage response = await BrokerTestHost.SendMalformedMultipartAsync(
+                host.Client,
+                HttpMethod.Get,
+                $"{InsightsPath}{account.AccountId}"
+            );
+
+            // Assert: off, the gate answers before binding. On, the route is bound without
+            // reading the form, a read that would have answered the 400 problem of an unreadable
+            // form, and the insights are computed.
+            if (flagEnabled)
+            {
+                JsonElement body = await ReadOkJsonAsync(response);
+                Assert.Equal(1100m, body.GetProperty("totalValue").GetDecimal());
+                Assert.Equal(1, body.GetProperty("allocations").GetArrayLength());
+            }
+            else
+            {
+                await BrokerTestHost.AssertFeatureDisabledAsync(response);
+            }
+        }
+
         [Fact]
         public async Task GetPortfolioHistory_FlagDisabled_ShouldReturn200()
         {

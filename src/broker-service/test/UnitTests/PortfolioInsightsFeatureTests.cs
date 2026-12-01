@@ -15,6 +15,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Abstractions;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Routing.Matching;
 using Microsoft.AspNetCore.Routing.Patterns;
@@ -677,6 +678,51 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             // Assert
             Assert.Null(run.Result);
+        }
+
+        [Fact]
+        public async Task OnResourceExecution_FeatureEnabled_ShouldWithholdFormValueProviders()
+        {
+            // Arrange
+            // Each value provider factory MVC ships, those that read the request form among
+            // those that do not.
+            IValueProviderFactory form = new FormValueProviderFactory();
+            IValueProviderFactory route = new RouteValueProviderFactory();
+            IValueProviderFactory query = new QueryStringValueProviderFactory();
+            IValueProviderFactory jQueryForm = new JQueryFormValueProviderFactory();
+            IValueProviderFactory jQueryQuery = new JQueryQueryStringValueProviderFactory();
+            IValueProviderFactory formFile = new FormFileValueProviderFactory();
+            ResourceExecutingContext context = new(
+                new ActionContext(
+                    new DefaultHttpContext(),
+                    new RouteData(),
+                    new ActionDescriptor()
+                ),
+                [],
+                [form, route, query, jQueryForm, jQueryQuery, formFile]
+            );
+            PortfolioInsightsFeatureGate gate = new(new FixedFeature(true));
+            List<IValueProviderFactory[]> factoriesAtNext = [];
+
+            // Act
+            await gate.OnResourceExecutionAsync(
+                context,
+                () =>
+                {
+                    factoriesAtNext.Add([.. context.ValueProviderFactories]);
+                    return Task.FromResult(new ResourceExecutedContext(context, context.Filters));
+                }
+            );
+
+            // Assert
+            // Model binding, which next runs, builds its value providers from the route, query
+            // and jQuery query factories alone, in their order.
+            Assert.Equal<object>(
+                [route, query, jQueryQuery],
+                Assert.Single(factoriesAtNext),
+                ReferenceEqualityComparer.Instance
+            );
+            Assert.Null(context.Result);
         }
 
         [Fact]

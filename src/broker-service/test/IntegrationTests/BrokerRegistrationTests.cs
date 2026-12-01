@@ -1,3 +1,5 @@
+using System.Net;
+using EasyTrade.BrokerService.Connectors;
 using EasyTrade.BrokerService.Entities.Alerts.Controllers;
 using EasyTrade.BrokerService.Entities.Alerts.Repository;
 using EasyTrade.BrokerService.Entities.Alerts.Scheduler;
@@ -13,6 +15,7 @@ using EasyTrade.BrokerService.Helpers.Metrics;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature;
 using EasyTrade.BrokerService.ProblemPatterns.OpenFeature.Providers;
 using EasyTrade.BrokerService.Test.Fakes;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -26,13 +29,14 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// <summary>
     /// The shipped composition root, <c>AddBrokerServiceDependencyGroup()</c>, as the broker
     /// process builds it: what it registers for Portfolio Insights, the lifetimes it gives them,
-    /// that the existing registrations stay in place, and that the host starts and skips its
-    /// startup evaluation cycle while the flag service refuses connections. Over a plain service
-    /// collection, it also keeps a clock registered before it, and the feature reads the flag
-    /// through whichever FeatureProvider is registered. It also holds the test host's own
-    /// guarantees: disposal restores the process-wide OpenFeature providers that its production
-    /// start found, and its start, its cycles and a failed start's release are bounded by their
-    /// deadlines.
+    /// that the existing registrations stay in place, that the host starts and skips its startup
+    /// evaluation cycle while the flag service refuses connections, and that the health endpoints
+    /// Program.cs maps after the controllers answer while the alert routes keep their answers.
+    /// Over a plain service collection, it also keeps a clock registered before it, and the
+    /// feature reads the flag through whichever FeatureProvider is registered. It also holds the
+    /// test host's own guarantees: disposal restores the process-wide OpenFeature providers that
+    /// its production start found, and its start, its cycles and a failed start's release are
+    /// bounded by their deadlines.
     /// </summary>
     [Collection(BrokerHostCollection.Name)]
     public class BrokerRegistrationTests
@@ -143,8 +147,19 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Contains(hostedServices, service => service is LongTradeSchedulerService);
             Assert.Contains(hostedServices, service => service is AlertEvaluationSchedulerService);
 
-            // Routing holds the notifications-literal policy once, beside the framework's own.
-            Assert.Single(matcherPolicies.OfType<AlertController.NotificationsMatcherPolicy>());
+            // Routing holds the notifications-literal policy once, beside the framework's own, as
+            // one shared instance.
+            AlertController.NotificationsMatcherPolicy notificationsPolicy = Assert.Single(
+                matcherPolicies.OfType<AlertController.NotificationsMatcherPolicy>()
+            );
+            Assert.Same(
+                notificationsPolicy,
+                Assert.Single(
+                    otherServices
+                        .GetServices<MatcherPolicy>()
+                        .OfType<AlertController.NotificationsMatcherPolicy>()
+                )
+            );
 
             // The OpenFeature provider is the one PluginProvider singleton.
             Assert.IsType<PluginProvider>(featureProvider);
@@ -195,6 +210,58 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 host.Logs.WithMessageStartingWith(BrokerTestHost.AlertCycleFinishedPrefix)
             );
             Assert.Null(stopFailure);
+        }
+
+        [Fact]
+        public async Task HealthEndpoints_BesideControllers_ShouldAnswerAndKeepAlertRouting()
+        {
+            // Arrange
+            // The health endpoints are mapped after the controllers, as Program.cs maps them, so
+            // routing builds its nodes over MVC and non-MVC endpoints together. The flag is off,
+            // so the startup cycle takes its skip path and the gate answers a routed request.
+            await using StubHttpServer stub = await StubHttpServer.StartAsync();
+            stub.SetFlagEnabled(false);
+            await using BrokerTestHost host = await BrokerTestHost.StartProductionAsync(
+                stub,
+                options => options.MapHealthChecks = true
+            );
+            // Disposed first: the readiness check starts connecting it to the placeholder
+            // db-adapter address, where nothing listens, and only disposal ends those attempts.
+            using GrpcChannel dbAdapterChannel = host
+                .Services.GetRequiredService<IDbAdapterConnector>()
+                .GetChannel();
+            await host.WaitForStartupLinesAsync(StartupWait);
+            stub.ClearRecordings();
+
+            // Act
+            using HttpResponseMessage liveness = await host.Client.GetAsync("livez");
+            using HttpResponseMessage readiness = await host.Client.GetAsync("readyz");
+            using HttpResponseMessage patched = await BrokerTestHost.SendJsonAsync(
+                host.Client,
+                HttpMethod.Patch,
+                "v1/alerts/notifications",
+                """{"enabled":true}"""
+            );
+            int flagReadsBeforeGet = stub.Count(StubHttpServer.FlagPath);
+            using HttpResponseMessage notifications = await host.Client.GetAsync(
+                $"v1/alerts/notifications?accountId={Guid.NewGuid()}"
+            );
+
+            // Assert
+            // Liveness runs no check. Readiness runs the db-adapter check, whose channel is not
+            // ready, so it answers with the Unhealthy status instead of failing.
+            await AssertHealthAnswerAsync(liveness, HttpStatusCode.OK, "OK");
+            await AssertHealthAnswerAsync(
+                readiness,
+                HttpStatusCode.ServiceUnavailable,
+                "Service Unavailable"
+            );
+            // The notifications literal still sends PATCH to routing's 404 without an Allow
+            // header, so the gate reads no flag, and GET to the action, whose gate answers.
+            Assert.Equal(HttpStatusCode.NotFound, patched.StatusCode);
+            Assert.Empty(patched.Content.Headers.Allow);
+            Assert.Equal(0, flagReadsBeforeGet);
+            await BrokerTestHost.AssertFeatureDisabledAsync(notifications);
         }
 
         [Theory]
@@ -626,6 +693,18 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.NotSame(first, second);
         }
 
+        // A health endpoint's answer: the status, a text/plain body and its exact text.
+        private static async Task AssertHealthAnswerAsync(
+            HttpResponseMessage response,
+            HttpStatusCode expectedStatus,
+            string expectedBody
+        )
+        {
+            string body = await response.Content.ReadAsStringAsync();
+            Assert.Equal((expectedStatus, expectedBody), (response.StatusCode, body));
+            Assert.Equal("text/plain", response.Content.Headers.ContentType?.MediaType);
+        }
+
         private static StubRecordedRequest[] FlagReads(StubHttpServer stub)
         {
             return stub
@@ -790,7 +869,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             return cycle;
         }
 
-        // Starts a composed host whose start held holds, under ShortDeadline on clock.
+        // Starts a composed host in which the supplied held service, registered as a hosted
+        // service, holds the start; the start's deadline is ShortDeadline on the supplied clock.
         private static Task<BrokerTestHost> StartHeldHostAsync(
             HeldStartService held,
             ManualTimeProvider clock

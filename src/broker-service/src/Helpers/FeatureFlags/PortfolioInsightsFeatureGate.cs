@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Cors.Infrastructure;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Routing.Matching;
 
 namespace EasyTrade.BrokerService.Helpers.FeatureFlags
@@ -20,16 +21,21 @@ namespace EasyTrade.BrokerService.Helpers.FeatureFlags
     /// Answers 403 <c>{"error":"feature_disabled"}</c> while the portfolio-insights-enabled flag
     /// is off or unreadable. It is a resource filter so it runs before model binding and the
     /// automatic 400 validation of <c>[ApiController]</c>: a disabled feature reveals no
-    /// validation detail and reaches no data access. Attach it with <c>[ServiceFilter]</c> only
-    /// to the Portfolio Insights endpoints, never globally.
+    /// validation detail and reaches no data access. An enabled request continues without the
+    /// form, jQuery form and form-file value providers, so it never reads a form or multipart
+    /// body. Attach it with <c>[ServiceFilter]</c> only to the Portfolio Insights endpoints,
+    /// never globally.
     /// </summary>
     /// <remarks>
     /// Where <see cref="PortfolioInsightsFeatureMatcherPolicy"/> is registered, it has already
     /// read the flag while routing the request and stored the decision, and the gate applies
     /// that decision instead of reading the flag a second time. For a disabled decision the
-    /// policy has short-circuited the endpoint, so MVC runs this filter as soon as routing has
-    /// matched it, before every later middleware, and the 403 is still written here. Without a
-    /// stored decision the gate reads the flag itself.
+    /// policy short-circuits each gated endpoint that routing can short-circuit, so MVC runs
+    /// this filter as soon as routing has matched it, before every later middleware. A gated
+    /// endpoint with authorization or CORS metadata, or antiforgery metadata that requires
+    /// validation, stays in the pipeline instead. The later middleware may answer such a
+    /// request itself; if it passes the request on to MVC, this filter writes the 403 from the
+    /// stored decision. Without a stored decision the gate reads the flag itself.
     /// </remarks>
     public class PortfolioInsightsFeatureGate(IPortfolioInsightsFeature feature)
         : IAsyncResourceFilter
@@ -56,7 +62,33 @@ namespace EasyTrade.BrokerService.Helpers.FeatureFlags
                 return;
             }
 
+            WithholdFormValueProviders(context.ValueProviderFactories);
             await next();
+        }
+
+        /// <summary>
+        /// Removes every factory that reads the request form from the value provider factories
+        /// of this request: the form, jQuery form and form-file factories. MVC builds a value
+        /// provider from each factory in the list before it binds any parameter, and those three
+        /// read a form or multipart body whenever the request declares one, whatever the action
+        /// binds. The Portfolio Insights endpoints bind only a JSON body, route values and the
+        /// query, so no binding changes and a form or multipart body is never read. The list is
+        /// the copy MVC makes for each request, so every other action keeps all its factories.
+        /// </summary>
+        private static void WithholdFormValueProviders(IList<IValueProviderFactory> factories)
+        {
+            for (int i = factories.Count - 1; i >= 0; i--)
+            {
+                if (
+                    factories[i]
+                    is FormValueProviderFactory
+                        or JQueryFormValueProviderFactory
+                        or FormFileValueProviderFactory
+                )
+                {
+                    factories.RemoveAt(i);
+                }
+            }
         }
 
         /// <summary>
@@ -94,9 +126,12 @@ namespace EasyTrade.BrokerService.Helpers.FeatureFlags
     /// order, name and metadata, plus the short-circuit marker of <c>ShortCircuit()</c>. Routing
     /// then runs MVC as soon as it has matched the endpoint, skipping every later middleware, and
     /// MVC runs the gate, which answers 403 from the stored decision before model binding.
-    /// Routing refuses to short-circuit an endpoint with authorization, CORS or antiforgery
-    /// metadata, so such a gated endpoint stays in place: it reaches the gate after the later
-    /// middleware, and still answers 403.
+    /// A gated endpoint whose metadata carries an <see cref="IAuthorizeData"/>, an
+    /// <see cref="ICorsMetadata"/>, or an <see cref="IAntiforgeryMetadata"/> with
+    /// <see cref="IAntiforgeryMetadata.RequiresValidation"/> true stays in place instead, so the
+    /// request still passes through the later middleware that enforces that metadata. That
+    /// middleware may answer the request itself; if it passes the request on to MVC, the gate
+    /// answers 403 from the stored decision.
     /// </remarks>
     public sealed class PortfolioInsightsFeatureMatcherPolicy(IPortfolioInsightsFeature feature)
         : MatcherPolicy,
@@ -159,9 +194,19 @@ namespace EasyTrade.BrokerService.Helpers.FeatureFlags
         }
 
         /// <summary>
-        /// The decision this policy stored for <paramref name="httpContext"/>; false when the
-        /// policy did not read the flag for the request.
+        /// Reads the decision <see cref="PortfolioInsightsFeatureMatcherPolicy"/> stored while
+        /// routing the request.
         /// </summary>
+        /// <param name="httpContext">The request.</param>
+        /// <param name="enabled">
+        /// Receives the stored decision: true when the feature is enabled, false when it is
+        /// disabled; false when no decision is stored.
+        /// </param>
+        /// <returns>
+        /// True when the policy stored a decision for the request, whatever its value; false when
+        /// it did not read the flag for the request, in which case <paramref name="enabled"/> is
+        /// false too.
+        /// </returns>
         internal static bool TryGetDecision(HttpContext httpContext, out bool enabled)
         {
             if (
