@@ -17,13 +17,28 @@ func initTestPortfolioInsightsFlag(t *testing.T) *Flag {
 }
 
 func TestInitFlags_portfolioInsights_defaultDisabled(t *testing.T) {
-	t.Setenv("ENABLE_PORTFOLIO_INSIGHTS", "")
-	f := initTestPortfolioInsightsFlag(t)
-	if f.Enabled {
-		t.Errorf("expected enabled false, got %v", f.Enabled)
-	}
-	if f.EnabledAt != nil {
-		t.Errorf("expected enabledAt nil, got %v", f.EnabledAt)
+	// strconv.ParseBool rejects the unparsable values, so getEnvBool keeps the
+	// false default for them: the flag fails closed.
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "empty", value: ""},
+		{name: "explicitFalse", value: "false"},
+		{name: "unparsableYes", value: "yes"},
+		{name: "unparsableEnabled", value: "enabled"},
+		{name: "unparsablePaddedTrue", value: " true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ENABLE_PORTFOLIO_INSIGHTS", tc.value)
+			f := initTestPortfolioInsightsFlag(t)
+			if f.Enabled {
+				t.Errorf("ENABLE_PORTFOLIO_INSIGHTS=%q: expected enabled false, got %v", tc.value, f.Enabled)
+			}
+			if f.EnabledAt != nil {
+				t.Errorf("ENABLE_PORTFOLIO_INSIGHTS=%q: expected enabledAt nil, got %v", tc.value, f.EnabledAt)
+			}
+		})
 	}
 }
 

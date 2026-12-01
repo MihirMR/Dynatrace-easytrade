@@ -167,22 +167,64 @@ func TestGetByID_hyphenatedID_200(t *testing.T) {
 	}
 }
 
-func TestUpdate_hyphenatedID_200(t *testing.T) {
-	r := newTestRouter(NewService(hyphenatedIDTestFlags()))
+// hyphenatedIDToggleRequest serves one request for portfolio-insights-enabled
+// on r and returns the decoded flag. A JSON body is sent when body is not
+// empty. It stops the test on a non-200 status, an undecodable body or another
+// flag id, because every later step of the toggle sequence builds on this one.
+func hyphenatedIDToggleRequest(t *testing.T, r *gin.Engine, step, method, body string) Flag {
+	t.Helper()
+	req, err := http.NewRequest(method, "/v1/flags/portfolio-insights-enabled", bytes.NewBufferString(body))
+	if err != nil {
+		t.Fatalf("%s: building the request: %v", step, err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	w := httptest.NewRecorder()
-	body := bytes.NewBufferString(`{"enabled": true}`)
-	req, _ := http.NewRequest(http.MethodPut, "/v1/flags/portfolio-insights-enabled", body)
-	req.Header.Set("Content-Type", "application/json")
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {
-		t.Errorf("expected 200, got %d", w.Code)
+		t.Fatalf("%s: expected 200, got %d (body %q)", step, w.Code, w.Body.String())
 	}
 	var f Flag
 	if err := json.Unmarshal(w.Body.Bytes(), &f); err != nil {
-		t.Fatalf("failed to unmarshal: %v", err)
+		t.Fatalf("%s: failed to unmarshal %q: %v", step, w.Body.String(), err)
 	}
-	if f.Enabled != true {
-		t.Error("expected enabled to be true")
+	if f.ID != "portfolio-insights-enabled" {
+		t.Fatalf("%s: expected id portfolio-insights-enabled, got %q", step, f.ID)
+	}
+	return f
+}
+
+func TestUpdate_hyphenatedID_200(t *testing.T) {
+	// The shipped startup settings, whatever the host sets: the flag starts
+	// disabled and is modifiable.
+	t.Setenv("ENABLE_PORTFOLIO_INSIGHTS", "")
+	t.Setenv("ENABLE_MODIFY", "")
+	r := newTestRouter(NewService(InitFlags()))
+
+	initial := hyphenatedIDToggleRequest(t, r, "step 1 GET at startup", http.MethodGet, "")
+	if initial.Enabled || initial.EnabledAt != nil {
+		t.Fatalf("step 1 GET at startup: expected enabled false and no enabledAt, got enabled %t, enabledAt %v", initial.Enabled, initial.EnabledAt)
+	}
+
+	enabled := hyphenatedIDToggleRequest(t, r, "step 2 PUT true", http.MethodPut, `{"enabled": true}`)
+	if !enabled.Enabled {
+		t.Error("step 2 PUT true: expected enabled true in the response")
+	}
+
+	afterEnable := hyphenatedIDToggleRequest(t, r, "step 3 GET after PUT true", http.MethodGet, "")
+	if !afterEnable.Enabled || afterEnable.EnabledAt == nil {
+		t.Errorf("step 3 GET after PUT true: expected enabled true and an enabledAt, got enabled %t, enabledAt %v", afterEnable.Enabled, afterEnable.EnabledAt)
+	}
+
+	disabled := hyphenatedIDToggleRequest(t, r, "step 4 PUT false", http.MethodPut, `{"enabled": false}`)
+	if disabled.Enabled {
+		t.Error("step 4 PUT false: expected enabled false in the response")
+	}
+
+	afterDisable := hyphenatedIDToggleRequest(t, r, "step 5 GET after PUT false", http.MethodGet, "")
+	if afterDisable.Enabled || afterDisable.EnabledAt != nil {
+		t.Errorf("step 5 GET after PUT false: expected enabled false and no enabledAt, got enabled %t, enabledAt %v", afterDisable.Enabled, afterDisable.EnabledAt)
 	}
 }
 
