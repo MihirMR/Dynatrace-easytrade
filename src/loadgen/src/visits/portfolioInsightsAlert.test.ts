@@ -421,7 +421,10 @@ test("run_flagOn_runsLoginLifecycleLogoutInOrder", async () => {
 
     await visit.run(page, logger)
 
-    // Lookups are left out, the handle each bounded action acquires included.
+    // The steps leave out presence checks, delays, and handle and property
+    // lookups, among them the getHandle each bounded action acquires its
+    // element with, and keep the user-visible actions and the session end in
+    // order.
     const steps = page.calls.filter(
         (call) =>
             !call.startsWith("isSelectorPresent") &&

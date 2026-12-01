@@ -58,13 +58,19 @@ export function withVisitLogger<T>(
     return visitLogger.run(logger, action)
 }
 
-// The flag read logs classified values only: the status, a fixed reason, and
-// the error's name and its cause's code, each only when it is one of the fixed
-// values below, all in the message text, the one part the visit log format
-// prints. The body, the parsed value, parser messages, error objects and any
-// other name or code never reach the logger, because they can carry upstream
-// bytes or the configured url (CWE-532). That is why this read logs the
-// error's classified identity instead of the full error object that
+// The flag read logs classified values only. Its message text, the one part
+// the visit log format prints, carries the status, a fixed reason, and the
+// error's name and its cause's code, each only when it is one of the fixed
+// values below. A failed read, and a failed body cancel, also carry the error
+// whole, as the plain copy loggedError makes: its name, message and code and
+// each cause's, every one kept only when it is on a fixed list, so the copy
+// carries fixed values only. Their entry carries the copy in its `error`
+// field, and their message ends with ` details ` and the copy's JSON, so the
+// printed line shows it too; holding fixed values only, the copy is safe to
+// print. The body, the parsed value, parser messages, the error object itself
+// and any other name, message or code never reach the logger, because they
+// can carry upstream bytes or the configured url (CWE-532). That is why these
+// lines log that copy instead of the error object that
 // .claude/rules/typescript.md asks for.
 
 /** Why a 200 body is not this flag's answer, named without its content. */
@@ -83,8 +89,9 @@ type FlagDefect =
 const MAX_FLAG_BODY_BYTES = 16 * 1024
 
 /**
- * The error names a line may carry: the built-in errors, the DOMException
- * names of an abort or a timeout, and the errors of undici, Node's fetch.
+ * The error names a line, or a logged error copy, may carry: the built-in
+ * errors, the DOMException names of an abort or a timeout, and the errors of
+ * undici, Node's fetch.
  */
 const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set([
     "AbortError",
@@ -105,7 +112,10 @@ const KNOWN_ERROR_NAMES: ReadonlySet<string> = new Set([
     "InformationalError",
 ])
 
-/** The cause codes a line may carry: network system codes and undici's. */
+/**
+ * The cause codes a line, and the codes a logged error copy, may carry:
+ * network system codes and undici's.
+ */
 const KNOWN_CAUSE_CODES: ReadonlySet<string> = new Set([
     "ECONNREFUSED",
     "ECONNRESET",
@@ -125,6 +135,57 @@ const KNOWN_CAUSE_CODES: ReadonlySet<string> = new Set([
     "UND_ERR_DESTROYED",
     "UND_ERR_ABORTED",
 ])
+
+/**
+ * The error messages a logged error copy may keep as they are: those of
+ * Node's fetch and undici, and of an abort or a timeout. None of them quotes
+ * an address, a url or a body.
+ */
+const KNOWN_ERROR_MESSAGES: ReadonlySet<string> = new Set([
+    "fetch failed",
+    "terminated",
+    "other side closed",
+    "socket hang up",
+    "This operation was aborted",
+    "The operation was aborted",
+    "The operation was aborted due to timeout",
+    "Connect Timeout Error",
+    "Headers Timeout Error",
+    "Body Timeout Error",
+    "Request aborted",
+    "The client is destroyed",
+    "The client is closed",
+])
+
+/**
+ * The system calls of a Node system error whose message a logged error copy
+ * shortens to the call and its code, such as `connect ECONNREFUSED` of
+ * `connect ECONNREFUSED 127.0.0.1:9`: the address after them names the
+ * configured host, so it is left out.
+ */
+const KNOWN_SYSCALLS: ReadonlySet<string> = new Set([
+    "connect",
+    "getaddrinfo",
+    "read",
+    "write",
+])
+
+/** What a logged error copy carries in place of any other message. */
+const REDACTED_MESSAGE = "[redacted]"
+
+/**
+ * How many causes deep a logged error copy follows the error's cause chain,
+ * so a cyclic chain ends.
+ */
+const MAX_LOGGED_CAUSES = 3
+
+/** The plain copy of an error that loggedError makes, safe to log whole. */
+type LoggedError = {
+    name: string
+    message?: string
+    code?: string
+    cause?: LoggedError
+}
 
 /**
  * The `enabled` state a 200 body carries, or the class of its first defect.
@@ -202,13 +263,78 @@ function unreadableReason(error: unknown, timedOut: boolean): string {
 }
 
 /**
+ * A plain copy of error that is safe to log whole: its name as errorName
+ * reads it; its message as loggedMessage keeps it, left out when it has no
+ * message text; its code when it is one of KNOWN_CAUSE_CODES, otherwise left
+ * out; and the same copy of its cause, followed at most causesLeft causes
+ * deep. A property whose read throws is read as absent, so the copy never
+ * throws out of the catch block that logs it.
+ *
+ * @param error the caught value, an error object or anything else thrown
+ * @param causesLeft how many causes deep the copy still follows
+ */
+function loggedError(
+    error: unknown,
+    causesLeft = MAX_LOGGED_CAUSES
+): LoggedError {
+    const copy: LoggedError = { name: errorName(error) }
+    const code = knownValue(readProperty(error, "code"), KNOWN_CAUSE_CODES)
+    const message = loggedMessage(error, code)
+    if (message !== undefined) {
+        copy.message = message
+    }
+    if (code !== undefined) {
+        copy.code = code
+    }
+    const cause = readProperty(error, "cause")
+    if (cause !== undefined && causesLeft > 0) {
+        copy.cause = loggedError(cause, causesLeft - 1)
+    }
+    return copy
+}
+
+/**
+ * The message of error as its logged copy carries it: unchanged when it is
+ * one of KNOWN_ERROR_MESSAGES; only `<syscall> <code>` when it starts with
+ * them, for a Node system error whose syscall is one of KNOWN_SYSCALLS and
+ * whose code is known; `[redacted]` for any other text; undefined when error
+ * has no message text.
+ *
+ * @param error the error whose message is copied
+ * @param code the error's code, when it is one of KNOWN_CAUSE_CODES
+ */
+function loggedMessage(
+    error: unknown,
+    code: string | undefined
+): string | undefined {
+    const message = readProperty(error, "message")
+    if (typeof message !== "string") {
+        return undefined
+    }
+    if (KNOWN_ERROR_MESSAGES.has(message)) {
+        return message
+    }
+    const syscall = knownValue(readProperty(error, "syscall"), KNOWN_SYSCALLS)
+    if (syscall !== undefined && code !== undefined) {
+        const callAndCode = `${syscall} ${code}`
+        if (message === callAndCode || message.startsWith(`${callAndCode} `)) {
+            return callAndCode
+        }
+    }
+    return REDACTED_MESSAGE
+}
+
+/**
  * Cancels a response body that a status-only outcome leaves unread, so its
  * connection is released instead of staying busy until the server finishes
  * sending. Callers run it while their request deadline is still armed: the
  * cancel starts at once, and is waited for only until signal, that deadline,
  * aborts, so a cancel that never settles cannot hold the caller past it. A
  * failed cancel does not change the outcome the status decided; it is logged
- * at debug by the error's name, also when it fails after the wait has ended.
+ * at debug by the error's name, followed by ` details ` and the JSON of the
+ * error's loggedError copy, which the entry also carries as its `error`
+ * field, also when it fails after the wait has ended. The copy holds fixed
+ * values only, so printing it is safe.
  *
  * @param response the response whose body is not read
  * @param signal the abort signal of the request's deadline
@@ -230,7 +356,10 @@ async function releaseBody(
 /**
  * Waits for a body cancel that has already started, but only until signal
  * aborts, as releaseBody describes; a failed cancel is logged at debug by the
- * error's name, also when it fails after the wait has ended.
+ * error's name, followed by ` details ` and the JSON of the error's
+ * loggedError copy, which the entry also carries as its `error` field, also
+ * when it fails after the wait has ended. The copy holds fixed values only,
+ * so printing it is safe.
  *
  * @param cancel the started cancel
  * @param signal the abort signal of the request's deadline
@@ -246,8 +375,10 @@ async function awaitCancel(
     // Handled from the start, so a cancel that fails once the wait has ended
     // is still logged instead of left an unhandled rejection.
     const cancelled = cancel.catch((error: unknown) => {
+        const copy = loggedError(error)
         logger.debug(
-            `${subject} response body not cancelled: error [${errorName(error)}]`
+            `${subject} response body not cancelled: error [${errorName(error)}] details ${JSON.stringify(copy)}`,
+            { error: copy }
         )
     })
     await untilSettledOrAborted(cancelled, signal)
@@ -335,9 +466,14 @@ async function untilSettledOrAborted(
  * The feature defines an unreachable flag service as disabled, so every other
  * outcome, the deadline abort included, is logged with its reason and read as
  * false instead of propagated: the documented exception for flag reads to
- * .claude/rules/typescript.md. The created-id read retries and the cleanup
- * outcomes of createAndDeleteOwnedAlert are separately specified outcomes of
- * the alert lifecycle, not part of this exception.
+ * .claude/rules/typescript.md. A read that fails, by its deadline or its
+ * transport, is logged with the error whole, as its loggedError copy: in the
+ * entry's `error` field, and as JSON after ` details ` at the end of the
+ * message, so the visit console format, which prints the message only, shows
+ * it too. The copy holds fixed values only, so printing it is safe. The
+ * created-id read retries and the cleanup outcomes of
+ * createAndDeleteOwnedAlert are separately specified outcomes of the alert
+ * lifecycle, not part of this exception.
  *
  * The lines go to the logger of the withVisitLogger scope the read is started
  * in, so they carry that visit's tags; outside any scope they go to a
@@ -397,8 +533,10 @@ export async function isPortfolioInsightsEnabled(
         }
         return state
     } catch (error) {
+        const copy = loggedError(error)
         logger.warn(
-            `Flag [portfolio-insights-enabled] unreadable, treating as disabled: ${unreadableReason(error, controller.signal.aborted)}`
+            `Flag [portfolio-insights-enabled] unreadable, treating as disabled: ${unreadableReason(error, controller.signal.aborted)} details ${JSON.stringify(copy)}`,
+            { error: copy }
         )
         return false
     } finally {

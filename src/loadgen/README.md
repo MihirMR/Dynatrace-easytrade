@@ -27,7 +27,9 @@ Before that skip line a read that does not count logs why, at warn:
 - `Flag [portfolio-insights-enabled] unreadable, treating as disabled: reason [transport] error [<name>] cause [<code>]` for a connection or body-read failure, where `<name>` is the error's name when it is on a fixed list of built-in and undici error names, such as `TypeError` or `AbortError`, and `unknown` otherwise, and `cause` appears only for a code on a fixed list of network codes, such as `ECONNREFUSED` or `UND_ERR_SOCKET`.
 
 A 200 with `enabled: false` logs `Flag [portfolio-insights-enabled] is disabled` at debug.
-These lines never carry the response body, a parser message, the error text or any name or code off those lists.
+These lines never carry the response body, a parser message, or any error message, name or code off fixed lists.
+The printed unreadable warning, and the debug line `... response body not cancelled: error [<name>]` of a body cancel that fails, end with `details <json>`: the JSON of a copy of the error, which their entry also carries in its `error` field.
+The copy holds the error's name, message and code and each cause's, each kept only from fixed lists, a name off them replaced by `unknown`, a message by `[redacted]`, a system error's message shortened to its call and code (such as `connect ECONNREFUSED`), and a code off them left out, so it is safe to print; a refused connection, for example, ends its line with `details {"name":"TypeError","message":"fetch failed","cause":{"name":"Error","message":"connect ECONNREFUSED","code":"ECONNREFUSED"}}`.
 
 With the flag on, the visit logs in.
 The username is part of its normal info lines: `Setting up page for user [<username>|<ip4>]`, `Logging in as user [<username>]` and `Logging out user [<username>]`.

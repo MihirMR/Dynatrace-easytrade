@@ -42,37 +42,61 @@ One affected row means the alert triggered (`triggered = true`). Zero rows is no
 error: another evaluator won, or the alert was disabled, deleted or re-armed meanwhile.
 Re-arming (`PATCH {"enabled": true}` → `UpdateAlertEnabled`) clears `TriggeredAt`,
 `TriggerValue` and `Acknowledged` and increments `ArmingRevision` in one statement, so an
-evaluator still holding the old revision cannot trigger. Each arming therefore yields
-exactly one notification, even with concurrent evaluators: under READ COMMITTED, a second
-statement waits for the first's row lock, re-checks the predicate and affects zero rows,
-on PostgreSQL and on SQL Server.
+evaluator still holding the old revision cannot trigger. A successful trigger records
+exactly one notification, and each arming therefore produces at most one, even with
+concurrent evaluators: under READ COMMITTED, a second statement waits for the first's
+row lock, re-checks the predicate and affects zero rows, on PostgreSQL and on SQL Server.
+An arming whose threshold is never crossed produces none: the broker calls `TriggerAlert`
+only for a crossed alert.
 
 ### Recreating the database for alerts
 
-A fresh database gets the `Alerts` table from its init scripts; an existing database does
-not, and needs one of the procedures below.
+A fresh database gets the `Alerts` table from its init scripts. No init script upgrades an
+existing database safely, so it needs one of the procedures below.
 
 - **Fresh databases:** PostgreSQL runs `src/db/postgres/sql-scripts/13-alerts.sql`, which
   sorts after `12-creditcards.sql`. MSSQL's `run-initialization.sh` runs
   `src/db/mssql/sql-scripts/sql-alerts.sql` last, after `sql-creditcards.sql`.
 - **Existing databases:** PostgreSQL runs `/docker-entrypoint-initdb.d` only when its
-  data directory is empty. MSSQL reruns its whole script list on every start without
-  stopping on errors: the fixed-key account inserts then fail as key violations, and the
-  holdings seed inserts duplicate rows. Restarting a persistent MSSQL database is
-  therefore **not** a way to get the table.
+  data directory is empty, so it never reruns the scripts against existing data. MSSQL
+  reruns its whole script list on every start without stopping on errors. The guarded
+  `sql-alerts.sql` would create a missing table, but the same run replays the seeds against
+  the surviving data: the fixed-key inserts, such as the owner account, fail as key
+  violations, while the inserts with generated ids add the preset accounts and the seeded
+  holdings again. Restarting a persistent MSSQL database is therefore **not** a safe way to
+  get the table.
 - **Compose:** run `make clean`, which runs `down --volumes` and so removes the
-  database's anonymous volume, then `make start`. **This deletes the stack's data.** Once
-  the PostgreSQL `db` container has been recreated (for example by
-  `make restart services=db`), that volume survives `make clean` as a dangling volume, so
-  record its name first and remove it afterwards (if you did not record it,
-  `docker volume ls -f dangling=true` lists the candidates; see
-  [`src/db/README.md`](../../src/db/README.md#compose)):
+  database's anonymous volume, then `make build services=db && make start`, which starts
+  the stack only once the rebuild has succeeded. **This deletes the stack's data.** The
+  build is required: `make clean` does not reliably remove the custom-tagged
+  `easytrade-db-${DB_TYPE}` image, and `make start` (`up` without `--build`) reuses it, so
+  an image built before `Alerts` existed would leave it out. Once the PostgreSQL `db`
+  container has been recreated (for example by `make restart services=db`), its data
+  volume is mounted by name and survives `make clean` as a dangling volume that nothing
+  ties to this stack. Take its name from the one `db` container before teardown and
+  remove only that volume, and only if Docker labelled it `com.docker.volume.anonymous` as
+  the image's own data volume: a named or external volume that an override file mounts
+  there is never removed. If it cannot be attributed, leave volumes alone, as the new
+  database starts on a new volume anyway. On MSSQL `vol` stays empty. See
+  [`src/db/README.md`](https://github.com/Dynatrace/easytrade/blob/main/src/db/README.md#compose):
 
   ```sh
-  vol=$(docker inspect --format '{{range .Mounts}}{{.Name}}{{end}}' \
-    "$(docker compose -f compose.dev.yaml ps -aq db)")
+  cid=$(docker compose -f compose.dev.yaml ps -aq db)
+  vol=
+  if [ "$(echo "$cid" | wc -w)" -eq 1 ]; then
+    vol=$(docker inspect --format \
+      '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/var/lib/postgresql/data")}}{{.Name}}{{end}}{{end}}' \
+      "$cid")
+  fi
+  # Keep vol only if it is the anonymous volume the image created, never a named or external one
+  if [ -n "$vol" ] && [ "$(docker volume ls -q --filter label=com.docker.volume.anonymous \
+      --filter "name=$vol")" != "$vol" ]; then
+    vol=
+  fi
   make clean
-  docker volume rm "$vol"
+  if [ -n "$vol" ]; then docker volume rm "$vol"; fi
+  # Start only after a successful rebuild
+  make build services=db && make start
   ```
 
 - **Helm:** persistence is off by default, so a new database pod starts empty. With
@@ -83,7 +107,7 @@ not, and needs one of the procedures below.
   scripts are guarded (`IF OBJECT_ID(N'dbo.Alerts', N'U') IS NULL` /
   `CREATE TABLE IF NOT EXISTS`), so applying one again is harmless.
 
-See [Portfolio insights (demo feature)](../../README.md#portfolio-insights-demo-feature) for the endpoints, flag, variables and walkthrough.
+See [Portfolio insights (demo feature)](https://github.com/Dynatrace/easytrade/blob/main/README.md#portfolio-insights-demo-feature) for the endpoints, flag, variables and walkthrough.
 
 ## Pluggable backends
 

@@ -19,7 +19,6 @@ import {
     OwnedAlertOutcome,
     PAGE_ACTION_TIMEOUT_MS,
     createAndDeleteOwnedAlert,
-    featureLossPresence,
     gotoPortfolioInsightsPage,
     isPortfolioInsightsEnabled,
     loginWithoutLoggingPassword,
@@ -46,47 +45,89 @@ const SECRET = "leak-probe-5f2c"
 /** Stands in for a credential shaped like an error name or a system code. */
 const SECRET_IDENTIFIER = "LEAK_PROBE_5F2C"
 
-const OPTION_KEY =
-    selectors.portfolioInsightsPage_alertInstrumentOption.toString()
-const SUBMIT_KEY = selectors.portfolioInsightsPage_alertSubmit.toString()
-const THRESHOLD_KEY = selectors.portfolioInsightsPage_alertThreshold.toString()
+/*
+ * The page's DOM contract: the XPath of each element the visit reads or
+ * drives, spelled out apart from the selectors under test. The fake page keys
+ * every element by its XPath (see xpathOf), so a selector bound to another id
+ * or class misses the fake's element.
+ */
+const OPTION_KEY = '//select[@id="alert-instrument"]/option[@value!=""]'
+const TYPE_KEY = '//select[@id="alert-type"]'
+const INSTRUMENT_KEY = '//select[@id="alert-instrument"]'
+const DIRECTION_KEY = '//select[@id="alert-direction"]'
+const THRESHOLD_KEY = '//input[@id="alert-threshold"]'
+const SUBMIT_KEY = '//button[@id="alert-submit"]'
+const ROOT_KEY = '//div[@id="portfolio-insights"]'
 /**
  * The navigation link, whose absence from a shown navigation shows the
  * feature was lost.
  */
-const NAV_KEY = selectors.navigation_portfolioInsightsPage.toString()
+const NAV_KEY = '//a[@id="nav-portfolio-insights"]'
 /** The home link, present while the navigation of a protected page is shown. */
-const HOME_NAV_KEY = selectors.navigation_homePage.toString()
+const HOME_NAV_KEY = '//a[@id="nav-home"]'
 /**
  * The one DOM query of the feature check, answered from the page's home and
- * Portfolio Insights link entries in one state.
+ * Portfolio Insights link entries in one state: the home link, matched only
+ * while no Portfolio Insights link is anywhere in the document.
  */
-const FEATURE_LOSS_KEY = featureLossPresence.toString()
+const FEATURE_LOSS_KEY =
+    '//a[@id="nav-home"][not(//a[@id="nav-portfolio-insights"])]'
 const createdKey = (marker: string): string =>
-    selectors.portfolioInsightsPage_createdAlert(marker).toString()
+    `//output[@id="alert-created-id"][@data-threshold="${marker}"]`
 const deletedKey = (id: string): string =>
-    selectors.portfolioInsightsPage_deletedAlert(id).toString()
-const rowKey = (id: string): string =>
-    selectors.portfolioInsightsPage_alertRow(id).toString()
+    `//output[@id="alert-deleted-id"][@value="${id}"]`
+const rowKey = (id: string): string => `//li[@data-alert-id="${id}"]`
 const rowDeleteKey = (id: string): string =>
-    selectors.portfolioInsightsPage_alertRowDelete(id).toString()
+    `//li[@data-alert-id="${id}"]//button[contains(@class, "alert-delete")]`
+
+/**
+ * The XPath a selector matches: an XpathSelector prints itself as
+ * `XPATH::<label>::<xpath>`, and a DomPresenceSelector as the selector it
+ * wraps. Any other selector is keyed by its whole string form.
+ */
+function xpathOf(selector: ISelector): string {
+    const text = selector.toString()
+    return /^XPATH::.*?::(.+)$/.exec(text)?.[1] ?? text
+}
 
 /** Entries of the ordered page trace that steps() builds. */
 const clickStep = (key: string): string => `click ${key}`
+/**
+ * A poll of times checks of one selector, with exactly one short delay between
+ * each two checks and none after the last.
+ */
 const checkStep = (key: string, times: number): string =>
     `check ${key} x${times}`
+/**
+ * A short delay that is not between two checks of one poll. The fake delay
+ * stays pending until a later macrotask, and every action started before it
+ * ended shows as a duringDelayStep instead.
+ */
+const DELAY_STEP = "delay"
+/**
+ * An action started while a short delay was still pending, so one its caller
+ * did not wait out; never part of a poll.
+ */
+const duringDelayStep = (step: string): string => `during delay: ${step}`
 /** The presence checks of the instrument options, up to and with the first hit. */
 const findOptionsStep = (times: number): string => checkStep(OPTION_KEY, times)
 /** The read of the option values once a check has found options. */
 const READ_OPTIONS_STEP = `read ${OPTION_KEY}`
 
-/** The form as the helper fills it for a marker, up to the submit click. */
+/**
+ * The form as the helper fills it for a marker, a short delay after each
+ * field, up to the submit click.
+ */
 function submitSteps(marker: string): string[] {
     return [
-        `select ${selectors.portfolioInsightsPage_alertType} = TARGET_PRICE`,
-        `select ${selectors.portfolioInsightsPage_alertInstrument} = ${INSTRUMENT_ID}`,
-        `select ${selectors.portfolioInsightsPage_alertDirection} = ABOVE`,
+        `select ${TYPE_KEY} = TARGET_PRICE`,
+        DELAY_STEP,
+        `select ${INSTRUMENT_KEY} = ${INSTRUMENT_ID}`,
+        DELAY_STEP,
+        `select ${DIRECTION_KEY} = ABOVE`,
+        DELAY_STEP,
         `input ${THRESHOLD_KEY} = ${marker}`,
+        DELAY_STEP,
         clickStep(SUBMIT_KEY),
     ]
 }
@@ -517,6 +558,7 @@ class FakeOptionHandle implements IHandleWrapper {
     }
 }
 
+/** A fake page's elements, each keyed by its XPath as xpathOf gives it. */
 type FakePage = {
     /**
      * selector key -> failed checks before the element is present; the
@@ -538,7 +580,13 @@ type FakePage = {
     failingReads?: Record<string, number>
 }
 
-type PageCall = { action: string; target: string; value?: string }
+type PageCall = {
+    action: string
+    target: string
+    value?: string
+    /** present when the action started while a short delay was pending */
+    duringDelay?: true
+}
 
 class FakePageActions implements IPageActions {
     readonly calls: PageCall[] = []
@@ -546,6 +594,8 @@ class FakePageActions implements IPageActions {
     readonly handles = new HandleLedger()
     private readonly page: FakePage
     private readonly failedChecks = new Map<string, number>()
+    /** the short delays started and not yet ended */
+    private pendingDelays = 0
 
     constructor(page: FakePage) {
         this.page = page
@@ -659,11 +709,22 @@ class FakePageActions implements IPageActions {
     }
 
     async standardDelay(): Promise<void> {
-        this.calls.push({ action: "standardDelay", target: "" })
+        this.push({ action: "standardDelay", target: "" })
     }
 
+    /**
+     * The fake clock of the visit's waits. The delay is recorded as it starts
+     * and stays pending until a later macrotask, the setImmediate of
+     * drained(), which mock.timers in this file leaves real; only then does it
+     * end. Every action recorded before it ended, another delay included, is
+     * marked as started during it, so a caller that does not await the delay
+     * shows in the trace.
+     */
     async shortDelay(): Promise<void> {
-        this.calls.push({ action: "shortDelay", target: "" })
+        this.push({ action: "shortDelay", target: "" })
+        this.pendingDelays++
+        await drained()
+        this.pendingDelays--
     }
 
     async longDelay(): Promise<void> {
@@ -722,14 +783,25 @@ class FakePageActions implements IPageActions {
         return unexpected("gotoPage")
     }
 
+    /**
+     * Records an action on the element of selector, marked as started during
+     * a delay while a short delay is pending, and returns the element's key.
+     */
     private record(
         action: string,
         selector: ISelector,
         value?: string
     ): string {
-        const target = selector.toString()
-        this.calls.push({ action, target, value })
+        const target = xpathOf(selector)
+        this.push({ action, target, value })
         return target
+    }
+
+    /** Appends call, marked while any short delay is still pending. */
+    private push(call: PageCall): void {
+        this.calls.push(
+            this.pendingDelays > 0 ? { ...call, duringDelay: true } : call
+        )
     }
 }
 
@@ -761,6 +833,11 @@ function ownAlertPage(overrides: FakePage = {}, marker = MARKER): FakePage {
     }
 }
 
+/**
+ * The page actions steps() traces, each by its entry's verb. Short delays are
+ * traced; standard delays and property reads are not, unless they started
+ * during a short delay.
+ */
 const STEP_VERBS = new Map<string, string>([
     ["getAllHandles", "read"],
     ["isSelectorPresent", "check"],
@@ -768,29 +845,48 @@ const STEP_VERBS = new Map<string, string>([
     ["input", "input"],
     ["click", "click"],
     ["navigate", "navigate"],
+    ["shortDelay", DELAY_STEP],
 ])
 const POLL_VERBS = new Set(["check"])
 
 /**
- * The page interactions in call order, without delays and property reads.
- * Consecutive polls of one selector collapse into one entry with their count,
- * so the trace shows both the order of the steps and every poll budget.
+ * The page interactions in call order, short delays included. Checks of one
+ * selector with exactly one delay between each two collapse into one entry
+ * with their count, so the trace shows both the order of the steps and every
+ * poll budget with its delays. Every other delay stays an entry of its own:
+ * checks without a delay between them, a doubled delay and a delay after a
+ * poll's last check each show. An action started while a short delay was
+ * still pending, traced or not and a delay included, is a duringDelayStep
+ * entry of its own, so a delay the caller did not await shows.
  */
 function steps(calls: PageCall[]): string[] {
     const entries: { text: string; poll: boolean; times: number }[] = []
     for (const call of calls) {
-        const verb = STEP_VERBS.get(call.action)
+        const duringDelay = call.duringDelay === true
+        const traced = STEP_VERBS.get(call.action)
+        const verb = duringDelay ? (traced ?? call.action) : traced
         if (verb === undefined) {
             continue
         }
+        const subject = call.target === "" ? verb : `${verb} ${call.target}`
         const text =
-            call.value === undefined
-                ? `${verb} ${call.target}`
-                : `${verb} ${call.target} = ${call.value}`
+            call.value === undefined ? subject : `${subject} = ${call.value}`
+        if (duringDelay) {
+            entries.push({ text: duringDelayStep(text), poll: false, times: 1 })
+            continue
+        }
         const poll = POLL_VERBS.has(verb)
         const last = entries.at(-1)
-        if (poll && last !== undefined && last.text === text) {
-            last.times++
+        const previous = entries.at(-2)
+        if (
+            poll &&
+            last?.text === DELAY_STEP &&
+            previous?.poll === true &&
+            previous.text === text
+        ) {
+            // The delay between two checks of one poll is part of its count.
+            entries.pop()
+            previous.times++
         } else {
             entries.push({ text, poll, times: 1 })
         }
@@ -816,12 +912,61 @@ function observed(
     }
 }
 
+/**
+ * The copy of an error a flag entry carries in its `error` field, and prints
+ * as JSON at the end of its message: a plain object, so an error object
+ * logged as it is never equals one.
+ */
+type ErrorCopy = {
+    name: string
+    message?: string
+    code?: string
+    cause?: ErrorCopy
+}
+
 type FlagRow = {
     name: string
     respond: (call: FetchCall) => Promise<Response>
     /** drives the mocked clock while the read is pending */
     whilePending?: (t: TestContext, call: FetchCall) => void
-    expected: { enabled: boolean; messages: string[] }
+    expected: {
+        enabled: boolean
+        messages: string[]
+        /** the error copies the entries carry, in order; none when omitted */
+        errors?: ErrorCopy[]
+    }
+}
+
+/** The copy of the abort the 2 s deadline ends a read with, in Node 24. */
+const DEADLINE_ABORT: ErrorCopy = {
+    name: "AbortError",
+    message: "This operation was aborted",
+}
+
+/**
+ * message as a flag entry that carries copy prints it: ended by ` details `
+ * and the copy's JSON.
+ */
+function withDetails(message: string, copy: ErrorCopy): string {
+    return `${message} details ${JSON.stringify(copy)}`
+}
+
+/**
+ * What a flag read failing for reason yields: disabled, and one unreadable
+ * warning, whose entry carries copy and whose message ends with its details.
+ */
+function unreadableRead(reason: string, copy: ErrorCopy): FlagRow["expected"] {
+    return {
+        enabled: false,
+        messages: [withDetails(`${UNREADABLE}${reason}`, copy)],
+        errors: [copy],
+    }
+}
+
+/** The copy of a body cancel failing as a terminated stream. */
+const TERMINATED_CANCEL: ErrorCopy = {
+    name: "TypeError",
+    message: "terminated",
 }
 
 /** Ticks the mocked clock to the 2 s deadline, checking it holds until then. */
@@ -835,6 +980,7 @@ function reachFlagDeadline(t: TestContext, call: FetchCall): void {
 const refusedError = new TypeError("fetch failed", {
     cause: Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:9"), {
         code: "ECONNREFUSED",
+        syscall: "connect",
     }),
 })
 const socketError = new TypeError("terminated", {
@@ -878,13 +1024,24 @@ const flagRows: FlagRow[] = [
         respond: () => statusResponse(404),
         expected: { enabled: false, messages: [flagStatusLine(404)] },
     },
+    // Only a 200 is an answer: another success status is not, even with this
+    // flag enabled in its body.
+    {
+        name: "status201EnabledBody_false",
+        respond: () =>
+            jsonResponse(
+                { id: "portfolio-insights-enabled", enabled: true },
+                201
+            ),
+        expected: { enabled: false, messages: [flagStatusLine(201)] },
+    },
     {
         name: "networkError_false",
         respond: () => Promise.reject(networkError),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [TypeError]`],
-        },
+        expected: unreadableRead("reason [transport] error [TypeError]", {
+            name: "TypeError",
+            message: "fetch failed",
+        }),
     },
     {
         name: "nonBooleanEnabled_false",
@@ -899,10 +1056,7 @@ const flagRows: FlagRow[] = [
         name: "hungRead_abortedAt2s_false",
         respond: untilAborted,
         whilePending: reachFlagDeadline,
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [timeout]`],
-        },
+        expected: unreadableRead("reason [timeout]", DEADLINE_ABORT),
     },
     {
         name: "otherId_false",
@@ -949,31 +1103,41 @@ const flagRows: FlagRow[] = [
     {
         name: "connectionRefused_falseWithCauseCode",
         respond: () => Promise.reject(refusedError),
-        expected: {
-            enabled: false,
-            messages: [
-                `${UNREADABLE}reason [transport] error [TypeError] cause [ECONNREFUSED]`,
-            ],
-        },
+        expected: unreadableRead(
+            "reason [transport] error [TypeError] cause [ECONNREFUSED]",
+            // The address after the call and the code is left out.
+            {
+                name: "TypeError",
+                message: "fetch failed",
+                cause: {
+                    name: "Error",
+                    message: "connect ECONNREFUSED",
+                    code: "ECONNREFUSED",
+                },
+            }
+        ),
     },
     {
         name: "bodyReadSocketError_falseWithCauseCode",
         respond: () => failingBodyResponse(socketError),
-        expected: {
-            enabled: false,
-            messages: [
-                `${UNREADABLE}reason [transport] error [TypeError] cause [UND_ERR_SOCKET]`,
-            ],
-        },
+        expected: unreadableRead(
+            "reason [transport] error [TypeError] cause [UND_ERR_SOCKET]",
+            {
+                name: "TypeError",
+                message: "terminated",
+                cause: {
+                    name: "Error",
+                    message: "other side closed",
+                    code: "UND_ERR_SOCKET",
+                },
+            }
+        ),
     },
     {
         name: "hungBodyRead_abortedAt2s_false",
         respond: hungBodyResponse,
         whilePending: reachFlagDeadline,
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [timeout]`],
-        },
+        expected: unreadableRead("reason [timeout]", DEADLINE_ABORT),
     },
     {
         name: "causeCodeNotSystemCode_falseWithoutCause",
@@ -983,10 +1147,11 @@ const flagRows: FlagRow[] = [
                     cause: { code: `connect ${SECRET}` },
                 })
             ),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [TypeError]`],
-        },
+        expected: unreadableRead("reason [transport] error [TypeError]", {
+            name: "TypeError",
+            message: "fetch failed",
+            cause: { name: "unknown" },
+        }),
     },
     {
         name: "errorNameNotIdentifier_falseUnknownName",
@@ -996,18 +1161,17 @@ const flagRows: FlagRow[] = [
                     name: `Error] [${SECRET}`,
                 })
             ),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [unknown]`],
-        },
+        expected: unreadableRead("reason [transport] error [unknown]", {
+            name: "unknown",
+            message: "fetch failed",
+        }),
     },
     {
         name: "nonErrorRejection_falseUnknownName",
         respond: () => Promise.reject(`fetch failed: ${SECRET}`),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [unknown]`],
-        },
+        expected: unreadableRead("reason [transport] error [unknown]", {
+            name: "unknown",
+        }),
     },
     // A name or a code is logged only from the fixed lists; one shaped like an
     // identifier but off the lists is replaced like any other.
@@ -1019,10 +1183,10 @@ const flagRows: FlagRow[] = [
                     name: SECRET_IDENTIFIER,
                 })
             ),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [unknown]`],
-        },
+        expected: unreadableRead("reason [transport] error [unknown]", {
+            name: "unknown",
+            message: "fetch failed",
+        }),
     },
     {
         name: "causeCodeUnknownIdentifier_falseWithoutCause",
@@ -1032,10 +1196,11 @@ const flagRows: FlagRow[] = [
                     cause: { code: SECRET_IDENTIFIER },
                 })
             ),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [TypeError]`],
-        },
+        expected: unreadableRead("reason [transport] error [TypeError]", {
+            name: "TypeError",
+            message: "fetch failed",
+            cause: { name: "unknown" },
+        }),
     },
     // Reading the error never throws: an accessor that does is read as absent.
     {
@@ -1044,10 +1209,10 @@ const flagRows: FlagRow[] = [
             Promise.reject(
                 withThrowingGetter(new TypeError("fetch failed"), "name")
             ),
-        expected: {
-            enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [unknown]`],
-        },
+        expected: unreadableRead("reason [transport] error [unknown]", {
+            name: "unknown",
+            message: "fetch failed",
+        }),
     },
     {
         name: "causeGetterThrows_falseWithoutCause",
@@ -1055,9 +1220,144 @@ const flagRows: FlagRow[] = [
             Promise.reject(
                 withThrowingGetter(new TypeError("fetch failed"), "cause")
             ),
+        expected: unreadableRead("reason [transport] error [TypeError]", {
+            name: "TypeError",
+            message: "fetch failed",
+        }),
+    },
+    // A message is kept only from the fixed list, or shortened to the call
+    // and the code of a system error it starts with; any other is replaced.
+    {
+        name: "messageOffList_falseRedactedMessage",
+        respond: () =>
+            Promise.reject(
+                new TypeError(
+                    `Failed to parse URL from http://user:${SECRET}@easytrade.test/`
+                )
+            ),
+        expected: unreadableRead("reason [transport] error [TypeError]", {
+            name: "TypeError",
+            message: "[redacted]",
+        }),
+    },
+    {
+        name: "causeMessageCallAndCodeOnly_falseMessageKept",
+        respond: () =>
+            failingBodyResponse(
+                new TypeError("terminated", {
+                    cause: Object.assign(new Error("read ECONNRESET"), {
+                        code: "ECONNRESET",
+                        syscall: "read",
+                    }),
+                })
+            ),
+        expected: unreadableRead(
+            "reason [transport] error [TypeError] cause [ECONNRESET]",
+            {
+                name: "TypeError",
+                message: "terminated",
+                cause: {
+                    name: "Error",
+                    message: "read ECONNRESET",
+                    code: "ECONNRESET",
+                },
+            }
+        ),
+    },
+    {
+        name: "causeMessageNotCallAndCode_falseRedactedMessage",
+        respond: () =>
+            Promise.reject(
+                new TypeError("fetch failed", {
+                    cause: Object.assign(
+                        new Error(`connect ECONNREFUSED${SECRET}`),
+                        { code: "ECONNREFUSED", syscall: "connect" }
+                    ),
+                })
+            ),
+        expected: unreadableRead(
+            "reason [transport] error [TypeError] cause [ECONNREFUSED]",
+            {
+                name: "TypeError",
+                message: "fetch failed",
+                cause: {
+                    name: "Error",
+                    message: "[redacted]",
+                    code: "ECONNREFUSED",
+                },
+            }
+        ),
+    },
+    {
+        name: "causeSyscallOffList_falseRedactedMessage",
+        respond: () =>
+            Promise.reject(
+                new TypeError("fetch failed", {
+                    cause: Object.assign(
+                        new Error("bind ECONNREFUSED 127.0.0.1:9"),
+                        { code: "ECONNREFUSED", syscall: "bind" }
+                    ),
+                })
+            ),
+        expected: unreadableRead(
+            "reason [transport] error [TypeError] cause [ECONNREFUSED]",
+            {
+                name: "TypeError",
+                message: "fetch failed",
+                cause: {
+                    name: "Error",
+                    message: "[redacted]",
+                    code: "ECONNREFUSED",
+                },
+            }
+        ),
+    },
+    // A cyclic cause chain is followed three causes deep, then ends.
+    {
+        name: "causeCycle_falseCauseChainBounded",
+        respond: () => {
+            const error = new TypeError("fetch failed")
+            error.cause = error
+            return Promise.reject(error)
+        },
+        expected: unreadableRead("reason [transport] error [TypeError]", {
+            name: "TypeError",
+            message: "fetch failed",
+            cause: {
+                name: "TypeError",
+                message: "fetch failed",
+                cause: {
+                    name: "TypeError",
+                    message: "fetch failed",
+                    cause: {
+                        name: "TypeError",
+                        message: "fetch failed",
+                    },
+                },
+            },
+        }),
+    },
+    // A status body whose cancel fails: its debug entry carries the copy too,
+    // and its message ends with the copy's details.
+    {
+        name: "status500BodyCancelFails_falseCancelErrorCopied",
+        respond: () =>
+            streamingResponse(
+                500,
+                cancelProbe(),
+                "rejects",
+                new TypeError("terminated")
+            ),
         expected: {
             enabled: false,
-            messages: [`${UNREADABLE}reason [transport] error [TypeError]`],
+            messages: [
+                withDetails(
+                    "debug: Flag [portfolio-insights-enabled] response body not cancelled: error [TypeError]",
+                    TERMINATED_CANCEL
+                ),
+                flagStatusLine(500),
+            ],
+            errors: [TERMINATED_CANCEL],
         },
     },
     // The body limit is inclusive: a valid answer padded to it is accepted,
@@ -1122,17 +1422,27 @@ test("isPortfolioInsightsEnabled_response_mapsToBoolean", async (t) => {
             }
             const enabled = await pending
 
-            // Each outcome is told by its message alone: no entry carries a
-            // body, an error object or any other field.
+            // Each outcome is told by its message; an entry carries no other
+            // field than the error copy, which is strictly equal to the plain
+            // object expected, so neither an error object nor a body passes.
             assert.deepEqual(
                 {
                     enabled,
                     messages: records.map(
                         (record) => `${record.level}: ${record.message}`
                     ),
-                    metadata: records.flatMap((record) => record.metadata),
+                    errors: records.flatMap((record) =>
+                        record.metadata.includes("error") ? [record.error] : []
+                    ),
+                    otherFields: records.flatMap((record) =>
+                        record.metadata.filter((field) => field !== "error")
+                    ),
                 },
-                { ...row.expected, metadata: [] }
+                {
+                    ...row.expected,
+                    errors: row.expected.errors ?? [],
+                    otherFields: [],
+                }
             )
         })
     }
@@ -1267,6 +1577,34 @@ test("isPortfolioInsightsEnabled_redirect_notFollowedDisabled", async (t) => {
     }
 })
 
+/** Text of untrusted content that no flag entry may carry. */
+const LEAK_MARKERS = [
+    SECRET,
+    SECRET_IDENTIFIER,
+    "leak-probe",
+    "user:",
+    "@easytrade.test",
+]
+
+/**
+ * value as JSON, error objects expanded to their name, message, stack and
+ * cause, so an error logged as it is shows the text it carries.
+ */
+function expandedJson(value: unknown): string {
+    return String(
+        JSON.stringify(value, (_key, field: unknown) =>
+            field instanceof Error
+                ? {
+                      name: field.name,
+                      message: field.message,
+                      stack: field.stack,
+                      cause: field.cause,
+                  }
+                : field
+        )
+    )
+}
+
 test("isPortfolioInsightsEnabled_untrustedContent_neverLogged", async (t) => {
     const rows: {
         name: string
@@ -1351,19 +1689,26 @@ test("isPortfolioInsightsEnabled_untrustedContent_neverLogged", async (t) => {
                 isPortfolioInsightsEnabled(BASE_URL, fetchFn)
             )
 
+            // Neither a line nor the error copy its entry carries holds any
+            // part of the body, the url or the credential, and an entry
+            // carries no other field.
             assert.deepEqual(
                 {
                     logged: records.length > 0,
                     leaking: records
-                        .map((record) => record.message)
-                        .filter(
-                            (message) =>
-                                message.includes(SECRET) ||
-                                message.includes(SECRET_IDENTIFIER)
+                        .flatMap((record) =>
+                            record.metadata.includes("error")
+                                ? [record.message, expandedJson(record.error)]
+                                : [record.message]
+                        )
+                        .filter((text) =>
+                            LEAK_MARKERS.some((marker) => text.includes(marker))
                         ),
-                    metadata: records.flatMap((record) => record.metadata),
+                    otherFields: records.flatMap((record) =>
+                        record.metadata.filter((field) => field !== "error")
+                    ),
                 },
-                { logged: true, leaking: [], metadata: [] }
+                { logged: true, leaking: [], otherFields: [] }
             )
         })
     }
@@ -1436,13 +1781,17 @@ test("withVisitLogger_interleavedScopes_eachReadLogsToOwnLogger", async (t) => {
     )
 })
 
-test("isPortfolioInsightsEnabled_noVisitLoggerScope_logsThroughVisitFormatFallback", async (t) => {
-    t.mock.timers.enable({ apis: ["setTimeout"] })
-    const { fetchFn } = recordingFetch(() => statusResponse(503))
+/**
+ * Holds back and records the flag read's lines written to stdout until
+ * restore is called; every other write, the test runner's reports included,
+ * goes through unchanged.
+ */
+function captureFlagLines(t: TestContext): {
+    printed: string[]
+    restore: () => void
+} {
     const printed: string[] = []
     const write = process.stdout.write
-    // Only the read's own line is held back; every other write, the test
-    // runner's reports included, goes through unchanged.
     const stdout = t.mock.method(
         process.stdout,
         "write",
@@ -1457,29 +1806,62 @@ test("isPortfolioInsightsEnabled_noVisitLoggerScope_logsThroughVisitFormatFallba
             return Reflect.apply(write, process.stdout, [chunk, ...rest])
         }
     )
+    return { printed, restore: () => stdout.mock.restore() }
+}
 
-    // The console transport writes the line while the read logs it.
-    const enabled = await isPortfolioInsightsEnabled(BASE_URL, fetchFn)
-    stdout.mock.restore()
-
-    assert.deepEqual(
+test("isPortfolioInsightsEnabled_noVisitLoggerScope_logsThroughVisitFormatFallback", async (t) => {
+    const rows: {
+        name: string
+        respond: (call: FetchCall) => Promise<Response>
+        printed: string[]
+    }[] = [
         {
-            enabled,
-            printed: printed.map((line) =>
-                line.replace(/^\[[^\]]+\]/, "[<time>]").trimEnd()
-            ),
-        },
-        {
-            enabled: false,
+            name: "status503_statusLinePrinted",
+            respond: () => statusResponse(503),
             printed: [
                 "[<time>][WARN]: Flag [portfolio-insights-enabled] read returned status [503], treating as disabled",
             ],
-        }
-    )
+        },
+        // The format prints the message only: a transport error's copy shows
+        // as the details that end it, the address of the refused connection
+        // left out.
+        {
+            name: "connectionRefused_detailsPrinted",
+            respond: () => Promise.reject(refusedError),
+            printed: [
+                '[<time>][WARN]: Flag [portfolio-insights-enabled] unreadable, treating as disabled: reason [transport] error [TypeError] cause [ECONNREFUSED] details {"name":"TypeError","message":"fetch failed","cause":{"name":"Error","message":"connect ECONNREFUSED","code":"ECONNREFUSED"}}',
+            ],
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async (st) => {
+            st.mock.timers.enable({ apis: ["setTimeout"] })
+            const { fetchFn } = recordingFetch(row.respond)
+            const stdout = captureFlagLines(st)
+
+            // The console transport writes the line while the read logs it.
+            const enabled = await isPortfolioInsightsEnabled(BASE_URL, fetchFn)
+            stdout.restore()
+
+            assert.deepEqual(
+                {
+                    enabled,
+                    printed: stdout.printed.map((line) =>
+                        line.replace(/^\[[^\]]+\]/, "[<time>]").trimEnd()
+                    ),
+                },
+                { enabled: false, printed: row.printed }
+            )
+        })
+    }
 })
 
-const FLAG_CANCEL_FAILED =
-    "debug: Flag [portfolio-insights-enabled] response body not cancelled: error [Error]"
+/** The copy of cancelError, whose message is off the fixed list. */
+const CANCEL_ERROR_COPY: ErrorCopy = { name: "Error", message: "[redacted]" }
+const FLAG_CANCEL_FAILED = withDetails(
+    "debug: Flag [portfolio-insights-enabled] response body not cancelled: error [Error]",
+    CANCEL_ERROR_COPY
+)
 
 test("isPortfolioInsightsEnabled_unreadStatusBody_cancelledBeforeResolving", async (t) => {
     const rows: {
@@ -1778,7 +2160,10 @@ test("createAndDeleteOwnedAlert_unreadDeleteBody_cancelledBeforeOutcome", async 
                         CREATED_OWN,
                         ...(row.cancel === "rejects"
                             ? [
-                                  `debug: Alert [${OWN_ID}] delete response body not cancelled: error [Error]`,
+                                  withDetails(
+                                      `debug: Alert [${OWN_ID}] delete response body not cancelled: error [Error]`,
+                                      CANCEL_ERROR_COPY
+                                  ),
                               ]
                             : []),
                         row.line,
@@ -1882,6 +2267,92 @@ test("createAndDeleteOwnedAlert_apiRedirect_notFollowedLeftInPlace", async (t) =
     }
 })
 
+test("selectors_portfolioInsights_matchDomContract", async (t) => {
+    // Each factory is called with the own and the stale argument, so one that
+    // ignores its argument matches the contract for at most one of them.
+    const rows: {
+        name: string
+        selector: { readonly baseValue: string }
+        xpath: string
+    }[] = [
+        {
+            name: "navigation_portfolioInsightsPage",
+            selector: selectors.navigation_portfolioInsightsPage,
+            xpath: NAV_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_root",
+            selector: selectors.portfolioInsightsPage_root,
+            xpath: ROOT_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_alertType",
+            selector: selectors.portfolioInsightsPage_alertType,
+            xpath: TYPE_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_alertInstrument",
+            selector: selectors.portfolioInsightsPage_alertInstrument,
+            xpath: INSTRUMENT_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_alertDirection",
+            selector: selectors.portfolioInsightsPage_alertDirection,
+            xpath: DIRECTION_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_alertThreshold",
+            selector: selectors.portfolioInsightsPage_alertThreshold,
+            xpath: THRESHOLD_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_alertInstrumentOption",
+            selector: selectors.portfolioInsightsPage_alertInstrumentOption,
+            xpath: OPTION_KEY,
+        },
+        {
+            name: "portfolioInsightsPage_alertSubmit",
+            selector: selectors.portfolioInsightsPage_alertSubmit,
+            xpath: SUBMIT_KEY,
+        },
+        ...[
+            { name: "ownMarker", marker: MARKER },
+            { name: "staleMarker", marker: STALE_MARKER },
+        ].map((arg) => ({
+            name: `portfolioInsightsPage_createdAlert_${arg.name}`,
+            selector: selectors.portfolioInsightsPage_createdAlert(arg.marker),
+            xpath: createdKey(arg.marker),
+        })),
+        ...[
+            { name: "ownId", id: OWN_ID },
+            { name: "staleId", id: STALE_ID },
+        ].flatMap((arg) => [
+            {
+                name: `portfolioInsightsPage_deletedAlert_${arg.name}`,
+                selector: selectors.portfolioInsightsPage_deletedAlert(arg.id),
+                xpath: deletedKey(arg.id),
+            },
+            {
+                name: `portfolioInsightsPage_alertRow_${arg.name}`,
+                selector: selectors.portfolioInsightsPage_alertRow(arg.id),
+                xpath: rowKey(arg.id),
+            },
+            {
+                name: `portfolioInsightsPage_alertRowDelete_${arg.name}`,
+                selector: selectors.portfolioInsightsPage_alertRowDelete(
+                    arg.id
+                ),
+                xpath: rowDeleteKey(arg.id),
+            },
+        ]),
+    ]
+    for (const row of rows) {
+        await t.test(row.name, () => {
+            assert.equal(row.selector.baseValue, row.xpath)
+        })
+    }
+})
+
 test("gotoPortfolioInsightsPage_called_navigatesThroughNavBar", async () => {
     const page = new FakePageActions({})
 
@@ -1890,7 +2361,7 @@ test("gotoPortfolioInsightsPage_called_navigatesThroughNavBar", async () => {
     assert.deepEqual(page.calls, [
         {
             action: "navigate",
-            target: selectors.navigation_portfolioInsightsPage.toString(),
+            target: NAV_KEY,
             value: undefined,
         },
         { action: "standardDelay", target: "" },
@@ -2523,7 +2994,11 @@ class HiddenOptionsPage {
     }
 }
 
-const OPTION_QUERY = selectors.portfolioInsightsPage_alertInstrumentOption.value
+/** The DOM query of the option XPath, as Puppeteer is given it. */
+const OPTION_QUERY = `::-p-xpath(${OPTION_KEY})`
+/** The option selector's string form, which DomPresenceSelector keeps. */
+const OPTION_TEXT =
+    selectors.portfolioInsightsPage_alertInstrumentOption.toString()
 
 test("DomPresenceSelector_isPresent_answersFromDomWithoutVisibleWait", async (t) => {
     const rows = [
@@ -2586,8 +3061,8 @@ test("DomPresenceSelector_otherMembers_delegateToWrapped", async () => {
             disposed: page.disposed,
         },
         {
-            text: OPTION_KEY,
-            all: [`{selector: ${OPTION_KEY}}`],
+            text: OPTION_TEXT,
+            all: [`{selector: ${OPTION_TEXT}}`],
             selected: `Waiting for visible [${OPTION_QUERY}] timed out`,
             waitedFor: [OPTION_QUERY],
             disposed: 0,
@@ -2843,6 +3318,27 @@ const alertRows: AlertRow[] = [
             errors: [],
         },
     },
+    // Another alert's row and deleted-id output are on the page, but only the
+    // own id's output confirms the own deletion: the own row alone is
+    // clicked, and the API DELETE that follows goes to the own id alone.
+    {
+        name: "otherIdDeletedOutputOnly_ownDeletedViaApi",
+        page: ownAlertPage({
+            present: {
+                [rowKey(STALE_ID)]: 0,
+                [deletedKey(STALE_ID)]: 0,
+                [deletedKey(OWN_ID)]: Number.POSITIVE_INFINITY,
+            },
+        }),
+        respond: () => statusResponse(204),
+        expected: {
+            outcome: { kind: "deleted", id: OWN_ID, via: "api" },
+            steps: UI_DELETE_UNCONFIRMED_STEPS,
+            requests: [DELETE_OWN],
+            messages: [CREATED_OWN, `info: Deleted alert [${OWN_ID}] via api`],
+            errors: [],
+        },
+    },
     {
         name: "rowNeverAppears_apiDelete",
         page: ownAlertPage({
@@ -3018,6 +3514,8 @@ const alertRows: AlertRow[] = [
             errors: ["pageError", "checkError"],
         },
     },
+    // The threshold input throws, so the steps end with it: neither the delay
+    // after it nor the submit click follows.
     {
         name: "formInputThrows_featureLost_notSubmitted",
         page: ownAlertPage({
@@ -3026,7 +3524,7 @@ const alertRows: AlertRow[] = [
         }),
         expected: {
             outcome: { kind: "not_submitted" },
-            steps: [...SUBMIT_STEPS.slice(0, -1), FEATURE_CHECK],
+            steps: [...SUBMIT_STEPS.slice(0, -2), FEATURE_CHECK],
             requests: [],
             messages: [
                 "warn: Portfolio insights feature lost before submit, no alert created",
@@ -3039,7 +3537,7 @@ const alertRows: AlertRow[] = [
         page: ownAlertPage({ failingInput: THRESHOLD_KEY }),
         rejects: pageError,
         expected: {
-            steps: [...SUBMIT_STEPS.slice(0, -1), FEATURE_CHECK],
+            steps: [...SUBMIT_STEPS.slice(0, -2), FEATURE_CHECK],
             requests: [],
             messages: [],
             errors: [],
@@ -3053,7 +3551,7 @@ const alertRows: AlertRow[] = [
         }),
         rejects: pageError,
         expected: {
-            steps: [...SUBMIT_STEPS.slice(0, -1), FEATURE_CHECK],
+            steps: [...SUBMIT_STEPS.slice(0, -2), FEATURE_CHECK],
             requests: [],
             messages: [],
             errors: [],
@@ -3067,12 +3565,13 @@ const alertRows: AlertRow[] = [
         }),
         rejects: pageError,
         expected: {
-            steps: [...SUBMIT_STEPS.slice(0, -1), FEATURE_CHECK],
+            steps: [...SUBMIT_STEPS.slice(0, -2), FEATURE_CHECK],
             requests: [],
             messages: [CHECK_FAILED],
             errors: ["checkError"],
         },
     },
+    // Twenty checks, with one delay between each two and none after the last.
     {
         name: "optionsNeverLoad_notSubmitted",
         page: {
@@ -3093,6 +3592,8 @@ const alertRows: AlertRow[] = [
     },
     // Every check finds options, but the read that follows finds none, as
     // after a re-render, or only an empty value; neither counts as loaded.
+    // Each of the twenty probes is a check and its read, with one delay
+    // between each two probes and none after the last.
     ...[
         { name: "optionsGoneBeforeRead_notSubmitted", values: [] },
         { name: "optionValueEmpty_notSubmitted", values: [""] },
@@ -3101,7 +3602,8 @@ const alertRows: AlertRow[] = [
         page: { options: { emptyPolls: 0, values: row.values } },
         expected: {
             outcome: { kind: "not_submitted" },
-            steps: Array.from({ length: 20 }, () => [
+            steps: Array.from({ length: 20 }, (_probe, index) => [
+                ...(index === 0 ? [] : [DELAY_STEP]),
                 findOptionsStep(1),
                 READ_OPTIONS_STEP,
             ]).flat(),
@@ -3511,8 +4013,9 @@ class NavigationFailurePage {
     }
 }
 
-const NAV_QUERY = selectors.navigation_portfolioInsightsPage.value
-const HOME_NAV_QUERY = selectors.navigation_homePage.value
+/** The DOM queries of the two navigation links, as Puppeteer is given them. */
+const NAV_QUERY = `::-p-xpath(${NAV_KEY})`
+const HOME_NAV_QUERY = `::-p-xpath(${HOME_NAV_KEY})`
 /**
  * The feature check's one DOM query, spelled out: the home link, matched only
  * while no Portfolio Insights link is anywhere in the document.
@@ -3739,8 +4242,10 @@ test("ownedAlertFailure_outcome_errorUnlessClean", async (t) => {
 const VIEWPORT_POLL_MS = 500
 /** The control the bounded action cases act on. */
 const BOUNDED_TARGET = selectors.portfolioInsightsPage_alertSubmit
+/** BOUNDED_TARGET's string form, as the wrapped page actions record it. */
+const BOUNDED_TARGET_TEXT = BOUNDED_TARGET.toString()
 /** The handle of BOUNDED_TARGET as targetHandle prints it. */
-const TARGET_HANDLE = SUBMIT_KEY
+const TARGET_HANDLE = BOUNDED_TARGET_TEXT
 /** A written or selected value that no error or log line may carry. */
 const TYPED_VALUE = "typed-value-probe-7d1e"
 
@@ -3905,7 +4410,7 @@ const CLICKED = [
     "clickablePoint",
     `mouse.click ${CLICK_POINT.x},${CLICK_POINT.y}`,
 ]
-const ACQUIRED = [`getHandle ${SUBMIT_KEY}`]
+const ACQUIRED = [`getHandle ${BOUNDED_TARGET_TEXT}`]
 
 /** One bounded action of a case, on its target or on handle. */
 type BoundedRun = (
@@ -4143,19 +4648,19 @@ test("BoundedPageActions_otherMember_delegatesUnchanged", async (t) => {
         {
             name: "isSelectorPresent",
             call: (actions) => actions.isSelectorPresent(BOUNDED_TARGET),
-            calls: [`isSelectorPresent ${SUBMIT_KEY}`],
+            calls: [`isSelectorPresent ${BOUNDED_TARGET_TEXT}`],
             result: true,
         },
         {
             name: "getHandle",
             call: (actions) => actions.getHandle(BOUNDED_TARGET),
-            calls: [`getHandle ${SUBMIT_KEY}`],
+            calls: [`getHandle ${BOUNDED_TARGET_TEXT}`],
             result: handle,
         },
         {
             name: "getAllHandles",
             call: (actions) => actions.getAllHandles(BOUNDED_TARGET),
-            calls: [`getAllHandles ${SUBMIT_KEY}`],
+            calls: [`getAllHandles ${BOUNDED_TARGET_TEXT}`],
             result: [handle],
         },
         {
@@ -4171,7 +4676,7 @@ test("BoundedPageActions_otherMember_delegatesUnchanged", async (t) => {
         {
             name: "getProperty",
             call: (actions) => actions.getProperty(BOUNDED_TARGET, "value"),
-            calls: [`getProperty ${SUBMIT_KEY} value`],
+            calls: [`getProperty ${BOUNDED_TARGET_TEXT} value`],
             result: "property",
         },
         {
@@ -4194,7 +4699,7 @@ test("BoundedPageActions_otherMember_delegatesUnchanged", async (t) => {
         {
             name: "getInnerText",
             call: (actions) => actions.getInnerText(BOUNDED_TARGET),
-            calls: [`getInnerText ${SUBMIT_KEY}`],
+            calls: [`getInnerText ${BOUNDED_TARGET_TEXT}`],
             result: "inner text",
         },
         {
@@ -4979,8 +5484,9 @@ class RoutedElement {
 /**
  * FakePageActions behind BoundedPageActions: getHandle hands out, for each
  * selector, a RoutedElement that runs the FakePageActions action of that
- * selector, except for the selector of stalledKey, whose element never
- * intersects the viewport.
+ * selector, except for the selector whose XPath is stalledKey, whose element
+ * never intersects the viewport. Each handle prints as its selector does, as
+ * the handles of PageActions do.
  */
 class StallingPageActions extends FakePageActions {
     readonly stalled = new FakeElement({
@@ -4999,16 +5505,13 @@ class StallingPageActions extends FakePageActions {
         if (selector === undefined) {
             return unexpected("getHandle without a selector")
         }
-        const key = selector.toString()
         const element =
-            key === this.stalledKey
+            xpathOf(selector) === this.stalledKey
                 ? this.stalled
                 : new RoutedElement(this, selector)
-        return new FakeHandle(element, key)
+        return new FakeHandle(element, selector.toString())
     }
 }
-
-const TYPE_KEY = selectors.portfolioInsightsPage_alertType.toString()
 
 test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t) => {
     const rows: {
@@ -5018,7 +5521,10 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
         expected: {
             /** the outcome, or the rejection as `<name>: <message>` */
             settled: unknown
-            /** the page actions that ran, in order, without checks and reads */
+            /**
+             * the page actions and short delays that ran, in order, without
+             * checks and reads
+             */
             actions: string[]
             requests: string[]
             messages: string[]
@@ -5046,7 +5552,7 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
             name: "formSelectStalls_rejectsWithNothingSubmitted",
             stalledKey: TYPE_KEY,
             expected: {
-                settled: `TimeoutError: Page action [selectOption] on [${TYPE_KEY}] did not finish within [${PAGE_ACTION_TIMEOUT_MS}] ms`,
+                settled: `TimeoutError: Page action [selectOption] on [${selectors.portfolioInsightsPage_alertType}] did not finish within [${PAGE_ACTION_TIMEOUT_MS}] ms`,
                 actions: [],
                 requests: [],
                 messages: [],
@@ -5057,7 +5563,7 @@ test("createAndDeleteOwnedAlert_boundedActionNeverInViewport_outcome", async (t)
             name: "submitClickStalls_logsOutcomeUnknownAndRejects",
             stalledKey: SUBMIT_KEY,
             expected: {
-                settled: `TimeoutError: Page action [click] on [${SUBMIT_KEY}] did not finish within [${PAGE_ACTION_TIMEOUT_MS}] ms`,
+                settled: `TimeoutError: Page action [click] on [${selectors.portfolioInsightsPage_alertSubmit}] did not finish within [${PAGE_ACTION_TIMEOUT_MS}] ms`,
                 actions: submitSteps(MARKER).slice(0, -1),
                 requests: [],
                 messages: [UNCONFIRMED],

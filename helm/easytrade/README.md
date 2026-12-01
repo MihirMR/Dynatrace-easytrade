@@ -196,51 +196,123 @@ db-mssql:
 `db-postgres` images (`sql-alerts.sql` and `13-alerts.sql`), so a database initialised from an
 image that contains the script has it. An existing database needs one of the steps below.
 
-- **Init scripts are not enough.** They never add the `Alerts` table to an existing database.
-  - PostgreSQL runs its init scripts only for an empty data directory.
-  - Restarting a persistent MSSQL database is not a way to get the table either. MSSQL reruns
-    its whole script list on every start without stopping on errors, and against surviving
-    data that duplicates the seeded holdings. A `helm upgrade` that changes the database image
-    restarts its pod too.
+- **No safe automatic upgrade.** No init script upgrades an existing database safely.
+  - PostgreSQL runs its init scripts only for an empty data directory, so it never reruns
+    them against existing data.
+  - MSSQL reruns its whole script list on every start without stopping on errors. The guarded
+    `sql-alerts.sql` would create a missing `Alerts` table, but the same run replays the seed
+    scripts against the surviving data and adds the preset accounts and their holdings a
+    second time. Restarting a persistent MSSQL database is therefore not a safe way to get
+    the table, and a `helm upgrade` that changes the database image restarts its pod too.
 - **Persistence off (the default).** `persistence` is commented out for `db-mssql` and
   `db-postgres` in `values.yaml`, so a new database pod starts empty and initialises the full
   schema, `Alerts` included, from the new image.
 - **Persistence on** (`persistence.enabled: true` with a `mountPath`, as in the example above).
   `helm uninstall` leaves the StatefulSet's PersistentVolumeClaim in place, so a reinstall
   reuses the old data. A fresh database needs that PVC deleted explicitly, and deleting it
-  **destroys the data**. The chart's volume claim template is named `data` and the StatefulSet
-  is `<release>-db-mssql` or `<release>-db-postgres`, so the PVC is `data-<release>-db-mssql-0`
-  or `data-<release>-db-postgres-0` (for example `data-easytrade-db-mssql-0`):
+  **destroys the data**. Look the claim up before uninstalling instead of deriving its name.
+  With the default names it is `data-easytrade-db-mssql-0` (claim template `data`, StatefulSet
+  `easytrade-db-mssql`), but `fullnameOverride`, `nameOverride`, a release name that already
+  contains `db-mssql` or `db-postgres`, and truncation to 63 characters all change it. From
+  the repository root, set the release, its namespace and the database's label, and list the
+  release's StatefulSets with their `app.kubernetes.io/name` label in the last column:
 
   ```bash
-  helm uninstall <release> -n <namespace>
-  kubectl get pvc -n <namespace>          # confirm the name
-  kubectl delete pvc data-<release>-db-mssql-0 -n <namespace>
-  helm upgrade --install <release> ./helm/easytrade -n <namespace> -f custom-values.yaml
+  release=easytrade    # your release name
+  namespace=easytrade  # its namespace
+  app=db-mssql         # the database's app.kubernetes.io/name label: db-mssql or db-postgres by default
+  kubectl get statefulset -n "$namespace" -l "app.kubernetes.io/instance=$release" -L app.kubernetes.io/name
   ```
+
+  The label is the subchart's name unless that subchart sets `nameOverride`; it is then the
+  override cut to 63 characters, with a trailing `-` removed (`custom-postgres-` gives
+  `custom-postgres`). If the database's label differs from `app`, set `app` to the value
+  shown. Then, in the same shell, identify the StatefulSet, the claim its pod mounts and the
+  release's own values:
+
+  ```bash
+  sts=$(kubectl get statefulset -n "$namespace" \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/name=$app" \
+    -o jsonpath='{.items[*].metadata.name}')
+  pvc=$(kubectl get pod "$sts-0" -n "$namespace" \
+    -o jsonpath='{.spec.volumes[?(@.name=="data")].persistentVolumeClaim.claimName}')
+  values=$(mktemp)   # new private file (mode 600) outside the checkout
+  helm get values "$release" -n "$namespace" -o yaml > "$values"
+  printf 'statefulset: %s\nclaim: %s\nvalues: %s\n' "$sts" "$pvc" "$values"
+  ```
+
+  `helm get values` saves the values the release was installed with, such as its dialect,
+  persistence and image settings, so the reinstall keeps them. The file holds every value you
+  set, passwords such as `global.database.password` included, so delete it when you are done.
+  The block below runs nothing destructive unless the lookup found exactly one StatefulSet and
+  one claim and the values file is not empty. In the same shell:
+
+  ```bash
+  if [ "$(echo "$sts" | wc -w)" -eq 1 ] && [ "$(echo "$pvc" | wc -w)" -eq 1 ] && [ -s "$values" ]; then
+    helm uninstall "$release" -n "$namespace" &&
+      kubectl delete pvc "$pvc" -n "$namespace" &&   # destroys the data
+      helm upgrade --install "$release" ./helm/easytrade -n "$namespace" -f "$values" &&
+      rm -f "$values"
+  else
+    echo "stopped: expected one StatefulSet, one claim and a non-empty $values" >&2
+  fi
+  ```
+
+  Each step runs only when the one before it succeeded. After a failure the remaining steps
+  do not run and the values file stays at the printed path for a retry; only a successful
+  reinstall removes it.
+
+  The database image's tag is `db-mssql.image.tag` or `db-postgres.image.tag` where the saved
+  values set it, which takes precedence, and `global.image.tag` otherwise. It must name a
+  database image that contains the script; where it does not, set that key to a newer tag on
+  the `helm upgrade` line, for example with `--set global.image.tag=` followed by the tag.
+  `./helm/easytrade` is this checkout's chart; reinstall from the chart you installed from if
+  it differs.
 
 - **Keeping existing data.** Back up the database first, then apply the dialect's script once,
   by hand, inside the running database pod. Both scripts are guarded
   (`IF OBJECT_ID(...) IS NULL` / `CREATE TABLE IF NOT EXISTS`), so a repeat is harmless.
+  The pod is pod 0 of the database StatefulSet, found with the same lookup as above; with a
+  `nameOverride`, set `app` to the label the listing above shows:
+
+  ```bash
+  release=easytrade    # your release name
+  namespace=easytrade  # its namespace
+  app=db-mssql         # the database's app.kubernetes.io/name label: db-mssql or db-postgres by default
+
+  sts=$(kubectl get statefulset -n "$namespace" \
+    -l "app.kubernetes.io/instance=$release,app.kubernetes.io/name=$app" \
+    -o jsonpath='{.items[*].metadata.name}')
+  printf 'statefulset: %s\n' "$sts"   # continue only when it shows exactly one name
+  ```
+
   - MSSQL: the image keeps its scripts in `/my-app`, and `SA_PASSWORD` is the pod's
-    secret-backed environment variable:
+    secret-backed environment variable. The MSSQL scripts always use `TradeManagement`:
+    `create-database.sql` creates it and every script starts with `USE [TradeManagement]`.
 
     ```bash
-    kubectl exec -n <namespace> <release>-db-mssql-0 -- bash -c \
+    kubectl exec -n "$namespace" "$sts-0" -- bash -c \
       '/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -b -I -i /my-app/sql-alerts.sql'
     ```
 
-  - PostgreSQL: the image keeps its scripts in `/docker-entrypoint-initdb.d`:
+  - PostgreSQL: the image keeps its scripts in `/docker-entrypoint-initdb.d`, and the database
+    is the pod's `POSTGRES_DB`, which the chart sets from `global.database.name`:
 
     ```bash
-    kubectl exec -n <namespace> <release>-db-postgres-0 -- \
-      psql -v ON_ERROR_STOP=1 -U postgres -d TradeManagement -f /docker-entrypoint-initdb.d/13-alerts.sql
+    kubectl exec -n "$namespace" "$sts-0" -- sh -c \
+      'psql -v ON_ERROR_STOP=1 -U postgres -d "$POSTGRES_DB" -f /docker-entrypoint-initdb.d/13-alerts.sql'
     ```
 
-  - A pod still running an older image has no such file. Copy the script in from a checkout
-    first, for example
-    `kubectl cp src/db/mssql/sql-scripts/sql-alerts.sql <namespace>/<release>-db-mssql-0:/tmp/sql-alerts.sql`,
-    and pass `/tmp/sql-alerts.sql` instead.
+  - A pod still running an older image has no such file. Copy the dialect's script in from a
+    checkout first, then pass its `/tmp` path (`/tmp/sql-alerts.sql` or `/tmp/13-alerts.sql`)
+    instead of the image path in the command above:
+
+    ```bash
+    # MSSQL
+    kubectl cp src/db/mssql/sql-scripts/sql-alerts.sql "$namespace/$sts-0:/tmp/sql-alerts.sql"
+    # PostgreSQL
+    kubectl cp src/db/postgres/sql-scripts/13-alerts.sql "$namespace/$sts-0:/tmp/13-alerts.sql"
+    ```
 
 The per-dialect script layout is in [`src/db/README.md`](../../src/db/README.md), and the
 general procedure in the root README's [Database](../../README.md#database) section.

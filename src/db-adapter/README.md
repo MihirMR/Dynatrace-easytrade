@@ -8,7 +8,7 @@ Exposes `/livez` (liveness) and `/readyz` (readiness, pings the DB) on port `808
 
 ## Layout
 
-```
+```text
 repository/
   interfaces.go       DBBackend composite interface + 9 repository interfaces
   constants.go        canonical table & column names

@@ -59,9 +59,10 @@ notifications (`GET /v1/alerts/notifications?accountId=&unacknowledged=`) and ac
 while the flag is off or unreadable. Insights reuse the existing holdings, trade and
 latest-price access. A second hosted service, `AlertEvaluationSchedulerService`,
 evaluates armed alerts every `ALERT_EVALUATION_INTERVAL_SECONDS` (default `60`) and
-records each trigger through db-adapter's conditional `TriggerAlert`, so each arming
-yields one notification.
-See [Portfolio insights (demo feature)](../../README.md#portfolio-insights-demo-feature) for the walkthrough, flag and variables.
+records each trigger through db-adapter's conditional `TriggerAlert`. A successful
+trigger records exactly one notification and takes the alert out of the armed set, so
+each arming produces at most one, and none if its threshold is never crossed.
+See [Portfolio insights (demo feature)](https://github.com/Dynatrace/easytrade/blob/main/README.md#portfolio-insights-demo-feature) for the walkthrough, flag and variables.
 
 ### `user-service` — Go + Gin
 
@@ -132,9 +133,10 @@ which backend is running.
 
 Both dialects create an `Alerts` table for Portfolio Insights alerts, in
 `src/db/postgres/sql-scripts/13-alerts.sql` and `src/db/mssql/sql-scripts/sql-alerts.sql`.
-Init scripts do not add it to an already-initialised database; see
+No init script upgrades an already-initialised database safely: PostgreSQL skips them, and
+MSSQL replays them together with the seed data; see
 [Recreating the database for alerts](data-layer.md#recreating-the-database-for-alerts).
-The database-recreate note, endpoints, flag and walkthrough: see [Portfolio insights (demo feature)](../../README.md#portfolio-insights-demo-feature).
+The database-recreate note, endpoints, flag and walkthrough: see [Portfolio insights (demo feature)](https://github.com/Dynatrace/easytrade/blob/main/README.md#portfolio-insights-demo-feature).
 
 ### `loadgen` — Puppeteer
 

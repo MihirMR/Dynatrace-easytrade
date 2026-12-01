@@ -27,4 +27,4 @@ It also holds the switch for **Portfolio Insights**, a simulated demo feature:
 and the frontend shows them on an `/insights` page. It is not financial advice. Its flag,
 `portfolio-insights-enabled`, is off by default.
 
-See [Portfolio insights (demo feature)](../README.md#portfolio-insights-demo-feature) for the walkthrough, flag, variables and endpoints.
+See [Portfolio insights (demo feature)](https://github.com/Dynatrace/easytrade/blob/main/README.md#portfolio-insights-demo-feature) for the walkthrough, flag, variables and endpoints.
