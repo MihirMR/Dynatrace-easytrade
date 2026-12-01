@@ -9,6 +9,10 @@ using EasyTrade.BrokerService.Entities.Alerts.Service;
 using EasyTrade.BrokerService.Entities.Balances;
 using EasyTrade.BrokerService.Entities.Balances.Repository;
 using EasyTrade.BrokerService.Entities.Instruments;
+using EasyTrade.BrokerService.Entities.Instruments.Repository;
+using EasyTrade.BrokerService.Entities.Prices.ServiceConnector;
+using EasyTrade.BrokerService.Entities.Products.Repository;
+using EasyTrade.BrokerService.Entities.Trades.Repository;
 using EasyTrade.BrokerService.ExceptionHandling;
 using EasyTrade.BrokerService.ExceptionHandling.Exceptions;
 using EasyTrade.BrokerService.Helpers;
@@ -142,23 +146,112 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             AlertEndpoint endpoint
         )
         {
-            // Arrange
-            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            // Arrange: a known account holding a known instrument and an alert of that account,
+            // so past the gate every row's request would succeed and could reach any data seam;
+            // every seam records its calls.
+            GateDataSeams seams = new();
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
+                options.ConfigureServices = seams.Register
+            );
+            seams.AnswerReadsFrom(host);
             host.Flag.SetEnabled(false);
+            AccountFixture fixture = SeedAccount(host, HeldQuantity);
+            Alert alert = ArmedAlert(fixture.AccountId, fixture.InstrumentId, CreatedTime);
+            host.Alerts.Seed(alert);
 
             // Act
             using HttpResponseMessage response = await SendToEndpointAsync(
                 host,
                 endpoint,
-                Guid.NewGuid(),
-                Guid.NewGuid(),
-                Guid.NewGuid()
+                fixture.AccountId,
+                fixture.InstrumentId,
+                alert.Id
             );
 
-            // Assert: the gate read the flag once and answered before any db-adapter call.
+            // Assert
+            // The gate's exact answer: 403, application/json, {"error":"feature_disabled"}.
             await BrokerTestHost.AssertFeatureDisabledAsync(response);
+            // The gate read the portfolio-insights-enabled flag, once.
             Assert.Equal([host.Flag.FlagId], host.Flag.RequestedIds);
+            // No balance, instrument, trade, product or price call ran before the 403.
+            seams.VerifyNoCalls();
+            // Nor any alert call: the gate answered before the alert service ran.
             Assert.Equal(0, TotalAlertCalls(host.Alerts));
+        }
+
+        /// <summary>
+        /// Every data seam a gated endpoint can reach besides the alert fake: the balance,
+        /// instrument, trade and product repositories and the price connector, each a mock that
+        /// records every call made to it. The reads the endpoints make past the gate answer as
+        /// the host's seeded fakes do, so such a request finds the arranged references; any other
+        /// call answers Moq's default and is recorded all the same.
+        /// </summary>
+        private sealed class GateDataSeams
+        {
+            private readonly Mock<IBalanceRepository> _balances = new();
+            private readonly Mock<IInstrumentRepository> _instruments = new();
+            private readonly Mock<ITradeRepository> _trades = new();
+            private readonly Mock<IProductRepository> _products = new();
+            private readonly Mock<IPriceServiceConnector> _prices = new();
+
+            // For ConfigureServices, which runs after the host's own registrations, so each mock
+            // replaces the fake registered for its interface.
+            public void Register(IServiceCollection services)
+            {
+                services.AddSingleton(_balances.Object);
+                services.AddSingleton(_instruments.Object);
+                services.AddSingleton(_trades.Object);
+                services.AddSingleton(_products.Object);
+                services.AddSingleton(_prices.Object);
+            }
+
+            public void AnswerReadsFrom(BrokerTestHost host)
+            {
+                _balances
+                    .Setup(repository => repository.GetBalanceOfAccountAsync(It.IsAny<Guid>()))
+                    .Returns((Guid accountId) => host.Balances.GetBalanceOfAccountAsync(accountId));
+                _instruments
+                    .Setup(repository => repository.GetInstrumentAsync(It.IsAny<Guid>()))
+                    .Returns(
+                        (Guid instrumentId) => host.Instruments.GetInstrumentAsync(instrumentId)
+                    );
+                _instruments
+                    .Setup(repository => repository.GetAllInstrumentsAsync())
+                    .Returns(() => host.Instruments.GetAllInstrumentsAsync());
+                _instruments
+                    .Setup(repository =>
+                        repository.GetOwnedInstrumentsOfAccountAsync(It.IsAny<Guid>())
+                    )
+                    .Returns(
+                        (Guid accountId) =>
+                            host.Instruments.GetOwnedInstrumentsOfAccountAsync(accountId)
+                    );
+                _trades
+                    .Setup(repository =>
+                        repository.GetAccountTradesAsync(
+                            It.IsAny<Guid>(),
+                            It.IsAny<bool>(),
+                            It.IsAny<bool>()
+                        )
+                    )
+                    .Returns(
+                        (Guid accountId, bool onlyOpen, bool onlyLong) =>
+                            host.Trades.GetAccountTradesAsync(accountId, onlyOpen, onlyLong)
+                    );
+                _prices
+                    .Setup(connector => connector.GetLatestPrices())
+                    .Returns(() => host.Prices.GetLatestPrices());
+            }
+
+            // No Verify precedes it, so VerifyNoOtherCalls fails on any call to a seam at all.
+            public void VerifyNoCalls()
+            {
+                _balances.VerifyNoOtherCalls();
+                _instruments.VerifyNoOtherCalls();
+                _trades.VerifyNoOtherCalls();
+                _products.VerifyNoOtherCalls();
+                _prices.VerifyNoOtherCalls();
+            }
         }
 
         [Theory]
@@ -792,8 +885,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 seeded.Id
             );
 
-            // Assert: the failure reached the call it was injected into, and its diagnostic
-            // text stays in the server log rather than the response.
+            // Assert: the failure reached the call it was injected into, and its raw diagnostic
+            // text is absent from the HTTP response.
             await BrokerTestHost.AssertErrorResponseAsync(
                 response,
                 HttpStatusCode.ServiceUnavailable
@@ -854,46 +947,149 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     + "[GetBalanceOfAccountAsync] failed with status [Unknown])",
                 handled.Message
             );
-            Assert.All(
-                host.Logs.Entries,
-                entry =>
+            AssertNoLogEntryContains(host.Logs, marker);
+
+            // Neither the rendered message, nor any structured field, nor the exception of any
+            // entry holds the text.
+            static void AssertNoLogEntryContains(RecordingLogSink logs, string text)
+            {
+                Assert.All(
+                    logs.Entries,
+                    entry =>
+                    {
+                        Assert.DoesNotContain(text, entry.Message, StringComparison.Ordinal);
+                        Assert.All(
+                            entry.State,
+                            pair =>
+                                Assert.DoesNotContain(
+                                    text,
+                                    pair.Value?.ToString() ?? string.Empty,
+                                    StringComparison.Ordinal
+                                )
+                        );
+                        AssertLoggedExceptionOmits(entry.Exception, text);
+                    }
+                );
+            }
+
+            // A logging provider renders a logged exception through ToString(), which covers
+            // every inner exception and aggregate entry. A custom message can leave a gRPC status
+            // detail or debug exception out of that rendering, so each exception of the chain is
+            // also searched: its message, and for an RpcException its status detail and debug
+            // exception.
+            static void AssertLoggedExceptionOmits(Exception? exception, string text)
+            {
+                if (exception is null)
                 {
-                    Assert.DoesNotContain(marker, entry.Message, StringComparison.Ordinal);
-                    Assert.All(
-                        entry.State,
-                        pair =>
-                            Assert.DoesNotContain(
-                                marker,
-                                pair.Value?.ToString() ?? string.Empty,
-                                StringComparison.Ordinal
-                            )
-                    );
+                    return;
                 }
-            );
+
+                Assert.DoesNotContain(text, exception.ToString(), StringComparison.Ordinal);
+                HashSet<Exception> seen = new(ReferenceEqualityComparer.Instance);
+                Stack<Exception> pending = new();
+                pending.Push(exception);
+                while (pending.Count > 0)
+                {
+                    Exception current = pending.Pop();
+                    if (!seen.Add(current))
+                    {
+                        continue;
+                    }
+
+                    Assert.DoesNotContain(text, current.Message, StringComparison.Ordinal);
+                    if (current is RpcException rpcException)
+                    {
+                        Assert.DoesNotContain(
+                            text,
+                            rpcException.Status.Detail,
+                            StringComparison.Ordinal
+                        );
+                        if (rpcException.Status.DebugException is Exception debugException)
+                        {
+                            pending.Push(debugException);
+                        }
+                    }
+                    if (current is AggregateException aggregate)
+                    {
+                        foreach (Exception aggregated in aggregate.InnerExceptions)
+                        {
+                            pending.Push(aggregated);
+                        }
+                    }
+                    else if (current.InnerException is Exception inner)
+                    {
+                        pending.Push(inner);
+                    }
+                }
+            }
         }
 
         [Fact]
         public async Task ListAlerts_TwoAlerts_ShouldReturnNewestFirst()
         {
-            // Arrange: the older alert is stored first and has the greater id, so neither
-            // insertion order nor id order matches newest-first.
-            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
+            // Arrange: four alerts, not the two the name counts, because proving the id
+            // tie-break takes two alerts created at the same time and proving newest first
+            // around them takes one newer and one older. Newest first they are newest,
+            // tiedHigherId, tiedLowerId, oldest. The strict repository answers this account's
+            // list with them in another order, so a broker that keeps the order it receives
+            // fails. Ordering by id alone, ascending or descending, or by creation time with
+            // ascending ids on the tie, also fails. The repository answers only the two list
+            // calls below, and the empty account's list holds nothing.
+            Mock<IAlertRepository> repository = new(MockBehavior.Strict);
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
+                options.ConfigureServices = services => services.AddSingleton(repository.Object)
+            );
             host.Flag.SetEnabled(true);
             AccountFixture fixture = SeedAccount(host, HeldQuantity);
             AccountFixture emptyAccount = SeedAccount(host, null);
-            Alert older = ArmedAlert(
+            Alert newest = ArmedAlert(
                 fixture.AccountId,
                 fixture.InstrumentId,
-                CreatedTime,
-                new Guid("e2000000-0000-4000-8000-000000000002")
+                CreatedTime.AddMinutes(2),
+                new Guid("e3000000-0000-4000-8000-000000000001")
             );
-            Alert newer = ArmedAlert(
+            Alert tiedHigherId = ArmedAlert(
                 fixture.AccountId,
                 fixture.InstrumentId,
                 CreatedTime.AddMinutes(1),
-                new Guid("e2000000-0000-4000-8000-000000000001")
+                new Guid("e3000000-0000-4000-8000-000000000003")
             );
-            host.Alerts.Seed(older).Seed(newer);
+            Alert tiedLowerId = ArmedAlert(
+                fixture.AccountId,
+                fixture.InstrumentId,
+                CreatedTime.AddMinutes(1),
+                new Guid("e3000000-0000-4000-8000-000000000002")
+            );
+            Alert oldest = ArmedAlert(
+                fixture.AccountId,
+                fixture.InstrumentId,
+                CreatedTime,
+                new Guid("e3000000-0000-4000-8000-000000000004")
+            );
+            Alert[] repositoryOrder = [tiedLowerId, oldest, tiedHigherId, newest];
+            repository
+                .Setup(alerts =>
+                    alerts.ListAsync(
+                        fixture.AccountId,
+                        false,
+                        false,
+                        false,
+                        It.IsAny<CancellationToken>()
+                    )
+                )
+                .ReturnsAsync(repositoryOrder);
+            repository
+                .Setup(alerts =>
+                    alerts.ListAsync(
+                        emptyAccount.AccountId,
+                        false,
+                        false,
+                        false,
+                        It.IsAny<CancellationToken>()
+                    )
+                )
+                .ReturnsAsync(Array.Empty<Alert>());
+            Alert[] expected = [newest, tiedHigherId, tiedLowerId, oldest];
 
             // Act
             using HttpResponseMessage listed = await SendAsync(
@@ -913,13 +1109,20 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 )
             );
 
-            // Assert
+            // Assert: every alert, creation time descending and then id descending; the empty
+            // account's list is the bare envelope; both lists came from the repository above.
             JsonElement[] results = await ReadResultsAsync(listed);
-            Assert.Equal(2, results.Length);
-            AssertAlertJson(newer, results[0]);
-            AssertAlertJson(older, results[1]);
+            Assert.Equal(
+                expected.Select(alert => alert.Id),
+                results.Select(result => result.GetProperty("id").GetGuid())
+            );
+            for (int index = 0; index < expected.Length; index++)
+            {
+                AssertAlertJson(expected[index], results[index]);
+            }
             Assert.Empty(await ReadResultsAsync(emptied));
             Assert.Equal(EmptyResultsBody, await emptied.Content.ReadAsStringAsync());
+            repository.VerifyAll();
         }
 
         [Theory]
@@ -937,52 +1140,89 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             params string[] unacknowledged
         )
         {
-            // Arrange: A was created before B but triggered after it, so only trigger order
-            // lists A first; C has never triggered and is no notification.
+            // Arrange: four triggered alerts whose trigger order, newest first, is latest,
+            // acknowledgedAlert, disabledAlert, earliest. They are stored earliest trigger first,
+            // so a list left in storage order comes out reversed. Neither creation time nor id,
+            // ascending or descending, puts all four or the three unacknowledged ones in trigger
+            // order, so sorting by either fails. armedAlert, the newest created, has never
+            // triggered, so a list that ignores the trigger filter shows it.
             await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync();
             host.Flag.SetEnabled(true);
             AccountFixture fixture = SeedAccount(host, HeldQuantity);
             DateTimeOffset firstTrigger = CreatedTime.AddHours(1);
-            Alert unacknowledgedAlert = ArmedAlert(
-                fixture.AccountId,
-                fixture.InstrumentId,
-                CreatedTime
+            Alert earliest = TriggeredFixtureAlert(
+                fixture,
+                new Guid("e4000000-0000-4000-8000-000000000001"),
+                CreatedTime.AddMinutes(2),
+                firstTrigger,
+                101m
+            );
+            Alert disabledAlert = TriggeredFixtureAlert(
+                fixture,
+                new Guid("e4000000-0000-4000-8000-000000000004"),
+                CreatedTime,
+                firstTrigger.AddMinutes(1),
+                102.5m
             ) with
             {
                 ArmingRevision = 2,
-                TriggeredAt = firstTrigger.AddMinutes(1),
-                TriggerValue = 110m,
             };
-            Alert acknowledgedAlert = ArmedAlert(
-                fixture.AccountId,
-                fixture.InstrumentId,
-                CreatedTime.AddMinutes(1)
+            Alert acknowledgedAlert = TriggeredFixtureAlert(
+                fixture,
+                new Guid("e4000000-0000-4000-8000-000000000002"),
+                CreatedTime.AddMinutes(3),
+                firstTrigger.AddMinutes(2),
+                105.5m
             ) with
             {
-                TriggeredAt = firstTrigger,
-                TriggerValue = 105.5m,
                 Acknowledged = true,
             };
+            Alert latest = TriggeredFixtureAlert(
+                fixture,
+                new Guid("e4000000-0000-4000-8000-000000000003"),
+                CreatedTime.AddMinutes(1),
+                firstTrigger.AddMinutes(3),
+                110m
+            );
             Alert armedAlert = ArmedAlert(
                 fixture.AccountId,
                 fixture.InstrumentId,
-                CreatedTime.AddMinutes(2)
+                CreatedTime.AddMinutes(4)
             );
-            host.Alerts.Seed(unacknowledgedAlert).Seed(acknowledgedAlert).Seed(armedAlert);
+            host.Alerts.Seed(earliest)
+                .Seed(disabledAlert)
+                .Seed(acknowledgedAlert)
+                .Seed(latest)
+                .Seed(armedAlert);
+            Alert disabled = disabledAlert with { Enabled = false };
             string path = NotificationsPath(fixture.AccountId, unacknowledged);
             Alert[] expected = includesAcknowledged
-                ? [unacknowledgedAlert, acknowledgedAlert]
-                : [unacknowledgedAlert];
+                ? [latest, acknowledgedAlert, disabled, earliest]
+                : [latest, disabled, earliest];
 
-            // Act
+            // Act & Assert 1: disabling a triggered, unacknowledged alert over HTTP answers with
+            // its trigger time, trigger value, acknowledgement and arming revision unchanged.
+            using HttpResponseMessage patched = await SendAsync(
+                host,
+                new AlertRequest(HttpMethod.Patch, $"{AlertsPath}/{disabledAlert.Id}", DisableBody)
+            );
+            await AssertStatusAsync(patched, HttpStatusCode.OK);
+            AssertAlertJson(disabled, await BrokerTestHost.ReadJsonAsync(patched));
+
+            // Act 2
             using HttpResponseMessage response = await SendAsync(
                 host,
                 new AlertRequest(HttpMethod.Get, path, null)
             );
 
-            // Assert: each item carries its trigger data and its arming revision.
+            // Assert 2: exactly the expected notifications, in trigger order. The disabled alert
+            // stays listed, so a list that drops disabled alerts fails; each item carries its
+            // trigger data, its arming revision and its enabled state.
             JsonElement[] results = await ReadResultsAsync(response);
-            Assert.Equal(expected.Length, results.Length);
+            Assert.Equal(
+                expected.Select(alert => alert.Id),
+                results.Select(result => result.GetProperty("id").GetGuid())
+            );
             for (int index = 0; index < expected.Length; index++)
             {
                 AssertAlertJson(expected[index], results[index]);
@@ -1014,12 +1254,178 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 new AlertRequest(HttpMethod.Post, $"{AlertsPath}/{seeded.Id}/acknowledge", null)
             );
 
-            // Assert: an arming that has not triggered is left as it was, so a future trigger
-            // is never acknowledged in advance.
+            // Assert: the write is sent whatever the read showed, since db-adapter decides from
+            // the row at the write. An arming that has not triggered is left as it was, so a
+            // future trigger is never acknowledged in advance.
             await AssertStatusAsync(response, HttpStatusCode.NoContent);
             Assert.Empty(await response.Content.ReadAsStringAsync());
+            Assert.Equal(1, host.Alerts.CallCount(FakeAlertRepositoryMethod.Acknowledge));
             Alert expected = triggered ? seeded with { Acknowledged = true } : seeded;
             Assert.Equal(expected, host.Alerts.Get(seeded.Id));
+        }
+
+        [Fact]
+        public async Task AcknowledgeAlert_TriggeredAfterRead_ShouldAcknowledgeCurrentArming()
+        {
+            // Arrange: the broker's read sees the armed row, then a trigger of that arming
+            // commits through the fake's conditional write before the broker's acknowledge write.
+            const decimal triggerValue = 100.5m;
+            await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
+                options.ConfigureServices = services =>
+                    services
+                        .AddSingleton(provider => new TriggerAfterReadAlertRepository(
+                            provider.GetRequiredService<FakeAlertRepository>(),
+                            triggerValue
+                        ))
+                        .AddSingleton<IAlertRepository>(provider =>
+                            provider.GetRequiredService<TriggerAfterReadAlertRepository>()
+                        )
+            );
+            host.Flag.SetEnabled(true);
+            AccountFixture fixture = SeedAccount(host, HeldQuantity);
+            Alert seeded = ArmedAlert(fixture.AccountId, fixture.InstrumentId, CreatedTime);
+            host.Alerts.Seed(seeded);
+
+            // Act
+            using HttpResponseMessage response = await SendAsync(
+                host,
+                new AlertRequest(HttpMethod.Post, $"{AlertsPath}/{seeded.Id}/acknowledge", null)
+            );
+
+            // Assert: the read returned the untriggered row and the trigger committed after it,
+            // yet the one write acknowledged that trigger at the same arming, because the
+            // decision follows the row at the write, not the broker's read.
+            await AssertStatusAsync(response, HttpStatusCode.NoContent);
+            Assert.Empty(await response.Content.ReadAsStringAsync());
+            TriggerAfterReadAlertRepository racing =
+                host.Services.GetRequiredService<TriggerAfterReadAlertRepository>();
+            Assert.Equal(seeded, racing.Read);
+            Assert.Equal(
+                [new AlertTriggerCall(seeded.Id, seeded.ArmingRevision, triggerValue, true)],
+                host.Alerts.TriggerCalls
+            );
+            Alert? triggeredRow = racing.Committed;
+            Assert.NotNull(triggeredRow);
+            Assert.NotNull(triggeredRow.TriggeredAt);
+            Assert.Equal(1, host.Alerts.CallCount(FakeAlertRepositoryMethod.Acknowledge));
+            Assert.Equal(
+                seeded with
+                {
+                    TriggeredAt = triggeredRow.TriggeredAt,
+                    TriggerValue = triggerValue,
+                    Acknowledged = true,
+                },
+                host.Alerts.Get(seeded.Id)
+            );
+        }
+
+        // The host's fake behind a read that, once it has its snapshot and before it returns,
+        // triggers the arming it read through the fake's conditional write, as an evaluator
+        // committing between an acknowledge's read and its write would. Every other call goes to
+        // the fake unchanged.
+        private sealed class TriggerAfterReadAlertRepository(
+            FakeAlertRepository store,
+            decimal racingTriggerValue
+        ) : IAlertRepository
+        {
+            private Alert? _read;
+            private Alert? _committed;
+
+            // The row the read returned, taken before the trigger.
+            public Alert? Read => Volatile.Read(ref _read);
+
+            // The row as the trigger committed it; null until a trigger succeeds.
+            public Alert? Committed => Volatile.Read(ref _committed);
+
+            public Task<Alert> CreateAsync(
+                Guid accountId,
+                AlertType type,
+                Guid instrumentId,
+                AlertDirection direction,
+                decimal threshold,
+                CancellationToken cancellationToken = default
+            )
+            {
+                return store.CreateAsync(
+                    accountId,
+                    type,
+                    instrumentId,
+                    direction,
+                    threshold,
+                    cancellationToken
+                );
+            }
+
+            public Task<IReadOnlyList<Alert>> ListAsync(
+                Guid? accountId,
+                bool armedOnly,
+                bool triggeredOnly,
+                bool unacknowledgedOnly,
+                CancellationToken cancellationToken = default
+            )
+            {
+                return store.ListAsync(
+                    accountId,
+                    armedOnly,
+                    triggeredOnly,
+                    unacknowledgedOnly,
+                    cancellationToken
+                );
+            }
+
+            public async Task<Alert?> GetAlertAsync(
+                Guid id,
+                CancellationToken cancellationToken = default
+            )
+            {
+                Alert? read = await store.GetAlertAsync(id, cancellationToken);
+                Volatile.Write(ref _read, read);
+                if (
+                    read is not null
+                    && await store.TriggerAsync(
+                        id,
+                        read.ArmingRevision,
+                        racingTriggerValue,
+                        cancellationToken
+                    )
+                )
+                {
+                    Volatile.Write(ref _committed, store.Get(id));
+                }
+                return read;
+            }
+
+            public Task<Alert?> UpdateEnabledAsync(
+                Guid id,
+                bool enabled,
+                CancellationToken cancellationToken = default
+            )
+            {
+                return store.UpdateEnabledAsync(id, enabled, cancellationToken);
+            }
+
+            public Task<bool> DeleteAsync(Guid id, CancellationToken cancellationToken = default)
+            {
+                return store.DeleteAsync(id, cancellationToken);
+            }
+
+            public Task<bool> AcknowledgeAsync(
+                Guid id,
+                CancellationToken cancellationToken = default
+            )
+            {
+                return store.AcknowledgeAsync(id, cancellationToken);
+            }
+
+            public Task<bool> TriggerAsync(
+                Guid id,
+                int armingRevision,
+                decimal triggerValue,
+                CancellationToken cancellationToken = default
+            )
+            {
+                return store.TriggerAsync(id, armingRevision, triggerValue, cancellationToken);
+            }
         }
 
         // Calls the controller directly, not over HTTP: MVC binds an action's CancellationToken
@@ -1178,6 +1584,22 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 Acknowledged: false,
                 CreatedAt: createdAt
             );
+        }
+
+        // An enabled, unacknowledged alert of the fixture account whose first arming triggered.
+        private static Alert TriggeredFixtureAlert(
+            AccountFixture fixture,
+            Guid id,
+            DateTimeOffset createdAt,
+            DateTimeOffset triggeredAt,
+            decimal triggerValue
+        )
+        {
+            return ArmedAlert(fixture.AccountId, fixture.InstrumentId, createdAt, id) with
+            {
+                TriggeredAt = triggeredAt,
+                TriggerValue = triggerValue,
+            };
         }
 
         /// <summary>

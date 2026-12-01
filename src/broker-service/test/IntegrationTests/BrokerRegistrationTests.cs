@@ -29,17 +29,44 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// that the existing registrations stay in place, and that the host starts and skips its
     /// startup evaluation cycle while the flag service refuses connections. Over a plain service
     /// collection, it also keeps a clock registered before it, and the feature reads the flag
-    /// through whichever FeatureProvider is registered.
+    /// through whichever FeatureProvider is registered. It also holds the test host's own
+    /// guarantees: disposal restores the process-wide OpenFeature providers that its production
+    /// start found, and its start, its cycles and a failed start's release are bounded by their
+    /// deadlines.
     /// </summary>
     [Collection(BrokerHostCollection.Name)]
     public class BrokerRegistrationTests
     {
+        private const string AnsweredFlagId = "broker-host-answered-flag";
+
+        // A domain the tests bind a provider to, standing for bindings the host must not touch.
+        private const string NamedDomain = "broker-host-tests-named-domain";
+
+        // The starts of the host's deadline messages: a wait its bound ended, and work that
+        // ended only after the deadline cancelled its token.
+        private const string CycleHeldStart = "The alert evaluation cycle had not ended";
+        private const string CyclePastStart =
+            "The alert evaluation cycle ended only after its deadline";
+        private const string StartHeldStart = "The broker host had not started";
+        private const string StartPastStart =
+            "The broker host's start ended only after its deadline";
+        private const string TeardownHeldStart = "The broker host had not stopped";
+
         // Bounds the schedulers' startup run, far inside the 3,600 s interval the host sets, so
         // the startup cycle is the only alert evaluation cycle a test can see.
         private static readonly TimeSpan StartupWait = TimeSpan.FromSeconds(10);
 
         // How long both hosted services may take to stop.
         private static readonly TimeSpan StopDeadline = TimeSpan.FromSeconds(5);
+
+        // The deadline of the bound tests, kept on a ManualTimeProvider they advance, so none of
+        // them waits for it; the host's bound adds as much again.
+        private static readonly TimeSpan ShortDeadline = TimeSpan.FromSeconds(1);
+
+        // A real-time watchdog over waits the tests drive, far beyond anything they take, so only
+        // a host that never ends its own wait meets it, and that TimeoutException carries none
+        // of the host's messages.
+        private static readonly TimeSpan AssertionLimit = TimeSpan.FromSeconds(20);
 
         [Fact]
         public async Task AddBrokerServiceDependencyGroup_NewServices_ShouldResolve()
@@ -225,6 +252,367 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Equal(Constants.PortfolioInsightsEnabled, resolvedKey);
         }
 
+        // The cases below cover the test host's own guarantees: what production startup changes
+        // in the process is undone on disposal, and nothing else of the process is touched.
+
+        [Fact]
+        public async Task DisposeHost_AfterProductionStart_ShouldRestorePriorOpenFeatureProviders()
+        {
+            // Arrange
+            (PluginProvider earlier, PluginProvider named) = await InstallPriorProvidersAsync();
+            await using StubHttpServer stub = await StubHttpServer.StartAsync();
+            stub.SetFlagEnabled(false);
+            FeatureProvider whileRunning;
+            FeatureProvider? registered;
+            bool namedWhileRunning;
+
+            // Act
+            await using (BrokerTestHost host = await BrokerTestHost.StartProductionAsync(stub))
+            {
+                await host.WaitForStartupLinesAsync(StartupWait);
+                whileRunning = Api.Instance.GetProvider();
+                registered = host.Services.GetService<FeatureProvider>();
+                namedWhileRunning = await AnswersAsync(Api.Instance.GetClient(NamedDomain));
+            }
+            ProvidersAfterRelease after = await ReadProvidersAfterReleaseAsync();
+
+            // Assert
+            // While the host runs, the shipped init action has made its provider the default,
+            // and the binding the test made under its own domain keeps answering.
+            Assert.IsType<PluginProvider>(registered);
+            Assert.Same(registered, whileRunning);
+            Assert.True(namedWhileRunning);
+            AssertPriorProvidersRestored(after, earlier, named);
+        }
+
+        [Fact]
+        public async Task StartHost_StartupFails_ShouldRestorePriorOpenFeatureProviders()
+        {
+            // Arrange
+            (PluginProvider earlier, PluginProvider named) = await InstallPriorProvidersAsync();
+            await using StubHttpServer stub = await StubHttpServer.StartAsync();
+            stub.SetFlagEnabled(false);
+            // Registered after the composition root, so it starts after the init action that
+            // installs the host's provider, and fails the start there.
+            FailingStartService failing = new();
+
+            // Act
+            Exception? startFailure = await Record.ExceptionAsync(
+                () =>
+                    BrokerTestHost.StartProductionAsync(
+                        stub,
+                        options =>
+                            options.ConfigureServices = services =>
+                                services.AddHostedService(_ => failing)
+                    )
+            );
+            ProvidersAfterRelease after = await ReadProvidersAfterReleaseAsync();
+
+            // Assert
+            InvalidOperationException failure = Assert.IsType<InvalidOperationException>(
+                startFailure
+            );
+            Assert.Equal(FailingStartService.FailureMessage, failure.Message);
+            // The host had installed its own provider, one the test did not create, before its
+            // start failed, and the test's domain binding answered then.
+            Assert.IsType<PluginProvider>(failing.ProviderAtStart);
+            Assert.NotSame(earlier, failing.ProviderAtStart);
+            Assert.NotSame(named, failing.ProviderAtStart);
+            Assert.True(failing.NamedAnswerAtStart);
+            AssertPriorProvidersRestored(after, earlier, named);
+        }
+
+        [Fact]
+        public async Task DisposeHosts_NestedProductionStarts_ShouldRestoreEachPriorProvider()
+        {
+            // Arrange
+            (PluginProvider earlier, PluginProvider named) = await InstallPriorProvidersAsync();
+            await using StubHttpServer stub = await StubHttpServer.StartAsync();
+            stub.SetFlagEnabled(false);
+            FeatureProvider? outerRegistered;
+            FeatureProvider? innerRegistered;
+            FeatureProvider whileInnerRuns;
+            FeatureProvider afterInner;
+
+            // Act
+            // Nested declarations dispose the inner host first, the order the host requires.
+            await using (BrokerTestHost outer = await BrokerTestHost.StartProductionAsync(stub))
+            {
+                await outer.WaitForStartupLinesAsync(StartupWait);
+                outerRegistered = outer.Services.GetService<FeatureProvider>();
+                await using (BrokerTestHost inner = await BrokerTestHost.StartProductionAsync(stub))
+                {
+                    await inner.WaitForStartupLinesAsync(StartupWait);
+                    innerRegistered = inner.Services.GetService<FeatureProvider>();
+                    whileInnerRuns = Api.Instance.GetProvider();
+                }
+                afterInner = Api.Instance.GetProvider();
+            }
+            ProvidersAfterRelease after = await ReadProvidersAfterReleaseAsync();
+
+            // Assert
+            // Each host's start made its own provider the default, and each disposal made the
+            // default of that start current again: the outer host's, then the test's.
+            Assert.IsType<PluginProvider>(outerRegistered);
+            Assert.IsType<PluginProvider>(innerRegistered);
+            Assert.NotSame(outerRegistered, innerRegistered);
+            Assert.Same(innerRegistered, whileInnerRuns);
+            Assert.Same(outerRegistered, afterInner);
+            AssertPriorProvidersRestored(after, earlier, named);
+        }
+
+        // The host bounds its own start, cycles and a failed start's release, so a hang fails the
+        // test instead of stalling the run, whatever the hung code does with its token. Each
+        // case runs the deadlines on a ManualTimeProvider and advances it once the host has
+        // created the timers it drives.
+
+        [Fact]
+        public async Task RunCycle_EvaluatorIgnoresDeadline_ShouldThrowTimeoutAndKeepScopeUntilEnd()
+        {
+            // Arrange
+            ManualTimeProvider clock = new();
+            HeldEvaluator evaluator = new(HeldCycleEnd.OnRelease);
+            await using BrokerTestHost host = await StartHeldCycleHostAsync(evaluator, clock);
+            try
+            {
+                // Act
+                Task<AlertEvaluationResult> cycle = await StartTimedCycleAsync(host, clock);
+                // The deadline fires, which the evaluator ignores, and then the bound.
+                clock.Advance(ShortDeadline + ShortDeadline);
+                TimeoutException timeout = await Assert.ThrowsAsync<TimeoutException>(
+                    () => cycle.WaitAsync(AssertionLimit)
+                );
+                bool disposedWhileHeld = evaluator.Disposed;
+                evaluator.Release();
+                // Waits, bounded, for the released cycle's scope.
+                await host.DisposeAsync();
+
+                // Assert
+                // The host's own bound ended the wait: it wraps the timed-out wait for the cycle.
+                Assert.StartsWith(CycleHeldStart, timeout.Message);
+                Assert.IsType<TimeoutException>(timeout.InnerException);
+                Assert.True(evaluator.Token.IsCancellationRequested);
+                // The scope outlived the call while the cycle ran, and was released after it.
+                Assert.False(disposedWhileHeld);
+                Assert.True(evaluator.Disposed);
+            }
+            finally
+            {
+                evaluator.Release();
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task RunCycle_EvaluatorHonoursDeadline_ShouldThrowTimeoutAfterCancellingToken(
+            bool throwsCancellation
+        )
+        {
+            // Arrange
+            ManualTimeProvider clock = new();
+            HeldEvaluator evaluator = new(
+                throwsCancellation ? HeldCycleEnd.ThrowsCancellation : HeldCycleEnd.ReportsCancelled
+            );
+            await using BrokerTestHost host = await StartHeldCycleHostAsync(evaluator, clock);
+
+            // Act
+            Task<AlertEvaluationResult> cycle = await StartTimedCycleAsync(host, clock);
+            // Only the deadline fires, so the bound cannot end the wait before the evaluator has
+            // seen its token cancelled.
+            clock.Advance(ShortDeadline);
+            TimeoutException timeout = await Assert.ThrowsAsync<TimeoutException>(
+                () => cycle.WaitAsync(AssertionLimit)
+            );
+
+            // Assert
+            // The cycle ended, as cancelled or by throwing, only once the deadline cancelled it.
+            Assert.StartsWith(CyclePastStart, timeout.Message);
+            Assert.Equal(throwsCancellation, timeout.InnerException is OperationCanceledException);
+            Assert.Equal(throwsCancellation, timeout.InnerException is not null);
+            Assert.True(evaluator.Token.IsCancellationRequested);
+            // The cycle ended, so its scope was released before the call failed.
+            Assert.True(evaluator.Disposed);
+        }
+
+        [Fact]
+        public async Task RunCycle_CallerCancels_ShouldReturnEvaluatorOutcome()
+        {
+            // Arrange
+            HeldEvaluator evaluator = new(HeldCycleEnd.ReportsCancelled);
+            await using BrokerTestHost host = await StartHeldCycleHostAsync(
+                evaluator,
+                new ManualTimeProvider()
+            );
+            using CancellationTokenSource caller = new();
+            await caller.CancelAsync();
+
+            // Act
+            AlertEvaluationResult result = await host.RunCycleAsync(caller.Token)
+                .WaitAsync(AssertionLimit);
+
+            // Assert
+            // The caller's own cancellation is the evaluator's to report, not a timeout.
+            Assert.Equal(AlertEvaluationOutcome.Cancelled, result.Outcome);
+            Assert.True(evaluator.Token.IsCancellationRequested);
+            Assert.True(evaluator.Disposed);
+        }
+
+        [Fact]
+        public async Task RunCycle_CallerCancelsAndEvaluatorThrows_ShouldRethrowCancellation()
+        {
+            // Arrange
+            HeldEvaluator evaluator = new(HeldCycleEnd.ThrowsCancellation);
+            await using BrokerTestHost host = await StartHeldCycleHostAsync(
+                evaluator,
+                new ManualTimeProvider()
+            );
+            using CancellationTokenSource caller = new();
+            await caller.CancelAsync();
+
+            // Act
+            Exception? failure = await Record.ExceptionAsync(
+                () => host.RunCycleAsync(caller.Token).WaitAsync(AssertionLimit)
+            );
+
+            // Assert
+            // The caller's cancellation travels as thrown, never as the host's deadline.
+            Assert.IsAssignableFrom<OperationCanceledException>(failure);
+            Assert.True(evaluator.Disposed);
+        }
+
+        [Theory]
+        [InlineData(false, StartHeldStart)]
+        [InlineData(true, StartPastStart)]
+        public async Task StartHost_StartExceedsDeadline_ShouldThrowTimeout(
+            bool honoursToken,
+            string expectedStart
+        )
+        {
+            // Arrange
+            ManualTimeProvider clock = new();
+            HeldStartService held = new(honoursToken);
+            try
+            {
+                // Act
+                Task<BrokerTestHost> start = StartHeldHostAsync(held, clock);
+                // The start's deadline and bound.
+                await clock.WaitForCreatedTimersAsync(2).WaitAsync(AssertionLimit);
+                // A start that honours its token ends once the deadline fires; one that ignores
+                // it is left to the bound.
+                clock.Advance(honoursToken ? ShortDeadline : ShortDeadline + ShortDeadline);
+                TimeoutException timeout = await Assert.ThrowsAsync<TimeoutException>(
+                    () => start.WaitAsync(AssertionLimit)
+                );
+
+                // Assert
+                // The host's own bound ended the start, through its release-and-throw path.
+                Assert.StartsWith(expectedStart, timeout.Message);
+                Assert.True(held.Token.IsCancellationRequested);
+            }
+            finally
+            {
+                held.Release();
+            }
+        }
+
+        [Fact]
+        public async Task StartHost_StartAndStopHeld_ShouldThrowHostTimeouts()
+        {
+            // Arrange
+            ManualTimeProvider clock = new();
+            HeldStartService held = new(honoursToken: false, holdsStop: true);
+            try
+            {
+                // Act
+                Task<BrokerTestHost> start = StartHeldHostAsync(held, clock);
+                // The start's deadline fires, which the service ignores, and then its bound,
+                // which sends the host into the release a failed start makes.
+                await clock.WaitForCreatedTimersAsync(2).WaitAsync(AssertionLimit);
+                clock.Advance(ShortDeadline + ShortDeadline);
+                // The release's teardown bound, once the held service has been asked to stop.
+                await clock.WaitForCreatedTimersAsync(3).WaitAsync(AssertionLimit);
+                await held.StopRequested.WaitAsync(AssertionLimit);
+                // The release a failed start makes gets the start's own bound, so advancing by
+                // that alone ends it; the 15 s TeardownTimeout of a disposal is never reached.
+                clock.Advance(ShortDeadline + ShortDeadline);
+                AggregateException failure = await Assert.ThrowsAsync<AggregateException>(
+                    () => start.WaitAsync(AssertionLimit)
+                );
+
+                // Assert
+                // The host's own bounds ended both the start and its release, in that order.
+                Assert.Collection(
+                    failure.InnerExceptions,
+                    startFailure =>
+                        Assert.StartsWith(
+                            StartHeldStart,
+                            Assert.IsType<TimeoutException>(startFailure).Message
+                        ),
+                    releaseFailure =>
+                        Assert.StartsWith(
+                            TeardownHeldStart,
+                            Assert.IsType<TimeoutException>(releaseFailure).Message
+                        )
+                );
+                Assert.True(held.StopRequested.IsCompleted);
+            }
+            finally
+            {
+                // Ends the held start and stop, so the release ends in the background.
+                held.Release();
+            }
+        }
+
+        [Theory]
+        [InlineData(nameof(BrokerTestHostOptions.CycleTimeout), 0)]
+        [InlineData(nameof(BrokerTestHostOptions.CycleTimeout), 600_001)]
+        [InlineData(nameof(BrokerTestHostOptions.StartTimeout), -1)]
+        [InlineData(nameof(BrokerTestHostOptions.StartTimeout), 600_001)]
+        public async Task StartHost_DeadlineOutOfRange_ShouldThrowArgumentOutOfRange(
+            string option,
+            int milliseconds
+        )
+        {
+            // Arrange
+            TimeSpan deadline = TimeSpan.FromMilliseconds(milliseconds);
+
+            // Act
+            ArgumentOutOfRangeException failure =
+                await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+                    () =>
+                        BrokerTestHost.StartComposedAsync(options =>
+                        {
+                            if (option == nameof(BrokerTestHostOptions.CycleTimeout))
+                            {
+                                options.CycleTimeout = deadline;
+                            }
+                            else
+                            {
+                                options.StartTimeout = deadline;
+                            }
+                        })
+                );
+
+            // Assert
+            Assert.Equal(option, failure.ParamName);
+        }
+
+        [Fact]
+        public async Task StartHost_DeadlineClockNull_ShouldThrowArgumentNull()
+        {
+            // Arrange
+            TimeProvider? clock = null;
+
+            // Act
+            ArgumentNullException failure = await Assert.ThrowsAsync<ArgumentNullException>(
+                () => BrokerTestHost.StartComposedAsync(options => options.DeadlineClock = clock!)
+            );
+
+            // Assert
+            Assert.Equal(nameof(BrokerTestHostOptions.DeadlineClock), failure.ParamName);
+        }
+
         // Resolves the service twice from one scope: the planned implementation both times, as
         // two distinct instances, which neither a scoped nor a singleton registration gives.
         private static void AssertTransient<TService, TImplementation>(IServiceProvider scope)
@@ -259,6 +647,267 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     BrokerTestHost.AlertEvaluationSkippedMessage,
                     StringComparison.Ordinal
                 );
+        }
+
+        // Installs through the global API an answering default provider, as OpenFeatureTests
+        // leaves one, and another under NamedDomain, a binding no host may touch, so the host's
+        // start replaces a provider the API holds, and any other PluginProvider seen afterwards
+        // is the host's.
+        private static async Task<(
+            PluginProvider Earlier,
+            PluginProvider Named
+        )> InstallPriorProvidersAsync()
+        {
+            PluginProvider earlier = CreateAnsweringProvider();
+            PluginProvider named = CreateAnsweringProvider();
+            await Api.Instance.SetProviderAsync(earlier);
+            await Api.Instance.SetProviderAsync(NamedDomain, named);
+            return (earlier, named);
+        }
+
+        // Reads both providers and their answers after a host released the API, then installs a
+        // fresh default, as the next host start or OpenFeatureTests does, which OpenFeature
+        // refuses once the default it replaces was re-installed after it had been shut down.
+        private static async Task<ProvidersAfterRelease> ReadProvidersAfterReleaseAsync()
+        {
+            FeatureProvider restoredDefault = Api.Instance.GetProvider();
+            bool defaultAnswer = await AnswersAsync(Api.Instance.GetClient());
+            FeatureProvider restoredNamed = Api.Instance.GetProvider(NamedDomain);
+            bool namedAnswer = await AnswersAsync(Api.Instance.GetClient(NamedDomain));
+            PluginProvider next = CreateAnsweringProvider();
+            Exception? replaceFailure = await Record.ExceptionAsync(
+                () => Api.Instance.SetProviderAsync(next)
+            );
+            bool replaced = ReferenceEquals(next, Api.Instance.GetProvider());
+            bool replacementAnswer = await AnswersAsync(Api.Instance.GetClient());
+            return new ProvidersAfterRelease(
+                restoredDefault,
+                defaultAnswer,
+                restoredNamed,
+                namedAnswer,
+                replaceFailure,
+                replaced,
+                replacementAnswer
+            );
+        }
+
+        // The default the test installed is current again and answers, the test's domain still
+        // holds its own provider, which answers, and the restored default is replaceable: the
+        // fresh default installs, becomes current and answers.
+        private static void AssertPriorProvidersRestored(
+            ProvidersAfterRelease after,
+            PluginProvider earlier,
+            PluginProvider named
+        )
+        {
+            Assert.Same(earlier, after.Default);
+            Assert.True(after.DefaultAnswer);
+            Assert.Same(named, after.Named);
+            Assert.True(after.NamedAnswer);
+            Assert.Null(after.ReplaceFailure);
+            Assert.True(after.Replaced);
+            Assert.True(after.ReplacementAnswer);
+        }
+
+        // Resolves AnsweredFlagId through client; true only from an answering provider.
+        private static Task<bool> AnswersAsync(FeatureClient client)
+        {
+            return client.GetBooleanValueAsync(AnsweredFlagId, false);
+        }
+
+        // Answers only AnsweredFlagId, and with true, so a true read shows it current and ready.
+        private static PluginProvider CreateAnsweringProvider()
+        {
+            return new PluginProvider(
+                new SwitchableFeatureFlagServiceConnector(
+                    AnsweredFlagId,
+                    SwitchableFlagMode.Enabled
+                )
+            );
+        }
+
+        // The process-wide OpenFeature state ReadProvidersAfterReleaseAsync observed.
+        private sealed record ProvidersAfterRelease(
+            FeatureProvider Default,
+            bool DefaultAnswer,
+            FeatureProvider Named,
+            bool NamedAnswer,
+            Exception? ReplaceFailure,
+            bool Replaced,
+            bool ReplacementAnswer
+        );
+
+        // Fails the host's start once the hosted services registered before it have started,
+        // recording the process-wide default provider and the NamedDomain answer at that moment.
+        private sealed class FailingStartService : IHostedService
+        {
+            public const string FailureMessage = "The host start fails after the init action.";
+
+            public FeatureProvider? ProviderAtStart { get; private set; }
+
+            public bool NamedAnswerAtStart { get; private set; }
+
+            public async Task StartAsync(CancellationToken cancellationToken)
+            {
+                ProviderAtStart = Api.Instance.GetProvider();
+                NamedAnswerAtStart = await AnswersAsync(Api.Instance.GetClient(NamedDomain));
+                throw new InvalidOperationException(FailureMessage);
+            }
+
+            public Task StopAsync(CancellationToken cancellationToken)
+            {
+                return Task.CompletedTask;
+            }
+        }
+
+        // A composed host whose cycles run evaluator under ShortDeadline on clock.
+        private static Task<BrokerTestHost> StartHeldCycleHostAsync(
+            HeldEvaluator evaluator,
+            ManualTimeProvider clock
+        )
+        {
+            return BrokerTestHost.StartComposedAsync(options =>
+            {
+                options.CycleTimeout = ShortDeadline;
+                options.DeadlineClock = clock;
+                options.ConfigureServices = services =>
+                    services.AddScoped<IAlertEvaluationService>(_ => evaluator);
+            });
+        }
+
+        // Starts a cycle on host and hands it back once the host has created the cycle's
+        // deadline and bound on clock, so an advance reaches both. Read after the host started,
+        // the count leaves out the timers of the start, which creates its bound only when it
+        // does not end at once.
+        private static async Task<Task<AlertEvaluationResult>> StartTimedCycleAsync(
+            BrokerTestHost host,
+            ManualTimeProvider clock
+        )
+        {
+            int timersBefore = clock.CreatedTimerCount;
+            Task<AlertEvaluationResult> cycle = host.RunCycleAsync();
+            await clock.WaitForCreatedTimersAsync(timersBefore + 2).WaitAsync(AssertionLimit);
+            return cycle;
+        }
+
+        // Starts a composed host whose start held holds, under ShortDeadline on clock.
+        private static Task<BrokerTestHost> StartHeldHostAsync(
+            HeldStartService held,
+            ManualTimeProvider clock
+        )
+        {
+            return BrokerTestHost.StartComposedAsync(options =>
+            {
+                options.StartTimeout = ShortDeadline;
+                options.DeadlineClock = clock;
+                options.ConfigureServices = services => services.AddHostedService(_ => held);
+            });
+        }
+
+        private enum HeldCycleEnd
+        {
+            // Ignores its token and ends, Completed, only on Release.
+            OnRelease,
+
+            // Ends on Release, or reports Cancelled once its token is cancelled.
+            ReportsCancelled,
+
+            // Ends on Release, or throws once its token is cancelled.
+            ThrowsCancellation,
+        }
+
+        // An evaluator whose cycle is held until Release or, as its mode says, its token; the
+        // scope that resolved it disposes it.
+        private sealed class HeldEvaluator(HeldCycleEnd end) : IAlertEvaluationService, IDisposable
+        {
+            private readonly TaskCompletionSource _released = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            private int _disposed;
+
+            public CancellationToken Token { get; private set; }
+
+            public bool Disposed => Volatile.Read(ref _disposed) == 1;
+
+            public void Release()
+            {
+                _released.TrySetResult();
+            }
+
+            public async Task<AlertEvaluationResult> RunCycleAsync(
+                CancellationToken cancellationToken
+            )
+            {
+                Token = cancellationToken;
+                if (end == HeldCycleEnd.OnRelease)
+                {
+                    await _released.Task;
+                    return Result(AlertEvaluationOutcome.Completed);
+                }
+
+                try
+                {
+                    await _released.Task.WaitAsync(cancellationToken);
+                }
+                catch (OperationCanceledException) when (end == HeldCycleEnd.ReportsCancelled)
+                {
+                    return Result(AlertEvaluationOutcome.Cancelled);
+                }
+                return Result(AlertEvaluationOutcome.Completed);
+            }
+
+            public void Dispose()
+            {
+                Interlocked.Exchange(ref _disposed, 1);
+            }
+
+            private static AlertEvaluationResult Result(AlertEvaluationOutcome outcome)
+            {
+                return new AlertEvaluationResult(outcome, 0, 0, 0, 0, TimeSpan.Zero);
+            }
+        }
+
+        // Holds the host's start until its token is cancelled, when honoursToken is set, or until
+        // Release, which fails it, so a released start never goes on to start Kestrel on the
+        // host the start's failure path disposed. When holdsStop is set, it also holds its stop
+        // until Release, ignoring the stop token.
+        private sealed class HeldStartService(bool honoursToken, bool holdsStop = false)
+            : IHostedService
+        {
+            private readonly TaskCompletionSource _released = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            private readonly TaskCompletionSource _stopReleased = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            private readonly TaskCompletionSource _stopRequested = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+
+            public CancellationToken Token { get; private set; }
+
+            // Completes once the host has called StopAsync.
+            public Task StopRequested => _stopRequested.Task;
+
+            public Task StartAsync(CancellationToken cancellationToken)
+            {
+                Token = cancellationToken;
+                return honoursToken ? _released.Task.WaitAsync(cancellationToken) : _released.Task;
+            }
+
+            public Task StopAsync(CancellationToken cancellationToken)
+            {
+                _stopRequested.TrySetResult();
+                return holdsStop ? _stopReleased.Task : Task.CompletedTask;
+            }
+
+            public void Release()
+            {
+                _released.TrySetException(
+                    new InvalidOperationException("The test released the held start.")
+                );
+                _stopReleased.TrySetResult();
+            }
         }
 
         /// <summary>

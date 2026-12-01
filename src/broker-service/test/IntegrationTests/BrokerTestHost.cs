@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -30,6 +31,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenFeature;
+using OpenFeature.Providers.Memory;
 
 namespace EasyTrade.BrokerService.Test.IntegrationTests
 {
@@ -56,6 +58,38 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// <summary>Settings a test applies through the factories' <c>configure</c> callback.</summary>
     public sealed class BrokerTestHostOptions
     {
+        /// <summary>
+        /// The longest <see cref="CycleTimeout"/> or <see cref="StartTimeout"/> the factories
+        /// accept.
+        /// </summary>
+        public static readonly TimeSpan MaxDeadline = TimeSpan.FromMinutes(10);
+
+        // Far above any start or cycle the tests make, a held flag read included, which the
+        // feature's 2 s deadline ends, so only a hang reaches it.
+        private static readonly TimeSpan DefaultDeadline = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// How long <see cref="BrokerTestHost.RunCycleAsync"/> lets a cycle run before it cancels
+        /// the cycle's token: 30 s unless set, positive and at most <see cref="MaxDeadline"/>.
+        /// </summary>
+        public TimeSpan CycleTimeout { get; set; } = DefaultDeadline;
+
+        /// <summary>
+        /// How long the factories let the host start before they cancel the start's token: 30 s
+        /// unless set, positive and at most <see cref="MaxDeadline"/>.
+        /// </summary>
+        public TimeSpan StartTimeout { get; set; } = DefaultDeadline;
+
+        /// <summary>
+        /// The clock of <see cref="CycleTimeout"/> and <see cref="StartTimeout"/>, of the bounds
+        /// that follow them and of the release a failed start makes; the system clock unless
+        /// set. A <c>ManualTimeProvider</c> makes them expire only when the test advances it.
+        /// Ordinary disposal, <see cref="BrokerTestHost.DisposeAsync"/>, stays on the system
+        /// clock, so a test never hangs in its teardown. It is not registered as the host's
+        /// <see cref="TimeProvider"/>.
+        /// </summary>
+        public TimeProvider DeadlineClock { get; set; } = TimeProvider.System;
+
         /// <summary>
         /// Composed mode only: registered as <see cref="IPriceServiceConnector"/> instead of
         /// <see cref="BrokerTestHost.Prices"/>, for example a mock that throws.
@@ -86,7 +120,9 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
     /// The broker on real Kestrel at a free loopback port, built for the integration tests. It
     /// is the only place in this folder that builds a <see cref="WebApplication"/>. Each host
     /// owns fresh fakes, a recording log sink and an <see cref="HttpClient"/> bound to it, and
-    /// releases its port on <see cref="StopAsync"/> or <see cref="DisposeAsync"/>.
+    /// releases its port on <see cref="StopAsync"/> or <see cref="DisposeAsync"/>. Disposal of a
+    /// production-registration host also restores the process-wide OpenFeature default provider
+    /// of its start, which the shipped startup replaced; a composed host never touches it.
     /// </summary>
     /// <remarks>
     /// Configuration holds only in-memory keys, so neither <c>appsettings.json</c> nor a
@@ -129,13 +165,34 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
 
         private const int MaxListedEntries = 50;
 
-        // Bounds teardown so a stuck hosted service cannot hang the run, yet stays longer than
-        // the 5 s a startup test allows StopAsync, so that test still detects a slow stop.
+        private const string CyclePastDeadline =
+            "The alert evaluation cycle ended only after its deadline";
+        private const string StartPastDeadline =
+            "The broker host's start ended only after its deadline";
+
+        // The host's own stop deadline, which cancels the hosted services' stop tokens; longer
+        // than the 5 s a startup test allows StopAsync, so that test still detects a slow stop.
         private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(10);
 
         // Every broker request answers within the gate's 2 s flag deadline plus processing; a
         // hung request fails the test instead of waiting for HttpClient's 100 s default.
         private static readonly TimeSpan ClientTimeout = TimeSpan.FromSeconds(30);
+
+        // The most a start or cycle gets, once its deadline cancelled its token, to end before
+        // the wait for it fails regardless; the deadline itself when that is shorter.
+        private static readonly TimeSpan MaxCancellationGrace = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// How long <see cref="DisposeAsync"/> lets the host stop and be disposed before it
+        /// raises a <see cref="TimeoutException"/> and leaves the rest to end in the background:
+        /// 15 s, longer than the 10 s <c>HostOptions.ShutdownTimeout</c> that cancels the hosted
+        /// services' stop tokens, so a stop that honours its token always ends first. The
+        /// release a failed start makes gets the start's own bound instead when that is shorter:
+        /// its <see cref="BrokerTestHostOptions.StartTimeout"/> and as long again, at most 5 s
+        /// more, so the factory's failure never waits longer on the release than on the start.
+        /// </summary>
+        // Declared after the two spans it adds, so they are initialized before it.
+        public static readonly TimeSpan TeardownTimeout = ShutdownTimeout + MaxCancellationGrace;
 
         private static readonly string AlertEvaluationCategory =
             typeof(AlertEvaluationService).FullName ?? nameof(AlertEvaluationService);
@@ -143,11 +200,28 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         private static readonly string LongTradeSchedulerCategory =
             typeof(LongTradeSchedulerService).FullName ?? nameof(LongTradeSchedulerService);
 
+        // Host-private OpenFeature domains, each keeping one production host's prior default
+        // provider bound while it runs. A released name returns here, so there are only as many
+        // as production hosts ever ran at once, and nested hosts each hold their own.
+        private static readonly ConcurrentQueue<string> FreePriorProviderDomains = new();
+        private static int _priorProviderDomainCount;
+
         private readonly RecordingLoggerProvider _loggerProvider = new();
         private readonly SwitchableFeatureFlagServiceConnector? _flag;
         private readonly WebApplication _app;
         private readonly HttpClient _client;
+        private readonly TimeSpan _cycleTimeout;
+        private readonly TimeSpan _startTimeout;
+        private readonly TimeProvider _deadlineClock;
+
+        // The scope releases of cycles that outlived RunCycleAsync's bound.
+        private readonly ConcurrentQueue<Task> _abandonedCycleReleases = new();
         private TaskCompletionSource? _stopCompletion;
+
+        // Production mode only: the default provider of the start, and the private domain that
+        // keeps it bound until disposal makes it the default again.
+        private FeatureProvider? _priorProvider;
+        private string? _priorProviderDomain;
         private int _disposed;
 
         private BrokerTestHost(
@@ -157,6 +231,9 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         )
         {
             Mode = mode;
+            _cycleTimeout = options.CycleTimeout;
+            _startTimeout = options.StartTimeout;
+            _deadlineClock = options.DeadlineClock;
             _flag =
                 mode == BrokerHostMode.Composed
                     ? new SwitchableFeatureFlagServiceConnector()
@@ -213,6 +290,27 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         /// <see cref="PortfolioInsightsFeature"/> over a real <see cref="PluginProvider"/> on
         /// <see cref="Flag"/>, with the fakes as repositories and no hosted service.
         /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// <see cref="BrokerTestHostOptions.CycleTimeout"/> or
+        /// <see cref="BrokerTestHostOptions.StartTimeout"/> is not positive or exceeds
+        /// <see cref="BrokerTestHostOptions.MaxDeadline"/>.
+        /// </exception>
+        /// <exception cref="ArgumentNullException">
+        /// <see cref="BrokerTestHostOptions.DeadlineClock"/> is null.
+        /// </exception>
+        /// <exception cref="TimeoutException">
+        /// The start had not ended by the bound of
+        /// <see cref="BrokerTestHostOptions.StartTimeout"/>, as for <see cref="RunCycleAsync"/>,
+        /// or ended only after that deadline cancelled its token. The host is released first.
+        /// </exception>
+        /// <exception cref="AggregateException">
+        /// The start failed and so did its release, which runs as <see cref="DisposeAsync"/>
+        /// describes but on <see cref="BrokerTestHostOptions.DeadlineClock"/> and with the
+        /// start's own bound, at most <see cref="TeardownTimeout"/>, for stopping and disposing
+        /// the app: the inner exceptions are the start's failure, then the release's, such as
+        /// the <see cref="TimeoutException"/> of a teardown past that bound. The factory thus
+        /// waits on the start and on that stop and disposal at most twice the start's bound.
+        /// </exception>
         public static async Task<BrokerTestHost> StartComposedAsync(
             Action<BrokerTestHostOptions>? configure = null
         )
@@ -244,6 +342,20 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         /// requests <c>/v1/prices/latest</c> at start and every 60 s after, so a test clears the
         /// stub's recordings after that wait and finishes well inside the 60 s.
         /// </remarks>
+        /// <exception cref="ArgumentOutOfRangeException">
+        /// A deadline option is out of range, as for <see cref="StartComposedAsync"/>.
+        /// </exception>
+        /// <exception cref="ArgumentNullException">
+        /// <paramref name="stub"/> or <see cref="BrokerTestHostOptions.DeadlineClock"/> is null.
+        /// </exception>
+        /// <exception cref="TimeoutException">
+        /// The start exceeded <see cref="BrokerTestHostOptions.StartTimeout"/>, as for
+        /// <see cref="StartComposedAsync"/>.
+        /// </exception>
+        /// <exception cref="AggregateException">
+        /// The start and its release both failed, as for <see cref="StartComposedAsync"/>,
+        /// whose release bound and failure time this start shares.
+        /// </exception>
         public static async Task<BrokerTestHost> StartProductionAsync(
             StubHttpServer stub,
             Action<BrokerTestHostOptions>? configure = null
@@ -266,16 +378,87 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         /// <summary>
-        /// Runs one alert evaluation cycle with an evaluator from a new service scope.
+        /// Runs one alert evaluation cycle with an evaluator from a new service scope, under the
+        /// host's own <see cref="BrokerTestHostOptions.CycleTimeout"/> deadline.
         /// </summary>
+        /// <remarks>
+        /// The evaluator gets a token linked to <paramref name="cancellationToken"/> that the
+        /// deadline cancels. The cycle then has as long again, at most 5 s, to end before this
+        /// call fails without it; both run on <see cref="BrokerTestHostOptions.DeadlineClock"/>.
+        /// The scope is disposed only once the cycle has ended, so a cycle that outlives the call
+        /// never meets a disposed scope; <see cref="DisposeAsync"/> waits for it, bounded. A
+        /// cancellation of <paramref name="cancellationToken"/> ends the cycle as the evaluator
+        /// reports it, as before.
+        /// </remarks>
+        /// <exception cref="TimeoutException">
+        /// The cycle had not ended by the bound, or ended, whatever its outcome, only after the
+        /// deadline cancelled its token; a failure it ended with is the inner exception. The
+        /// message lists the recorded entries.
+        /// </exception>
         public async Task<AlertEvaluationResult> RunCycleAsync(
             CancellationToken cancellationToken = default
         )
         {
-            await using AsyncServiceScope scope = Services.CreateAsyncScope();
-            IAlertEvaluationService evaluator =
-                scope.ServiceProvider.GetRequiredService<IAlertEvaluationService>();
-            return await evaluator.RunCycleAsync(cancellationToken);
+            AsyncServiceScope scope = Services.CreateAsyncScope();
+            CancellationTokenSource? deadline = null;
+            CancellationTokenSource? cycleTokenSource = null;
+            // Read once: the source is disposed as soon as the cycle ends.
+            CancellationToken deadlineToken = CancellationToken.None;
+            Task<AlertEvaluationResult> cycle;
+            try
+            {
+                IAlertEvaluationService evaluator =
+                    scope.ServiceProvider.GetRequiredService<IAlertEvaluationService>();
+                // CancelAfter has no clock parameter, so the deadline is a source of its own on
+                // the deadline clock, linked with the caller's token for the evaluator.
+                deadline = new CancellationTokenSource(_cycleTimeout, _deadlineClock);
+                deadlineToken = deadline.Token;
+                cycleTokenSource = CancellationTokenSource.CreateLinkedTokenSource(
+                    cancellationToken,
+                    deadlineToken
+                );
+                cycle = evaluator.RunCycleAsync(cycleTokenSource.Token);
+            }
+            catch
+            {
+                await ReleaseCycleAsync(Task.CompletedTask, scope, cycleTokenSource, deadline);
+                throw;
+            }
+
+            Task release = ReleaseCycleAsync(cycle, scope, cycleTokenSource, deadline);
+            TimeSpan bound = CompletionBound(_cycleTimeout);
+            AlertEvaluationResult result;
+            try
+            {
+                result = await cycle.WaitAsync(bound, _deadlineClock);
+            }
+            catch (TimeoutException exception) when (!cycle.IsCompleted)
+            {
+                _abandonedCycleReleases.Enqueue(release);
+                throw DeadlineExceeded(
+                    $"The alert evaluation cycle had not ended {bound.TotalSeconds} s after it "
+                        + "started, so its scope stays undisposed until it does",
+                    _cycleTimeout,
+                    exception
+                );
+            }
+            catch (Exception exception) when (PassedDeadline(deadlineToken, cancellationToken))
+            {
+                await release;
+                throw DeadlineExceeded(CyclePastDeadline, _cycleTimeout, exception);
+            }
+            catch
+            {
+                await release;
+                throw;
+            }
+
+            await release;
+            if (PassedDeadline(deadlineToken, cancellationToken))
+            {
+                throw DeadlineExceeded(CyclePastDeadline, _cycleTimeout, null);
+            }
+            return result;
         }
 
         /// <summary>
@@ -361,11 +544,44 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         /// <summary>
-        /// Disposes the client, stops the host unless it already stopped, and disposes it. A
-        /// stop failure that an earlier <see cref="StopAsync"/> call already reported is not
-        /// raised again; calling it twice does nothing.
+        /// Disposes the client, stops the host unless it already stopped, disposes it, waits,
+        /// bounded, for the scopes of cycles <see cref="RunCycleAsync"/> gave up on, and, for a
+        /// production-registration host, makes the process-wide OpenFeature default provider of
+        /// its start the default again. A stop failure that an earlier <see cref="StopAsync"/>
+        /// call already reported is not raised again; calling it twice does nothing.
         /// </summary>
-        public async ValueTask DisposeAsync()
+        /// <remarks>
+        /// Stopping and disposing the app get <see cref="TeardownTimeout"/> together, on the
+        /// system clock; a host that has not ended both by then raises a
+        /// <see cref="TimeoutException"/> with the other failures and goes on releasing in the
+        /// background. The release a failed start makes runs the same steps on
+        /// <see cref="BrokerTestHostOptions.DeadlineClock"/>, with the start's own bound in place
+        /// of <see cref="TeardownTimeout"/> when that is shorter; a stop and disposal that would
+        /// end on their own, only later than that bound, are reported as that same
+        /// <see cref="TimeoutException"/> and go on in the background too.
+        /// Production startup sets <c>Api.Instance</c>'s default provider to the
+        /// host's own through the shipped init action; without the restore every later reader
+        /// would inherit that provider over the disposed host. Providers bound to other domains,
+        /// hooks and the evaluation context are never touched. Every step catches its own
+        /// failure, so the restore, which comes last, runs whatever the steps before it reported,
+        /// also when a start fails or the teardown outlives its bound; a restore failure is
+        /// raised with theirs. Production hosts whose lives overlap must be disposed in the
+        /// reverse order of their starts, as nested <c>await using</c> declarations dispose them,
+        /// so each restores the provider the one started before it installed. The private domain
+        /// a host kept its prior provider under stays bound to an empty
+        /// <c>InMemoryProvider</c>, because OpenFeature offers no public way to remove a domain,
+        /// and no client reads it.
+        /// </remarks>
+        public ValueTask DisposeAsync()
+        {
+            return new ValueTask(ReleaseAsync(TimeProvider.System, TeardownTimeout));
+        }
+
+        // DisposeAsync's work with its bounds on clock, stopping and disposing the app within
+        // teardownBound: the system clock and TeardownTimeout for a disposal; for the release a
+        // failed start makes, the deadline clock, so a test that drives the start's deadline
+        // drives that release's bounds too, and FailedStartTeardownBound.
+        private async Task ReleaseAsync(TimeProvider clock, TimeSpan teardownBound)
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 1)
             {
@@ -376,6 +592,75 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             bool stopRequested = Volatile.Read(ref _stopCompletion) is not null;
             // First, so no pooled connection keeps Kestrel's graceful shutdown waiting.
             _client.Dispose();
+            // Bounded here, since the host's ShutdownTimeout only cancels the stop tokens: a
+            // hosted service that ignores its token, or a disposal that hangs, outlasts it.
+            Task<List<Exception>> teardown = TearDownAppAsync(stopRequested);
+            try
+            {
+                failures.AddRange(await teardown.WaitAsync(teardownBound, clock));
+            }
+            catch (TimeoutException exception) when (!teardown.IsCompleted)
+            {
+                failures.Add(
+                    new TimeoutException(
+                        "The broker host had not stopped and been disposed "
+                            + $"{teardownBound.TotalSeconds} s after its release began; it goes "
+                            + "on releasing in the background. Recorded entries:"
+                            + $"{Environment.NewLine}{DescribeEntries()}",
+                        exception
+                    )
+                );
+            }
+            catch (TimeoutException)
+            {
+                // The teardown ended as the bound fired; it never faults, so its list is whole.
+                failures.AddRange(await teardown);
+            }
+
+            // A cycle RunCycleAsync gave up on, which it reported, releases its scope once it
+            // ends; with the host gone, whatever it waited on through the host has ended too. One
+            // still running after the bound was reported already, so only a failed release is.
+            Task[] abandonedReleases = [.. _abandonedCycleReleases];
+            if (abandonedReleases.Length > 0)
+            {
+                await Task.WhenAll(abandonedReleases)
+                    .WaitAsync(ShutdownTimeout, clock)
+                    .ConfigureAwait(
+                        ConfigureAwaitOptions.SuppressThrowing
+                            | ConfigureAwaitOptions.ContinueOnCapturedContext
+                    );
+                foreach (Task release in abandonedReleases)
+                {
+                    if (release.Exception is AggregateException releaseFailure)
+                    {
+                        failures.AddRange(releaseFailure.InnerExceptions);
+                    }
+                }
+            }
+
+            // Last, so the default provider stays the host's until nothing of the host reads it,
+            // and after a timed-out teardown too, so no later reader inherits the provider of a
+            // host still releasing in the background.
+            await RestorePriorProviderAsync(failures);
+
+            if (failures.Count == 1)
+            {
+                ExceptionDispatchInfo.Throw(failures[0]);
+            }
+            if (failures.Count > 1)
+            {
+                throw new AggregateException(
+                    "The broker host could not release all it held.",
+                    failures
+                );
+            }
+        }
+
+        // Stops the host, then disposes it. It never faults: it returns the failures to raise,
+        // leaving out a stop failure that an earlier StopAsync call already reported.
+        private async Task<List<Exception>> TearDownAppAsync(bool stopRequested)
+        {
+            List<Exception> failures = [];
             try
             {
                 await StopAsync();
@@ -396,18 +681,7 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             {
                 failures.Add(exception);
             }
-
-            if (failures.Count == 1)
-            {
-                ExceptionDispatchInfo.Throw(failures[0]);
-            }
-            if (failures.Count > 1)
-            {
-                throw new AggregateException(
-                    "The broker host could not release all it held.",
-                    failures
-                );
-            }
+            return failures;
         }
 
         /// <summary>
@@ -502,7 +776,96 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         {
             BrokerTestHostOptions options = new();
             configure?.Invoke(options);
+            RequireDeadline(options.CycleTimeout, nameof(BrokerTestHostOptions.CycleTimeout));
+            RequireDeadline(options.StartTimeout, nameof(BrokerTestHostOptions.StartTimeout));
+            ArgumentNullException.ThrowIfNull(
+                options.DeadlineClock,
+                nameof(BrokerTestHostOptions.DeadlineClock)
+            );
             return options;
+        }
+
+        private static void RequireDeadline(TimeSpan deadline, string name)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(deadline, TimeSpan.Zero, name);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(
+                deadline,
+                BrokerTestHostOptions.MaxDeadline,
+                name
+            );
+        }
+
+        // How long a start or cycle may take in all: its deadline, then the grace to end.
+        private static TimeSpan CompletionBound(TimeSpan deadline)
+        {
+            return deadline + (deadline < MaxCancellationGrace ? deadline : MaxCancellationGrace);
+        }
+
+        // How long the release a failed start makes lets the app stop and be disposed: the
+        // start's own bound, at most TeardownTimeout, so the factory's failure ends within twice
+        // the start's bound. A stop and disposal that would end on their own, only later than
+        // that, are reported as the teardown timeout and go on in the background.
+        private TimeSpan FailedStartTeardownBound()
+        {
+            TimeSpan startBound = CompletionBound(_startTimeout);
+            return startBound < TeardownTimeout ? startBound : TeardownTimeout;
+        }
+
+        // Whether the host's deadline, rather than the caller, cancelled the work's token.
+        private static bool PassedDeadline(
+            CancellationToken deadlineToken,
+            CancellationToken callerToken
+        )
+        {
+            return deadlineToken.IsCancellationRequested && !callerToken.IsCancellationRequested;
+        }
+
+        private TimeoutException DeadlineExceeded(string what, TimeSpan deadline, Exception? inner)
+        {
+            return new TimeoutException(
+                $"{what}; its {deadline.TotalSeconds} s deadline cancelled its token. Recorded "
+                    + $"entries:{Environment.NewLine}{DescribeEntries()}",
+                inner
+            );
+        }
+
+        // Disposes a cycle's scope, token source and deadline once the cycle has ended, whatever
+        // its outcome, which RunCycleAsync reads from the cycle itself. The sources are null when
+        // resolving the evaluator failed before they were created.
+        private static async Task ReleaseCycleAsync(
+            Task cycle,
+            AsyncServiceScope scope,
+            CancellationTokenSource? cycleTokenSource,
+            CancellationTokenSource? deadline
+        )
+        {
+            await cycle.ConfigureAwait(
+                ConfigureAwaitOptions.SuppressThrowing
+                    | ConfigureAwaitOptions.ContinueOnCapturedContext
+            );
+            try
+            {
+                await scope.DisposeAsync();
+            }
+            finally
+            {
+                cycleTokenSource?.Dispose();
+                deadline?.Dispose();
+            }
+        }
+
+        // Disposes the start's deadline once the start has ended, whatever its outcome, which
+        // StartAppAsync reads from the start itself; it never faults.
+        private static async Task DisposeWhenEndedAsync(
+            Task start,
+            CancellationTokenSource deadline
+        )
+        {
+            await start.ConfigureAwait(
+                ConfigureAwaitOptions.SuppressThrowing
+                    | ConfigureAwaitOptions.ContinueOnCapturedContext
+            );
+            deadline.Dispose();
         }
 
         private static void AssertStatus(
@@ -564,7 +927,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         {
             try
             {
-                await _app.StartAsync();
+                if (Mode == BrokerHostMode.ProductionRegistrations)
+                {
+                    await KeepPriorProviderAsync();
+                }
+                await StartAppAsync();
                 // Kestrel replaces the configured port 0 with the bound port once started.
                 string address =
                     _app.Urls.FirstOrDefault()
@@ -575,7 +942,10 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             {
                 try
                 {
-                    await DisposeAsync();
+                    // Bounded on the deadline clock by the start's own bound, so a stop that hangs
+                    // fails the start instead of holding it, and never for longer than the start
+                    // had: a short StartTimeout keeps the whole failure short.
+                    await ReleaseAsync(_deadlineClock, FailedStartTeardownBound());
                 }
                 catch (Exception cleanupException)
                 {
@@ -586,6 +956,122 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                     );
                 }
                 throw;
+            }
+        }
+
+        // Starts the app under the StartTimeout deadline, whose token reaches the init action,
+        // the hosted services and Kestrel; the wait for the start ends at the bound even if
+        // something ignores that token. Both run on the deadline clock.
+        private async Task StartAppAsync()
+        {
+            CancellationTokenSource deadline = new(_startTimeout, _deadlineClock);
+            // Read once: the source is disposed as soon as the start ends.
+            CancellationToken deadlineToken = deadline.Token;
+            Task start;
+            try
+            {
+                start = _app.StartAsync(deadlineToken);
+            }
+            catch
+            {
+                deadline.Dispose();
+                throw;
+            }
+
+            // Never faults, so it is not awaited; a start that outlives the bound keeps the
+            // source until it ends.
+            _ = DisposeWhenEndedAsync(start, deadline);
+            TimeSpan bound = CompletionBound(_startTimeout);
+            try
+            {
+                await start.WaitAsync(bound, _deadlineClock);
+            }
+            catch (TimeoutException exception) when (!start.IsCompleted)
+            {
+                throw DeadlineExceeded(
+                    $"The broker host had not started {bound.TotalSeconds} s after its start "
+                        + "began",
+                    _startTimeout,
+                    exception
+                );
+            }
+            catch (Exception exception) when (deadlineToken.IsCancellationRequested)
+            {
+                throw DeadlineExceeded(StartPastDeadline, _startTimeout, exception);
+            }
+
+            if (deadlineToken.IsCancellationRequested)
+            {
+                throw DeadlineExceeded(StartPastDeadline, _startTimeout, null);
+            }
+        }
+
+        // Taken before anything of the host runs, so the release, which a failed start reaches
+        // too, restores it. Binding it to a private domain keeps it in use while the shipped init
+        // action replaces the default, so OpenFeature neither shuts it down nor completes its
+        // event channel, and it can be made the default again and later replaced as usual.
+        private async Task KeepPriorProviderAsync()
+        {
+            _priorProvider = Api.Instance.GetProvider();
+            if (!FreePriorProviderDomains.TryDequeue(out string? domain))
+            {
+                domain =
+                    $"{typeof(BrokerTestHost).FullName}.PriorDefault."
+                    + $"{Interlocked.Increment(ref _priorProviderDomainCount)}";
+            }
+            // Recorded before the bind, so a bind that fails is released all the same.
+            _priorProviderDomain = domain;
+            await Api.Instance.SetProviderAsync(domain, _priorProvider);
+        }
+
+        // Makes the default provider of the start the default again, unless it still is, then
+        // releases the private domain. The domain is rebound to a new empty provider, because
+        // OpenFeature shuts down the provider a rebinding replaces once nothing else holds it, so
+        // none is reused; with the prior provider the default again, the rebinding leaves it held
+        // only as the default, and whoever replaces it next has OpenFeature shut it down as
+        // usual. A failed restore keeps the domain, so the prior provider stays usable.
+        private async Task RestorePriorProviderAsync(List<Exception> failures)
+        {
+            string? domain = _priorProviderDomain;
+            FeatureProvider? prior = _priorProvider;
+            if (domain is null || prior is null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (!ReferenceEquals(Api.Instance.GetProvider(), prior))
+                {
+                    await Api.Instance.SetProviderAsync(prior);
+                }
+            }
+            catch (Exception exception)
+            {
+                failures.Add(
+                    new InvalidOperationException(
+                        "The OpenFeature default provider of the host's start could not be "
+                            + "restored.",
+                        exception
+                    )
+                );
+                return;
+            }
+
+            try
+            {
+                await Api.Instance.SetProviderAsync(domain, new InMemoryProvider());
+                FreePriorProviderDomains.Enqueue(domain);
+            }
+            catch (Exception exception)
+            {
+                failures.Add(
+                    new InvalidOperationException(
+                        $"The OpenFeature domain [{domain}] that kept the host's prior provider "
+                            + "could not be released.",
+                        exception
+                    )
+                );
             }
         }
 

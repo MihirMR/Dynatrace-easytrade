@@ -8,6 +8,7 @@ using EasyTrade.BrokerService.Entities.Instruments;
 using EasyTrade.BrokerService.Entities.Instruments.Repository;
 using EasyTrade.BrokerService.Entities.Prices;
 using EasyTrade.BrokerService.Entities.Prices.ServiceConnector;
+using EasyTrade.BrokerService.Entities.Products.Repository;
 using EasyTrade.BrokerService.Entities.Trades;
 using EasyTrade.BrokerService.Entities.Trades.Repository;
 using EasyTrade.BrokerService.ExceptionHandling;
@@ -68,23 +69,105 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         [Fact]
         public async Task GetInsights_FlagDisabled_ShouldReturn403FeatureDisabled()
         {
-            // Arrange
-            Mock<IPriceServiceConnector> prices = new();
+            // Arrange: a known account holding a priced instrument, so past the gate the request
+            // would answer 200 after reading the balance, holdings, instruments, trades and
+            // prices; every seam records its calls.
+            GateDataSeams seams = new();
             await using BrokerTestHost host = await BrokerTestHost.StartComposedAsync(options =>
-                options.PriceServiceConnectorOverride = prices.Object
+                options.ConfigureServices = seams.Register
             );
+            seams.AnswerReadsFrom(host);
             host.Flag.SetEnabled(false);
             SeededAccount account = SeedAccount(host, (AlphaName, 10m));
+            host.Prices.AddPrice(new Price(account.InstrumentIds[0], Time, 100m, 112m, 99m, 110m));
 
             // Act
             using HttpResponseMessage response = await GetInsightsAsync(host, account.AccountId);
 
             // Assert
+            // The gate's exact answer: 403, application/json, {"error":"feature_disabled"}.
             await BrokerTestHost.AssertFeatureDisabledAsync(response);
-            // The gate read the flag once and answered before the service reached pricing.
+            // The gate read the flag once.
             Assert.Equal(1, host.Flag.CallCount);
-            prices.Verify(p => p.GetLatestPrices(), Times.Never());
-            prices.VerifyNoOtherCalls();
+            // No balance, instrument, trade, product or price call ran before the 403.
+            seams.VerifyNoCalls();
+            // Nor any alert call.
+            Assert.Equal(0, Enum.GetValues<FakeAlertRepositoryMethod>().Sum(host.Alerts.CallCount));
+        }
+
+        /// <summary>
+        /// Every data seam a gated endpoint can reach besides the alert fake: the balance,
+        /// instrument, trade and product repositories and the price connector, each a mock that
+        /// records every call made to it. The reads the endpoints make past the gate answer as
+        /// the host's seeded fakes do, so such a request finds the arranged references; any other
+        /// call answers Moq's default and is recorded all the same.
+        /// </summary>
+        private sealed class GateDataSeams
+        {
+            private readonly Mock<IBalanceRepository> _balances = new();
+            private readonly Mock<IInstrumentRepository> _instruments = new();
+            private readonly Mock<ITradeRepository> _trades = new();
+            private readonly Mock<IProductRepository> _products = new();
+            private readonly Mock<IPriceServiceConnector> _prices = new();
+
+            // For ConfigureServices, which runs after the host's own registrations, so each mock
+            // replaces the fake registered for its interface.
+            public void Register(IServiceCollection services)
+            {
+                services.AddSingleton(_balances.Object);
+                services.AddSingleton(_instruments.Object);
+                services.AddSingleton(_trades.Object);
+                services.AddSingleton(_products.Object);
+                services.AddSingleton(_prices.Object);
+            }
+
+            public void AnswerReadsFrom(BrokerTestHost host)
+            {
+                _balances
+                    .Setup(repository => repository.GetBalanceOfAccountAsync(It.IsAny<Guid>()))
+                    .Returns((Guid accountId) => host.Balances.GetBalanceOfAccountAsync(accountId));
+                _instruments
+                    .Setup(repository => repository.GetInstrumentAsync(It.IsAny<Guid>()))
+                    .Returns(
+                        (Guid instrumentId) => host.Instruments.GetInstrumentAsync(instrumentId)
+                    );
+                _instruments
+                    .Setup(repository => repository.GetAllInstrumentsAsync())
+                    .Returns(() => host.Instruments.GetAllInstrumentsAsync());
+                _instruments
+                    .Setup(repository =>
+                        repository.GetOwnedInstrumentsOfAccountAsync(It.IsAny<Guid>())
+                    )
+                    .Returns(
+                        (Guid accountId) =>
+                            host.Instruments.GetOwnedInstrumentsOfAccountAsync(accountId)
+                    );
+                _trades
+                    .Setup(repository =>
+                        repository.GetAccountTradesAsync(
+                            It.IsAny<Guid>(),
+                            It.IsAny<bool>(),
+                            It.IsAny<bool>()
+                        )
+                    )
+                    .Returns(
+                        (Guid accountId, bool onlyOpen, bool onlyLong) =>
+                            host.Trades.GetAccountTradesAsync(accountId, onlyOpen, onlyLong)
+                    );
+                _prices
+                    .Setup(connector => connector.GetLatestPrices())
+                    .Returns(() => host.Prices.GetLatestPrices());
+            }
+
+            // No Verify precedes it, so VerifyNoOtherCalls fails on any call to a seam at all.
+            public void VerifyNoCalls()
+            {
+                _balances.VerifyNoOtherCalls();
+                _instruments.VerifyNoOtherCalls();
+                _trades.VerifyNoOtherCalls();
+                _products.VerifyNoOtherCalls();
+                _prices.VerifyNoOtherCalls();
+            }
         }
 
         [Fact]
@@ -545,7 +628,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             return GrpcHelper.ExecuteAsync(() => Task.FromException<T>(driverError), operation);
         }
 
-        // Neither the rendered message nor any structured field of any entry holds the text.
+        // Neither the rendered message, nor any structured field, nor the exception of any entry
+        // holds the text.
         private static void AssertNoEntryContains(RecordingLogSink logs, string text)
         {
             Assert.All(
@@ -562,8 +646,59 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                                 StringComparison.Ordinal
                             )
                     );
+                    AssertExceptionOmits(entry.Exception, text);
                 }
             );
+        }
+
+        // A logging provider renders a logged exception through ToString(), which covers every
+        // inner exception and aggregate entry. A custom message can leave a gRPC status detail
+        // or debug exception out of that rendering, so each exception of the chain is also
+        // searched: its message, and for an RpcException its status detail and debug exception.
+        private static void AssertExceptionOmits(Exception? exception, string text)
+        {
+            if (exception is null)
+            {
+                return;
+            }
+
+            Assert.DoesNotContain(text, exception.ToString(), StringComparison.Ordinal);
+            HashSet<Exception> seen = new(ReferenceEqualityComparer.Instance);
+            Stack<Exception> pending = new();
+            pending.Push(exception);
+            while (pending.Count > 0)
+            {
+                Exception current = pending.Pop();
+                if (!seen.Add(current))
+                {
+                    continue;
+                }
+
+                Assert.DoesNotContain(text, current.Message, StringComparison.Ordinal);
+                if (current is RpcException rpcException)
+                {
+                    Assert.DoesNotContain(
+                        text,
+                        rpcException.Status.Detail,
+                        StringComparison.Ordinal
+                    );
+                    if (rpcException.Status.DebugException is Exception debugException)
+                    {
+                        pending.Push(debugException);
+                    }
+                }
+                if (current is AggregateException aggregate)
+                {
+                    foreach (Exception aggregated in aggregate.InnerExceptions)
+                    {
+                        pending.Push(aggregated);
+                    }
+                }
+                else if (current.InnerException is Exception inner)
+                {
+                    pending.Push(inner);
+                }
+            }
         }
 
         // Parses the body first, so a wrong status reports the body it came with.
