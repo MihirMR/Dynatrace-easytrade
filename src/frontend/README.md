@@ -27,9 +27,9 @@ npm test        # Vitest
 npm run format     # prettier
 ```
 
-`npm run lint` works on a clean `npm ci` with no extra setup.
-The `brace-expansion` 5.0.9 override in `package.json` breaks brace globs in ESLint's minimatch 3 (`TypeError: expand is not a function`), so `eslint.config.js` lists one glob per extension, covering the same files and rules as a single `**/*.{js,mjs,cjs,ts,jsx,tsx}` glob would.
-When running ESLint by hand, pass paths or one-extension globs such as `"src/**/*.tsx"`, never brace globs such as `{ts,tsx}`.
+`eslint.config.js` and the package manifests (`package.json`, `package-lock.json`) are upstream's.
+On a clean `npm ci`, plain `npm run lint` stops with `TypeError: expand is not a function`, because the `brace-expansion` 5.0.9 override in `package.json` gives ESLint's minimatch 3 an object where it expects a function, and the config matches files with the brace glob `**/*.{js,mjs,cjs,ts,jsx,tsx}`.
+Lint therefore needs `brace-expansion` made callable when ESLint is invoked: a `--require` preload in `NODE_OPTIONS`, kept outside the repository, that wraps the module's `expand` export; with it, `npm run lint` reports 0 errors and only the existing `@typescript-eslint/no-deprecated` warnings on `ensureQueryData` and `prefetchQuery`.
 
 The dev server only serves the frontend. For anything that talks to a backend run the full stack from the repo root:
 

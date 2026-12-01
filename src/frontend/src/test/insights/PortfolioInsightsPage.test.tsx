@@ -1,5 +1,12 @@
 import "@testing-library/jest-dom/vitest"
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
+import {
+    act,
+    cleanup,
+    render,
+    renderHook,
+    screen,
+    waitFor,
+} from "@testing-library/react"
 import { createMemoryRouter, RouterProvider } from "react-router"
 import {
     QueryClient,
@@ -17,6 +24,8 @@ import type { PortfolioInsights as InsightsResponse } from "../../api/portfolioI
 import type { Alert } from "../../api/alerts/types"
 import type { Instrument } from "../../api/instrument/types"
 import { SESSION_KEY } from "../../contexts/AuthContext/storage"
+import { useFormatter } from "../../contexts/FormatterContext/context"
+import type { IFormatterContext } from "../../contexts/FormatterContext/types"
 import { UserContextProvider } from "../../contexts/UserContext/context"
 import { portfolioInsightsFlagQuery } from "../../hooks/useFeatureFlags"
 import { portfolioInsightsQuery } from "../../hooks/usePortfolioInsights"
@@ -29,6 +38,8 @@ import {
     alertKeys,
     featureFlagKeys,
     instrumentKeys,
+    invalidateBalance,
+    invalidateQuickTransaction,
     portfolioKeys,
 } from "../../utils/queryKeys"
 import { FormatterWrapper, ToastWrapper } from "../providers"
@@ -363,6 +374,17 @@ async function advance(ms: number): Promise<void> {
     await act(async () => {
         await vi.advanceTimersByTimeAsync(ms)
     })
+}
+
+/**
+ * The formatter `renderPage` gives the page, so an expected figure is the
+ * page's own text for a response value.
+ */
+function pageFormatter(): IFormatterContext {
+    const { result } = renderHook(() => useFormatter(), {
+        wrapper: FormatterWrapper,
+    })
+    return result.current
 }
 
 /** Every id the loaded summary of `insights` shows, the figures and the table. */
@@ -1624,49 +1646,108 @@ describe("PortfolioInsights page", () => {
         ).toHaveAttribute("id", "insights-disclaimer")
     })
 
-    it("portfolioInsightsPage_loaded_sendsViewEventOnce", async () => {
-        const viewSpy = vi
-            .spyOn(BizEvents, "portfolioInsightsView")
-            .mockImplementation(() => undefined)
-        let served = 0
-        const fetchStub = stubFetch({
-            [INSIGHTS_KEY]: () => {
-                served += 1
-                return {
-                    status: 200,
-                    body: served === 1 ? insights : refreshedInsights,
-                }
-            },
-        })
-        stub = fetchStub
-        renderPage(client)
-        await waitFor(() => expect(viewSpy).toHaveBeenCalledTimes(1))
-        const fetchedBefore = insightsRequestCount(fetchStub)
+    // A trade or a balance change refreshes the figures through the
+    // invalidator its forms already call, which reaches the insights query
+    // only through the `portfolioKeys.all` prefix. The page then shows the
+    // refreshed figures and sends no second view event.
+    it.each<{
+        name: string
+        invalidate: (queryClient: QueryClient) => Promise<void>
+    }>([
+        // QuickBuyForm and QuickSellForm.
+        {
+            name: "invalidateQuickTransaction",
+            invalidate: invalidateQuickTransaction,
+        },
+        // DepositForm and WithdrawForm.
+        { name: "invalidateBalance", invalidate: invalidateBalance },
+    ])(
+        "portfolioInsightsPage_loaded_sendsViewEventOnce (refreshed by $name)",
+        async ({ invalidate }) => {
+            const { formatCurrency, formatPercent } = pageFormatter()
+            const viewSpy = vi
+                .spyOn(BizEvents, "portfolioInsightsView")
+                .mockImplementation(() => undefined)
+            let served = 0
+            const fetchStub = stubFetch({
+                [INSIGHTS_KEY]: () => {
+                    served += 1
+                    return {
+                        status: 200,
+                        body: served === 1 ? insights : refreshedInsights,
+                    }
+                },
+            })
+            stub = fetchStub
+            renderPage(client)
+            await waitFor(() => expect(viewSpy).toHaveBeenCalledTimes(1))
+            const fetchedBefore = insightsRequestCount(fetchStub)
 
-        // A refetch with changed figures re-renders the page; the store update
-        // renders synchronously and flushes its effects before the new figure
-        // is observable, so the view effect has run again by then.
-        const refetched = client.invalidateQueries({
-            queryKey: portfolioKeys.insights(ACCOUNT_ID),
-        })
-        await waitFor(() =>
-            expect(insightsRequestCount(fetchStub)).toBeGreaterThan(
-                fetchedBefore
+            // The invalidator settles once the refetches it starts have.
+            await act(async () => {
+                await invalidate(client)
+            })
+            expect(insightsRequestCount(fetchStub)).toBe(fetchedBefore + 1)
+            // Query-core tells the page of the refetched result on its next
+            // tick. The refreshed figures are then on screen, so the view
+            // effect of the render that showed them has run.
+            await screen.findByText(
+                formatCurrency(refreshedInsights.totalValue)
             )
-        )
-        expect(await screen.findByText("$430.00")).toHaveAttribute(
-            "id",
-            "insights-total-value"
-        )
-        await refetched
 
-        expect(viewSpy).toHaveBeenCalledTimes(1)
-        expect(viewSpy).toHaveBeenCalledWith({
-            accountId: ACCOUNT_ID,
-            holdingCount: 2,
-            riskLevel: "HIGH",
-        })
-    })
+            expect({
+                figures: {
+                    totalValue:
+                        document.getElementById("insights-total-value")
+                            ?.textContent ?? null,
+                    unrealizedPnl:
+                        document.getElementById("insights-unrealized-pnl")
+                            ?.textContent ?? null,
+                    unrealizedPnlPercent:
+                        document.getElementById(
+                            "insights-unrealized-pnl-percent"
+                        )?.textContent ?? null,
+                },
+                allocationRows: Array.from(
+                    document.querySelectorAll("#insights-allocations tbody tr"),
+                    (row) =>
+                        Array.from(
+                            row.querySelectorAll("td"),
+                            (cell) => cell.textContent
+                        )
+                ),
+                viewEvents: viewSpy.mock.calls,
+            }).toEqual({
+                figures: {
+                    totalValue: formatCurrency(refreshedInsights.totalValue),
+                    // A gain shows unsigned, in the currency format.
+                    unrealizedPnl: formatCurrency(
+                        refreshedInsights.unrealizedPnl
+                    ),
+                    unrealizedPnlPercent: formatPercent(
+                        refreshedInsights.unrealizedPnlPercent / 100
+                    ),
+                },
+                allocationRows: refreshedInsights.allocations.map(
+                    (allocation) => [
+                        allocation.name,
+                        String(allocation.quantity),
+                        formatCurrency(allocation.value),
+                        formatPercent(allocation.percent / 100),
+                    ]
+                ),
+                viewEvents: [
+                    [
+                        {
+                            accountId: ACCOUNT_ID,
+                            holdingCount: 2,
+                            riskLevel: "HIGH",
+                        },
+                    ],
+                ],
+            })
+        }
+    )
 
     // The OneAgent call and its `reportError` fallback both throw, so the
     // event call itself throws: the loaded page must stay and log that throw.

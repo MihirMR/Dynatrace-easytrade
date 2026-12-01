@@ -100,10 +100,14 @@ function flagResponse(enabled: boolean): Response {
 }
 
 /**
- * Renders the sidebar on `/home` with the Portfolio Insights flag cached as
- * `cached`, or with no cached value when it is `undefined`.
+ * Renders the sidebar on `path`, `/home` unless given, with the Portfolio
+ * Insights flag cached as `cached`, or with no cached value when it is
+ * `undefined`.
  */
-function mountNavigation(cached: boolean | undefined): QueryClient {
+function mountNavigation(
+    cached: boolean | undefined,
+    path = "/home"
+): QueryClient {
     // No garbage-collection timer, so a fake clock holds only the timers that
     // Navigation and a flag read in flight schedule, and the next flag poll
     // while Navigation is mounted.
@@ -115,7 +119,7 @@ function mountNavigation(cached: boolean | undefined): QueryClient {
     }
     render(
         <QueryClientProvider client={client}>
-            <MemoryRouter initialEntries={["/home"]}>
+            <MemoryRouter initialEntries={[path]}>
                 <Navigation />
             </MemoryRouter>
         </QueryClientProvider>
@@ -124,14 +128,18 @@ function mountNavigation(cached: boolean | undefined): QueryClient {
 }
 
 /**
- * Renders the sidebar on `/home` with the Portfolio Insights flag seeded as
- * `enabled` and the flag service answering the same value.
+ * Renders the sidebar on `path`, `/home` unless given, with the Portfolio
+ * Insights flag seeded as `enabled` and the flag service answering the same
+ * value.
  */
-async function renderNavigation(enabled: boolean): Promise<QueryClient> {
+async function renderNavigation(
+    enabled: boolean,
+    path = "/home"
+): Promise<QueryClient> {
     vi.spyOn(window, "fetch").mockImplementation(() =>
         Promise.resolve(flagResponse(enabled))
     )
-    const client = mountNavigation(enabled)
+    const client = mountNavigation(enabled, path)
     // The mount read is answered at once; awaiting it leaves no read in
     // flight when the test ends.
     await act(async () => {
@@ -151,6 +159,12 @@ function sidebarLink(id: string): HTMLElement {
     return link
 }
 
+/**
+ * The decorative icon of the Portfolio Insights link: one `svg`, hidden from
+ * assistive technology, as the link's first element, ahead of its label.
+ */
+const INSIGHTS_ICON = { svgCount: 1, firstElement: "svg", ariaHidden: "true" }
+
 /** The Portfolio Insights link as rendered, or `null` when it is absent. */
 function insightsLinkState() {
     const link = document.getElementById(INSIGHTS_LINK_ID)
@@ -158,34 +172,98 @@ function insightsLinkState() {
         return null
     }
     const links = screen.getAllByRole("link")
+    const firstElement = link.firstElementChild
     return {
         href: link.getAttribute("href"),
         className: link.className,
+        ariaCurrent: link.getAttribute("aria-current"),
         text: link.textContent,
+        // The hidden icon adds nothing to the name, so the label alone names
+        // the link.
+        namedByLabel:
+            screen.queryByRole("link", { name: "Portfolio Insights" }) === link,
         isLastLink: links[links.length - 1] === link,
+        icon: {
+            svgCount: link.querySelectorAll("svg").length,
+            firstElement: firstElement?.localName ?? null,
+            ariaHidden: firstElement?.getAttribute("aria-hidden") ?? null,
+        },
     }
 }
+
+/**
+ * The Portfolio Insights link, the Home link's active state and the ids of
+ * the links marked as the current page, as the route renders them.
+ */
+function routeLinkState() {
+    const homeLink = sidebarLink("nav-home")
+    return {
+        insightsLink: insightsLinkState(),
+        homeLink: {
+            className: homeLink.className,
+            ariaCurrent: homeLink.getAttribute("aria-current"),
+        },
+        currentLinks: screen
+            .getAllByRole("link")
+            .filter((link) => link.getAttribute("aria-current") === "page")
+            .map((link) => link.id),
+    }
+}
+
+/** The Home link while the route is `/home`. */
+const HOME_LINK_ACTIVE = { className: "nav-link active", ariaCurrent: "page" }
 
 it.each([
     {
         name: "flagDisabled_hidesInsightsLink",
         enabled: false,
-        expected: null,
+        path: "/home",
+        expected: {
+            insightsLink: null,
+            homeLink: HOME_LINK_ACTIVE,
+            currentLinks: ["nav-home"],
+        },
     },
     {
         name: "flagEnabled_showsInsightsLink",
         enabled: true,
+        path: "/home",
         expected: {
-            href: "/insights",
-            className: "nav-link",
-            text: "Portfolio Insights",
-            isLastLink: true,
+            insightsLink: {
+                href: "/insights",
+                className: "nav-link",
+                ariaCurrent: null,
+                text: "Portfolio Insights",
+                namedByLabel: true,
+                isLastLink: true,
+                icon: INSIGHTS_ICON,
+            },
+            homeLink: HOME_LINK_ACTIVE,
+            currentLinks: ["nav-home"],
         },
     },
-])("navigation_$name", async ({ enabled, expected }) => {
-    await renderNavigation(enabled)
+    {
+        name: "flagEnabledOnInsightsRoute_marksInsightsLinkActive",
+        enabled: true,
+        path: "/insights",
+        expected: {
+            insightsLink: {
+                href: "/insights",
+                className: "nav-link active",
+                ariaCurrent: "page",
+                text: "Portfolio Insights",
+                namedByLabel: true,
+                isLastLink: true,
+                icon: INSIGHTS_ICON,
+            },
+            homeLink: { className: "nav-link", ariaCurrent: null },
+            currentLinks: [INSIGHTS_LINK_ID],
+        },
+    },
+])("navigation_$name", async ({ enabled, path, expected }) => {
+    await renderNavigation(enabled, path)
 
-    expect(insightsLinkState()).toEqual(expected)
+    expect(routeLinkState()).toEqual(expected)
 })
 
 it("navigation_flagDisabled_keepsExistingLinks", async () => {
