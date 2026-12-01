@@ -30,7 +30,7 @@ Content-Type: application/json
 GET {{baseUrl}}/v1/flags/portfolio-insights-enabled
 
 ### Enable portfolio insights (walkthrough step 1)
-# broker-service applies it on its next request, a visible frontend tab within 15 s plus the 2 s read deadline and at once on focus; a restart restores the startup default; 400 when ENABLE_MODIFY=false.
+# broker-service applies it on its next request, a visible frontend tab within 15 s plus the 2 s read deadline; a frontend focus gain (the tab becoming visible, or its window regaining focus, a still-visible window included) or a reconnect starts a read at once, except that the second report of one tab switch shares the read the first report started while that read is in flight, and every read's result is subject to the same 2 s deadline; a restart restores the startup default; 400 when ENABLE_MODIFY=false.
 PUT {{baseUrl}}/v1/flags/portfolio-insights-enabled
 Content-Type: application/json
 

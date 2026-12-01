@@ -151,18 +151,24 @@ function scheduleNextFlagPoll(client: QueryClient): void {
 }
 
 /**
- * Starts a flag read when the tab regains focus or the browser reconnects,
- * so the answer comes from a read that started after the event. A read in
- * flight started before it, so it is cancelled first (default
- * `revert: true`); a query without data would otherwise join that read.
+ * Starts a flag read when the tab gains focus (it becomes visible, or its
+ * window regains focus) or the browser reconnects, so the answer comes
+ * from a read that started after the event. A read in flight
+ * started before it, so it is cancelled first (default `revert: true`); a
+ * query without data would otherwise join that read.
  *
  * Query-core's own focus and reconnect refetch is not relied on, because it
  * first awaits `resumePausedMutations()`: a resumed mutation that is slow or
- * never settles would delay or block it. When it does run, it joins the read
- * started here while that is in flight, or else starts one more read after
- * the event.
+ * never settles would delay or block it. Its focus refetch also follows
+ * only visibility changes, never a visible window regaining focus. When it
+ * does run, it joins the read started here while that is in flight, or else
+ * starts one more read after the event.
+ *
+ * Returns the read's `refetchQueries` promise, which settles once the read
+ * has answered, failed or been cancelled, and never rejects. While a later
+ * refetch replaces the read in flight, it follows that replacing read.
  */
-function revalidateFlagAfterEvent(client: QueryClient): void {
+function revalidateFlagAfterEvent(client: QueryClient): Promise<void> {
     const state = client.getQueryState(featureFlagKeys.portfolioInsights)
     if (state !== undefined && state.fetchStatus !== "idle") {
         void client.cancelQueries({
@@ -170,14 +176,14 @@ function revalidateFlagAfterEvent(client: QueryClient): void {
             exact: true,
         })
     }
-    void client.refetchQueries({
+    return client.refetchQueries({
         queryKey: featureFlagKeys.portfolioInsights,
         exact: true,
         type: "active",
     })
 }
 
-/** One focus and reconnect listener pair per client, and its mounted hooks. */
+/** One client's revalidation listeners, and its mounted hooks. */
 type FlagRevalidationListeners = { hooks: number; unsubscribe: () => void }
 
 const flagRevalidationListeners = new WeakMap<
@@ -186,31 +192,82 @@ const flagRevalidationListeners = new WeakMap<
 >()
 
 /**
- * Registers one focus and one reconnect listener per client, however many
+ * Registers one set of revalidation listeners per client, however many
  * `usePortfolioInsightsFlag` instances are mounted, so every event starts
- * one read: with a listener per instance, the second would cancel the read
- * the first had just started. Returns the calling instance's release; the
- * last release removes the listeners and cancels the client's next poll, so
- * nothing polls once nothing observes the flag, as after logout.
+ * one read: with a set per instance, the second would cancel the read the
+ * first had just started.
+ *
+ * The tab gains focus in two ways, and each starts a read: it becomes
+ * visible, which `focusManager` reports (it follows only
+ * `visibilitychange`), or its window regains focus, which only the window's
+ * own `focus` event reports, also while the tab stays visible. A tab switch
+ * reports both, a few milliseconds apart and in either order, so the second
+ * report shares the read the first one started while that read is in
+ * flight, instead of cancelling it for one of its own. Once that read has
+ * answered, failed or been cancelled, the next focus report starts a read
+ * again, however soon it comes. The window's own `blur` or the tab becoming
+ * hidden ends the focus gain, so the next one reads again even while the
+ * last one's read is in flight. Query-core's own focus refetch still follows
+ * each visibility change (see `revalidateFlagAfterEvent`). A reconnect
+ * always reads.
+ *
+ * Returns the calling instance's release; the last release removes the
+ * listeners and cancels the client's next poll, so nothing polls once
+ * nothing observes the flag, as after logout.
  */
 function subscribeFlagRevalidation(client: QueryClient): () => void {
     let listeners = flagRevalidationListeners.get(client)
     if (listeners === undefined) {
+        // The read the current focus gain started, until it settles or the
+        // gain ends.
+        let focusGainRead: Promise<void> | undefined
+        const revalidateOnFocusGain = () => {
+            if (focusGainRead !== undefined) {
+                return
+            }
+            const read = revalidateFlagAfterEvent(client).finally(() => {
+                if (focusGainRead === read) {
+                    focusGainRead = undefined
+                }
+            })
+            focusGainRead = read
+        }
+        const endFocusGain = () => {
+            focusGainRead = undefined
+        }
         const unsubscribeFocus = focusManager.subscribe((focused) => {
             if (focused) {
-                revalidateFlagAfterEvent(client)
+                revalidateOnFocusGain()
+            } else {
+                endFocusGain()
             }
         })
         const unsubscribeOnline = onlineManager.subscribe((online) => {
             if (online) {
-                revalidateFlagAfterEvent(client)
+                void revalidateFlagAfterEvent(client)
             }
         })
+        // Only events targeted at the window itself count: an element
+        // taking or losing focus is no focus gain or loss of the tab.
+        const onWindowFocus = (event: Event) => {
+            if (event.target === event.currentTarget) {
+                revalidateOnFocusGain()
+            }
+        }
+        const onWindowBlur = (event: Event) => {
+            if (event.target === event.currentTarget) {
+                endFocusGain()
+            }
+        }
+        window.addEventListener("focus", onWindowFocus)
+        window.addEventListener("blur", onWindowBlur)
         listeners = {
             hooks: 0,
             unsubscribe: () => {
                 unsubscribeFocus()
                 unsubscribeOnline()
+                window.removeEventListener("focus", onWindowFocus)
+                window.removeEventListener("blur", onWindowBlur)
             },
         }
         flagRevalidationListeners.set(client, listeners)
@@ -229,8 +286,9 @@ function subscribeFlagRevalidation(client: QueryClient): () => void {
 }
 
 /**
- * The shared Portfolio Insights flag state, revalidated on every mount, focus
- * and reconnect and every 15 s while the tab is visible. A `false` read shuts
+ * The shared Portfolio Insights flag state, revalidated on every mount, on
+ * every focus gain (the tab becoming visible or its window regaining focus)
+ * and reconnect, and every 15 s while the tab is visible. A `false` read shuts
  * the feature down. A `true` read publishes `true` only if no shutdown ran
  * between its start and its cache write, so a read started before a shutdown
  * never revives the feature: the activation is checked when the read returns
@@ -243,10 +301,15 @@ function subscribeFlagRevalidation(client: QueryClient): () => void {
  * `false` and the shutdown runs, so an outage fails closed rather than
  * keeping a cached `true`. Reconnecting still revalidates.
  *
- * On focus and reconnect, `usePortfolioInsightsFlag` starts the read itself,
- * replacing one in flight, so the answer comes from a read started after the
- * event, within its 2 s deadline, even while a resumed mutation holds back
- * query-core's own `refetchOnWindowFocus` and `refetchOnReconnect`.
+ * On a focus gain and on reconnect, `usePortfolioInsightsFlag` starts the
+ * read itself, replacing one in flight, so the answer comes from a read
+ * started after the event, within its 2 s deadline, even while a resumed
+ * mutation holds back query-core's own `refetchOnWindowFocus` and
+ * `refetchOnReconnect`, and also when a visible window regains focus, which
+ * `refetchOnWindowFocus` does not follow. A tab switch reports a visibility
+ * change and a window focus, in either order: the second report shares the
+ * read the first one started while that read is in flight, and any focus
+ * report after it has settled starts a read of its own.
  *
  * Visible polls run start to start: every read arms the next poll 15 s after
  * it starts, however long it takes (at most its 2 s deadline), so a toggle
@@ -302,9 +365,13 @@ export function useConfigFlagsQuery(initialData?: Config) {
 
 /**
  * `true` only while the shared flag query holds `true`; pending is `false`.
- * While any instance is mounted, a focus or reconnect starts one read at
- * once, whatever mutations are pending, and answers from it, never from a
- * read already in flight.
+ * While any instance is mounted, a focus gain (the tab becoming visible or
+ * its window regaining focus) or a reconnect starts one read at once,
+ * whatever mutations are pending, and answers from it, never from a read
+ * already in flight. The one exception is the second report of a tab
+ * switch, which reports a visibility change and a window focus in either
+ * order: it shares the read the first report started while that read is in
+ * flight. Once that read has settled, the next focus report reads again.
  */
 export function usePortfolioInsightsFlag(): boolean {
     const client = useQueryClient()

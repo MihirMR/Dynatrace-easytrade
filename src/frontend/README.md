@@ -64,9 +64,13 @@ make redeploy services=frontend   # rebuild and recreate it in the running stack
     `problem_pattern` flags; toggle it through the flag service API (see the
     link below).
   - The flag is revalidated every 15 s while the tab is visible (no polling
-    while it is hidden), and immediately on window focus and on reconnect;
-    each read has a 2 s deadline. An unreachable flag service or any invalid
-    answer counts as off.
+    while it is hidden). A focus gain (the tab becoming visible, or its
+    window regaining focus, a still-visible window included) or a reconnect
+    starts a read at once. A tab switch reports both a visibility change and
+    a window focus; the second report shares the read the first one started
+    while that read is still in flight. Every read's result is subject to a
+    2 s deadline. An unreachable flag service or any invalid answer counts as
+    off.
   - When the flag turns off (a `false` read, or a
     `403 {"error":"feature_disabled"}` from any insights or alert request), the
     frontend shuts the feature down: the link disappears, cached insights and

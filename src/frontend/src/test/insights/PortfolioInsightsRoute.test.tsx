@@ -1,11 +1,12 @@
 import "@testing-library/jest-dom/vitest"
-import { useEffect } from "react"
+import { type ReactNode, useEffect } from "react"
 import {
     QueryClient,
     QueryClientProvider,
     type QueryKey,
     focusManager,
     matchQuery,
+    onlineManager,
 } from "@tanstack/react-query"
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import {
@@ -23,19 +24,25 @@ import type { Instrument } from "../../api/instrument/types"
 import type { PortfolioInsights as InsightsResponse } from "../../api/portfolioInsights/types"
 import { AlertNotificationWatcher } from "../../components/insights/AlertNotificationWatcher"
 import { AlertsPanel } from "../../components/insights/AlertsPanel"
+import { PageSpinner } from "../../components/PageSpinner"
 import { SESSION_KEY } from "../../contexts/AuthContext/storage"
 import { UserContextProvider } from "../../contexts/UserContext/context"
 import { alertNotificationsQuery, alertsQuery } from "../../hooks/useAlerts"
 import {
     portfolioInsightsFlagQuery,
     usePortfolioInsightsFlag,
+    useProblemFlagsQuery,
 } from "../../hooks/useFeatureFlags"
 import {
     createPortfolioInsightsLoader,
     portfolioInsightsQuery,
     usePortfolioInsightsQuery,
 } from "../../hooks/usePortfolioInsights"
+import ProviderLayout from "../../layouts/ProviderLayout"
+import ErrorPage from "../../pages/ErrorPage"
 import { PortfolioInsights } from "../../pages/protected/PortfolioInsights"
+import { protectedRoutes } from "../../router/protected.routes"
+import { publicRoutes } from "../../router/public.routes"
 import {
     captureFeatureContext,
     currentActivation,
@@ -43,6 +50,7 @@ import {
     isCurrentFeatureContext,
     onPortfolioInsightsDisabled,
 } from "../../utils/portfolioInsightsFeature"
+import { queryClient } from "../../utils/queryClient"
 import {
     alertKeys,
     featureFlagKeys,
@@ -80,6 +88,9 @@ const PREVIOUS_MARKER = "previous page marker"
 
 /** What a page other than `/home` that links to `/insights` shows. */
 const OTHER_MARKER = "other page marker"
+
+/** What `/login`, where an entry without a session is sent, shows. */
+const LOGIN_MARKER = "login page marker"
 
 /** `totalValue` of each insights response, as `FormatterWrapper` shows it. */
 const TOTAL_A = "$1,111.11"
@@ -150,6 +161,14 @@ type FlagMode =
     | "held"
     /** Answers the first read `true`, then leaves every later one `hung`. */
     | "enabledOnce"
+    /**
+     * Answers each read as the next mode of `queuedFlagModes`, in the order
+     * the reads are sent, so reads in flight together can answer apart.
+     */
+    | "queued"
+
+/** A mode `queued` can answer one read as. */
+type QueuedFlagMode = Exclude<FlagMode, "queued">
 
 type StubResponse = { status: number; body?: unknown }
 
@@ -159,10 +178,17 @@ type AppRouter = ReturnType<typeof createMemoryRouter>
 type Landing = {
     path: string
     screen:
-        "home" | "previous" | "other" | "insights" | "root error" | "pending"
+        | "home"
+        | "previous"
+        | "other"
+        | "insights"
+        | "login"
+        | "root error"
+        | "pending"
 }
 
 const HOME: Landing = { path: "/home", screen: "home" }
+const LOGIN: Landing = { path: "/login", screen: "login" }
 const PREVIOUS: Landing = { path: "/previous", screen: "previous" }
 const OTHER: Landing = { path: "/other", screen: "other" }
 const INSIGHTS: Landing = { path: "/insights", screen: "insights" }
@@ -192,6 +218,8 @@ let router: AppRouter | undefined
 /** How often the `/insights` route element has mounted in this case. */
 let pageMounts: number
 let flagMode: FlagMode
+/** The modes `queued` answers the flag reads still to come with, next first. */
+let queuedFlagModes: QueuedFlagMode[]
 let insightsResponse: StubResponse
 /** Every request sent in the current case, in order. */
 let requests: string[]
@@ -203,6 +231,12 @@ let heldFlagReads: ((response: Response) => void)[]
 let openFlagReadAborts: (() => void)[]
 /** The abort signal each flag request was sent with, oldest first. */
 let flagReadSignals: (AbortSignal | null | undefined)[]
+/** Broker reads the stub keeps open until their signal aborts. */
+let heldBrokerReads: Set<string>
+/** The abort signal each held broker read was sent with, by request. */
+let heldBrokerSignals: Map<string, AbortSignal | null | undefined>
+/** Rejects a held broker read still open, so none outlives its case. */
+let openBrokerReadAborts: (() => void)[]
 /** Every entry decision the `/insights` loader started, settled or not. */
 let entryDecisions: Promise<unknown>[]
 let textWatchers: MutationObserver[]
@@ -243,9 +277,10 @@ function hangFlagRead(
 }
 
 function answerFlagRead(
-    signal: AbortSignal | null | undefined
+    signal: AbortSignal | null | undefined,
+    mode: FlagMode = flagMode
 ): Promise<Response> {
-    switch (flagMode) {
+    switch (mode) {
         case "enabled":
             return Promise.resolve(flagResponse(true))
         case "disabled":
@@ -265,6 +300,18 @@ function answerFlagRead(
             return flagRequestCount() === 1
                 ? Promise.resolve(flagResponse(true))
                 : hangFlagRead(signal)
+        case "queued": {
+            const next = queuedFlagModes.shift()
+            if (next === undefined) {
+                // A read the case did not plan for is a finding of its own,
+                // which `afterEach` reports.
+                unexpectedRequests.push(FLAG_REQUEST)
+                return Promise.reject(
+                    new Error(`Unexpected request ${FLAG_REQUEST}`)
+                )
+            }
+            return answerFlagRead(signal, next)
+        }
     }
 }
 
@@ -283,8 +330,26 @@ function answerBrokerRead(key: string): StubResponse | undefined {
 }
 
 /**
+ * Keeps a broker read open until its signal aborts, then rejects it with
+ * `AbortError` as `fetch` does, so a case sees the moment a cancellation
+ * reaches the transport. `afterEach` rejects any read still open.
+ */
+function holdBrokerRead(
+    key: string,
+    signal: AbortSignal | null | undefined
+): Promise<Response> {
+    heldBrokerSignals.set(key, signal)
+    return new Promise<Response>((_resolve, reject) => {
+        const abort = (): void => reject(abortError())
+        openBrokerReadAborts.push(abort)
+        signal?.addEventListener("abort", abort, { once: true })
+    })
+}
+
+/**
  * Answers the flag read by `flagMode` and the broker reads of the page from
- * the fixtures above. Any other request rejects and is recorded.
+ * the fixtures above, except those in `heldBrokerReads`, which stay open
+ * until aborted. Any other request rejects and is recorded.
  */
 function stubFetch(): void {
     vi.spyOn(window, "fetch").mockImplementation(
@@ -305,6 +370,9 @@ function stubFetch(): void {
             if (answer === undefined) {
                 unexpectedRequests.push(key)
                 return Promise.reject(new Error(`Unexpected request ${key}`))
+            }
+            if (heldBrokerReads.has(key)) {
+                return holdBrokerRead(key, init?.signal)
             }
             return Promise.resolve(respond(answer))
         }
@@ -388,6 +456,7 @@ function buildRoutes(target: QueryClient): RouteObject[] {
                 { path: "previous", element: <p>{PREVIOUS_MARKER}</p> },
                 { path: "other", element: <p>{OTHER_MARKER}</p> },
                 { path: "home", element: <p>{HOME_MARKER}</p> },
+                { path: "login", element: <p>{LOGIN_MARKER}</p> },
                 {
                     path: "insights",
                     loader: recordedLoader,
@@ -404,22 +473,72 @@ function buildRouter(target: QueryClient): AppRouter {
     })
 }
 
+/** The one `JSDOM` constructor signature a tab is built with. */
+type TabConstructor = new (
+    html: string,
+    options: { url: string }
+) => { window: Window }
+
+// vitest's jsdom environment exposes the `JSDOM` instance behind the test
+// window as the global `jsdom`, and its class builds a window with a history
+// of its own. The `jsdom` package ships no types, so its class is reached
+// through that instance and typed by the signature used here.
+const { jsdom } = globalThis as typeof globalThis & {
+    jsdom: { constructor: TabConstructor }
+}
+
+/** What a window's history shows. */
+type WindowHistory = { length: number; href: string; state: unknown }
+
+function historyOf(shown: Window): WindowHistory {
+    return {
+        length: shown.history.length,
+        href: shown.location.href,
+        state: shown.history.state as unknown,
+    }
+}
+
 /**
- * A browser router, as the app runs, on the window's own history once that
- * history is set to `tabHistory`, so it starts on the last entry. Unlike a
- * memory router, it lets the loader see which entry the tab shows while it
- * runs.
+ * The test window's history before any case ran. Every case in the file
+ * shares that window, so `afterEach` requires its history be left as it is,
+ * and a tab no case has used yet starts the same way.
+ */
+const UNTOUCHED_HISTORY = historyOf(window)
+
+/** The tabs the case's browser routers run in, which `afterEach` closes. */
+const openTabs: Window[] = []
+
+/**
+ * A browser router, as the app runs, in a fresh tab of its own whose history
+ * is set to `tabHistory`, so it starts on the last entry. Unlike a memory
+ * router, it lets the loader see which entry the tab shows while it runs.
+ * The tab is closed with its case, so no entry or state of it reaches a
+ * later case.
  */
 function buildBrowserRouter(
     target: QueryClient,
     tabHistory: TabHistory
 ): AppRouter {
+    // At the test window's address, so `services` builds the same request
+    // keys while the tab's location stands in for the window's.
+    const tab = new jsdom.constructor("", { url: UNTOUCHED_HISTORY.href })
+        .window
+    openTabs.push(tab)
+    const opened = historyOf(tab)
+    // The loader reads which entry the tab shows from the global `location`.
+    vi.stubGlobal("location", tab.location)
     const [oldest, ...later] = tabHistory
-    window.history.replaceState(null, "", oldest)
+    tab.history.replaceState(null, "", oldest)
     for (const path of later) {
-        window.history.pushState(null, "", path)
+        tab.history.pushState(null, "", path)
     }
-    return createBrowserRouter(buildRoutes(target))
+    // A tab an earlier case used would start on that case's last entry, and
+    // could keep entries of it beyond this case's own.
+    expect({ opened, entries: tab.history.length }).toEqual({
+        opened: UNTOUCHED_HISTORY,
+        entries: tabHistory.length,
+    })
+    return createBrowserRouter(buildRoutes(target), { window: tab })
 }
 
 /** Enters `/insights` with the loader, page and cache sharing `client`. */
@@ -462,6 +581,8 @@ function landing(target: AppRouter): Landing {
         shown = "previous"
     } else if (screen.queryByText(OTHER_MARKER) !== null) {
         shown = "other"
+    } else if (screen.queryByText(LOGIN_MARKER) !== null) {
+        shown = "login"
     } else if (document.getElementById("portfolio-insights") !== null) {
         shown = "insights"
     }
@@ -526,11 +647,34 @@ function FlagProbe() {
     return <p>{enabled ? "flag on" : "flag off"}</p>
 }
 
+/** The requests a case has sent once its `/insights` entry has ended. */
+type EntryRequests = {
+    /** Every flag request: the entry's own, and any older or later one. */
+    flagRequests: number
+    /**
+     * Every other request, named once each and sorted, since the page may
+     * repeat one its preload already sent.
+     */
+    featureRequests: string[]
+    /** Whether each flag request, oldest first, has had its read aborted. */
+    flagReadsAborted: boolean[]
+}
+
+/** An entry that sent its own flag read alone, and never aborted it. */
+const ENTRY_READ_ONLY: EntryRequests = {
+    flagRequests: 1,
+    featureRequests: [],
+    flagReadsAborted: [false],
+}
+
 type EntryDecisionRow = {
     scenario: string
-    /** Puts the flag service and the cache into the scenario's state. */
-    setup: () => void
-    expected: EntryOutcome
+    /**
+     * Puts the flag service, the cache and the session into the scenario's
+     * state, and settles only once every read it starts has been sent.
+     */
+    setup: () => void | Promise<void>
+    expected: EntryOutcome & EntryRequests
 }
 
 const entryDecisionRows: EntryDecisionRow[] = [
@@ -539,7 +683,7 @@ const entryDecisionRows: EntryDecisionRow[] = [
         setup: () => {
             flagMode = "disabled"
         },
-        expected: REFUSED,
+        expected: { ...REFUSED, ...ENTRY_READ_ONLY },
     },
     {
         scenario: "flag read 500",
@@ -547,7 +691,7 @@ const entryDecisionRows: EntryDecisionRow[] = [
             muteExpectedErrors()
             flagMode = "status500"
         },
-        expected: REFUSED,
+        expected: { ...REFUSED, ...ENTRY_READ_ONLY },
     },
     {
         scenario: "network error",
@@ -555,7 +699,7 @@ const entryDecisionRows: EntryDecisionRow[] = [
             muteExpectedErrors()
             flagMode = "networkError"
         },
-        expected: REFUSED,
+        expected: { ...REFUSED, ...ENTRY_READ_ONLY },
     },
     {
         scenario: "cached true, server false",
@@ -566,14 +710,69 @@ const entryDecisionRows: EntryDecisionRow[] = [
             )
             flagMode = "disabled"
         },
-        expected: REFUSED,
+        expected: { ...REFUSED, ...ENTRY_READ_ONLY },
+    },
+    {
+        // A shared read older than the entry is still open, and the flag
+        // service never answers it. The entry must ask on its own and decide
+        // on that read alone, without waiting for the older one, and the
+        // shutdown its `false` runs must cancel the older read, so that read
+        // can never publish an answer afterwards.
+        scenario: "shared read in flight, entry read false",
+        setup: async () => {
+            flagMode = "queued"
+            queuedFlagModes = ["hung", "disabled"]
+            // The row judges this read by its request and the cache, not by
+            // its promise. Settling that promise either way keeps a read an
+            // entry wrongly leaves open, which the teardown then cancels,
+            // a failure of this row rather than of the whole run.
+            void client.query(portfolioInsightsFlagQuery(client)).then(
+                (value) => value,
+                (error: unknown) => error
+            )
+            // Sent before the entry starts, so it is the read left hung.
+            await waitFor(() => expect(flagRequestCount()).toBe(1))
+        },
+        expected: {
+            ...REFUSED,
+            flagRequests: 2,
+            featureRequests: [],
+            flagReadsAborted: [true, false],
+        },
     },
     {
         scenario: "flag true",
         setup: () => {
             flagMode = "enabled"
         },
-        expected: ACCEPTED,
+        expected: {
+            ...ACCEPTED,
+            // The loader's read, then the page's own on mount.
+            flagRequests: 2,
+            featureRequests: [
+                INSIGHTS_REQUEST,
+                INSTRUMENTS_REQUEST,
+                ALERTS_REQUEST,
+                NOTIFICATIONS_REQUEST,
+            ].sort(),
+            flagReadsAborted: [false, false],
+        },
+    },
+    {
+        // `requireUser` sends a tab without a session to sign in before any
+        // read, so the flag service and broker-service see nothing.
+        scenario: "missing session",
+        setup: () => {
+            sessionStorage.removeItem(SESSION_KEY)
+        },
+        expected: {
+            ...LOGIN,
+            pageEntered: false,
+            flag: undefined,
+            flagRequests: 0,
+            featureRequests: [],
+            flagReadsAborted: [],
+        },
     },
 ]
 
@@ -761,12 +960,16 @@ describe("Portfolio Insights route and flag query", () => {
         router = undefined
         pageMounts = 0
         flagMode = "enabled"
+        queuedFlagModes = []
         insightsResponse = { status: 200, body: insightsA }
         requests = []
         unexpectedRequests = []
         heldFlagReads = []
         openFlagReadAborts = []
         flagReadSignals = []
+        heldBrokerReads = new Set()
+        heldBrokerSignals = new Map()
+        openBrokerReadAborts = []
         entryDecisions = []
         textWatchers = []
         // The flag read reports a disabled flag or a cancelled read, and
@@ -781,12 +984,19 @@ describe("Portfolio Insights route and flag query", () => {
         // Unmount first, so restoring focus below starts no flag read.
         cleanup()
         router?.dispose()
-        // A browser router leaves the window on its last page.
-        window.history.replaceState(null, "", "/")
+        // Closing a tab drops its entries, their state and any Back still
+        // queued in it, and the test window then shows its own location.
+        for (const tab of openTabs.splice(0)) {
+            tab.close()
+        }
+        vi.unstubAllGlobals()
         for (const watcher of textWatchers) {
             watcher.disconnect()
         }
         for (const abort of openFlagReadAborts.splice(0)) {
+            abort()
+        }
+        for (const abort of openBrokerReadAborts.splice(0)) {
             abort()
         }
         vi.useRealTimers()
@@ -794,17 +1004,27 @@ describe("Portfolio Insights route and flag query", () => {
         sessionStorage.clear()
         vi.restoreAllMocks()
         client.clear()
+        // Every case runs in the test window, so none may leave an entry or
+        // state in its history.
+        expect(historyOf(window)).toEqual(UNTOUCHED_HISTORY)
         expect(unexpectedRequests).toEqual([])
     })
 
     it.each(entryDecisionRows)(
         "portfolioInsightsLoader_entryDecision_routes ($scenario)",
         async ({ setup, expected }) => {
-            setup()
+            await setup()
 
             const entered = renderRoute()
 
-            await waitFor(() => expect(entryOutcome(entered)).toEqual(expected))
+            await waitFor(() =>
+                expect({
+                    ...entryOutcome(entered),
+                    flagRequests: flagRequestCount(),
+                    featureRequests: [...new Set(featureRequests())].sort(),
+                    flagReadsAborted: flagReadsAborted(),
+                }).toEqual(expected)
+            )
         }
     )
 
@@ -1009,23 +1229,301 @@ describe("Portfolio Insights route and flag query", () => {
         }
     )
 
-    it("flagQuery_lateTrueAfter403_staysDisabled", async () => {
-        flagMode = "held"
-        const pending = client.query(portfolioInsightsFlagQuery(client))
-        await waitFor(() => expect(heldFlagReads).toHaveLength(1))
-        const before = currentActivation()
+    /** A feature read the shutdown must cancel and then remove. */
+    type FeatureRead = {
+        read: string
+        request: string
+        queryKey: QueryKey
+        start: () => Promise<unknown>
+    }
 
+    // Started in this order, so the alert list's entry precedes the
+    // notifications entry in the cache, which is the order the shutdown
+    // reaches the two alert queries in.
+    const featureReads: FeatureRead[] = [
+        {
+            read: "insights",
+            request: INSIGHTS_REQUEST,
+            queryKey: portfolioKeys.insights(ACCOUNT_ID),
+            start: () => client.query(portfolioInsightsQuery(ACCOUNT_ID)),
+        },
+        {
+            read: "alert list",
+            request: ALERTS_REQUEST,
+            queryKey: alertKeys.list(ACCOUNT_ID),
+            start: () => client.query(alertsQuery(ACCOUNT_ID)),
+        },
+        {
+            read: "notifications",
+            request: NOTIFICATIONS_REQUEST,
+            queryKey: alertKeys.notifications(ACCOUNT_ID),
+            start: () => client.query(alertNotificationsQuery(ACCOUNT_ID)),
+        },
+    ]
+
+    /**
+     * One step of a shutdown, recorded synchronously at the abort or cache
+     * event itself, since a final state cannot show what came first.
+     * `activationDelta` is how far the activation counter had advanced by
+     * then.
+     */
+    type ShutdownStep =
+        | {
+              /** An abort reached the read's signal. */
+              step: "aborted"
+              read: string
+              activationDelta: number
+              /** The flag cache at that moment. */
+              flag: boolean | undefined
+              /** The read's own cache entry then: its fetch status, or absent. */
+              entry: string
+          }
+        | {
+              /** `false` was written into the flag cache. */
+              step: "flag false"
+              /** By `setQueryData`, or by the flag read publishing its result. */
+              write: "setQueryData" | "read result"
+              activationDelta: number
+          }
+        | { step: "removed"; read: string }
+
+    /**
+     * What every shutdown does once it has written `false`: each feature read
+     * aborts with the flag already `false` and its entry still cached, idle
+     * because the cancel reverted it, and each entry is removed only after
+     * its read was cancelled, the insights entry before the alert entries.
+     */
+    const featureShutdownSteps: ShutdownStep[] = [
+        {
+            step: "aborted",
+            read: "insights",
+            activationDelta: 1,
+            flag: false,
+            entry: "idle",
+        },
+        { step: "removed", read: "insights" },
+        {
+            step: "aborted",
+            read: "alert list",
+            activationDelta: 1,
+            flag: false,
+            entry: "idle",
+        },
+        {
+            step: "aborted",
+            read: "notifications",
+            activationDelta: 1,
+            flag: false,
+            entry: "idle",
+        },
+        { step: "removed", read: "alert list" },
+        { step: "removed", read: "notifications" },
+    ]
+
+    /**
+     * Holds the shared flag read and the insights, alert list and
+     * notifications reads open with the feature on, runs `shutDown`, and
+     * waits until every read, the shared one's own function included, has
+     * settled. Returns each step the shutdown took, in order, and the
+     * activation the reads started under.
+     */
+    async function recordShutdown(
+        shutDown: () => void
+    ): Promise<{ steps: ShutdownStep[]; before: number }> {
+        // A feature read sends its request only while the flag cache reads
+        // `true`, as the `/insights` loader leaves it.
+        client.setQueryData<boolean>(featureFlagKeys.portfolioInsights, true)
+        flagMode = "held"
+        for (const { request } of featureReads) {
+            heldBrokerReads.add(request)
+        }
+        const before = currentActivation()
+        const steps: ShutdownStep[] = []
+        const recordAbort = (read: string, queryKey: QueryKey) => (): void => {
+            steps.push({
+                step: "aborted",
+                read,
+                activationDelta: currentActivation() - before,
+                flag: client.getQueryData<boolean>(
+                    featureFlagKeys.portfolioInsights
+                ),
+                entry: client.getQueryState(queryKey)?.fetchStatus ?? "absent",
+            })
+        }
+
+        const shared = portfolioInsightsFlagQuery(client)
+        const readFlag = shared.queryFn
+        if (typeof readFlag !== "function") {
+            throw new Error("The shared flag query has no read function")
+        }
+        let flagReadSettled: Promise<unknown> = Promise.resolve()
+        const flagQuery = client.query({
+            ...shared,
+            // The shipped read, watched at the query's own signal: the
+            // shutdown cancels the query, and once the read has its answer
+            // it no longer forwards that abort to the transport. Its promise
+            // is kept because a cancelled query stops waiting for the read,
+            // which still has its answer to handle.
+            queryFn: (context) => {
+                context.signal.addEventListener(
+                    "abort",
+                    recordAbort("flag", featureFlagKeys.portfolioInsights),
+                    { once: true }
+                )
+                const read = readFlag(context)
+                flagReadSettled = Promise.allSettled([read])
+                return read
+            },
+        })
+        const featureOutcomes = Promise.allSettled(
+            featureReads.map(({ start }) => start())
+        )
+        await waitFor(() =>
+            expect({
+                flagReadsHeld: heldFlagReads.length,
+                featureReadsHeld: featureReads.map(({ request }) =>
+                    heldBrokerSignals.has(request)
+                ),
+            }).toEqual({
+                flagReadsHeld: 1,
+                featureReadsHeld: featureReads.map(() => true),
+            })
+        )
+        for (const { read, request, queryKey } of featureReads) {
+            heldBrokerSignals
+                .get(request)
+                ?.addEventListener("abort", recordAbort(read, queryKey), {
+                    once: true,
+                })
+        }
+        const unsubscribe = client.getQueryCache().subscribe((event) => {
+            if (event.type === "removed") {
+                steps.push({
+                    step: "removed",
+                    read:
+                        featureReads.find(({ queryKey }) =>
+                            matchQuery({ queryKey, exact: true }, event.query)
+                        )?.read ?? event.query.queryHash,
+                })
+            } else if (
+                event.type === "updated" &&
+                event.action.type === "success" &&
+                event.action.data === false &&
+                matchQuery(
+                    {
+                        queryKey: featureFlagKeys.portfolioInsights,
+                        exact: true,
+                    },
+                    event.query
+                )
+            ) {
+                steps.push({
+                    step: "flag false",
+                    write:
+                        event.action.manual === true
+                            ? "setQueryData"
+                            : "read result",
+                    activationDelta: currentActivation() - before,
+                })
+            }
+        })
+
+        // Unsubscribed however the reads end, so `afterEach` clearing the
+        // cache records nothing.
+        try {
+            shutDown()
+            await flagReadSettled
+            await flagQuery
+            await featureOutcomes
+        } finally {
+            unsubscribe()
+        }
+        return { steps, before }
+    }
+
+    it("flagQuery_lateTrueAfter403_staysDisabled", async () => {
         // The shutdown an insights or alert 403 runs, landing while the read
         // that started before it is still open; that read then answers `true`.
-        onPortfolioInsightsDisabled(client)
-        releaseHeldFlagReads(true)
-        await pending
+        const { steps, before } = await recordShutdown(() => {
+            onPortfolioInsightsDisabled(client)
+            releaseHeldFlagReads(true)
+        })
 
         expect({
+            steps,
             flag: client.getQueryData(featureFlagKeys.portfolioInsights),
             activationAdvanced: currentActivation() > before,
-        }).toEqual({ flag: false, activationAdvanced: true })
+        }).toEqual({
+            // The counter advances before the shared read is cancelled, and
+            // that cancel, which reverts the flag cache to the `true` it held
+            // when the read started, comes before `false` is written, so the
+            // revert cannot undo it. The late `true` publishes nothing.
+            steps: [
+                {
+                    step: "aborted",
+                    read: "flag",
+                    activationDelta: 1,
+                    flag: true,
+                    entry: "idle",
+                },
+                {
+                    step: "flag false",
+                    write: "setQueryData",
+                    activationDelta: 1,
+                },
+                ...featureShutdownSteps,
+            ],
+            flag: false,
+            activationAdvanced: true,
+        })
     })
+
+    // A shutdown that comes from the shared read's own `false`, whether the
+    // flag service answers it or the read fails and so counts as `false`,
+    // never cancels that read: only the feature reads abort, their entries
+    // are then removed, and the read then publishes its own `false`.
+    it.each<{ answer: string; answerRead: () => void }>([
+        {
+            answer: "answers false",
+            answerRead: () => releaseHeldFlagReads(false),
+        },
+        {
+            answer: "fails",
+            answerRead: () => {
+                muteExpectedErrors()
+                for (const resolve of heldFlagReads.splice(0)) {
+                    resolve(respond({ status: 500 }))
+                }
+            },
+        },
+    ])(
+        "flagQuery_shutdown_cancelsInOrder (shared read $answer)",
+        async ({ answerRead }) => {
+            const { steps, before } = await recordShutdown(answerRead)
+
+            expect({
+                steps,
+                flag: client.getQueryData(featureFlagKeys.portfolioInsights),
+                activationAdvanced: currentActivation() > before,
+            }).toEqual({
+                steps: [
+                    {
+                        step: "flag false",
+                        write: "setQueryData",
+                        activationDelta: 1,
+                    },
+                    ...featureShutdownSteps,
+                    {
+                        step: "flag false",
+                        write: "read result",
+                        activationDelta: 1,
+                    },
+                ],
+                flag: false,
+                activationAdvanced: true,
+            })
+        }
+    )
 
     it("flagQuery_resumeAfterShutdown_loadsFreshData", async () => {
         const entered = renderRoute()
@@ -1110,6 +1608,314 @@ describe("Portfolio Insights route and flag query", () => {
         )
 
         expect(flagRequestCount()).toBe(before + 1)
+    })
+
+    // The window's own `focus` and `blur`, which query-core's focus manager
+    // does not follow, and how they combine with its visibility reports.
+
+    /** Fires the window's own `blur` or `focus`, as a browser does. */
+    function fireWindowFocusEvent(type: "blur" | "focus"): void {
+        window.dispatchEvent(new FocusEvent(type))
+    }
+
+    /** Reports a visibility change the way a browser does on a tab switch. */
+    function setTabVisibility(state: DocumentVisibilityState): void {
+        vi.spyOn(document, "visibilityState", "get").mockReturnValue(state)
+        document.dispatchEvent(new Event("visibilitychange", { bubbles: true }))
+    }
+
+    /**
+     * Mounts `observers` flag observers, as `Navigation`, the page and the
+     * watcher observe the flag, beside `tree`, on a clock that moves only when
+     * advanced, and lets their first read answer. Returns how many flag reads
+     * were sent by then, so a case counts only the reads its events start.
+     */
+    async function mountFlagObservers(
+        observers = 1,
+        tree: ReactNode = null
+    ): Promise<{ readsBefore: number; unmount: () => void }> {
+        vi.useFakeTimers()
+        const { unmount } = render(
+            <QueryClientProvider client={client}>
+                {Array.from({ length: observers }, (_, index) => (
+                    <FlagProbe key={index} />
+                ))}
+                {tree}
+            </QueryClientProvider>
+        )
+        await advance(100)
+        return { readsBefore: flagRequestCount(), unmount }
+    }
+
+    /** Whether each flag read sent after the first `readsBefore` was aborted. */
+    function flagReadsAbortedSince(readsBefore: number): boolean[] {
+        return flagReadsAborted().slice(readsBefore)
+    }
+
+    /** What the one mounted `FlagProbe` shows. */
+    function flagShown(): string | null | undefined {
+        return screen.queryByText(/^flag (on|off)$/)?.textContent
+    }
+
+    it("flagQuery_visibleWindowRefocused_publishesNewRead", async () => {
+        const { readsBefore } = await mountFlagObservers()
+        flagMode = "disabled"
+
+        // The window loses focus and regains it while the tab stays visible,
+        // so no visibility change is reported.
+        fireWindowFocusEvent("blur")
+        fireWindowFocusEvent("focus")
+        await advance(100)
+
+        expect({
+            readsAborted: flagReadsAbortedSince(readsBefore),
+            shown: flagShown(),
+        }).toEqual({ readsAborted: [false], shown: "flag off" })
+    })
+
+    /**
+     * How a browser reports one tab switch back in: a visibility change and
+     * a window focus, a few milliseconds apart and in either order.
+     */
+    const TAB_SWITCH_REPORTS = [
+        {
+            order: "visibility, then window focus while its read is in flight",
+            report: async () => {
+                setTabVisibility("visible")
+                await advance(5)
+                fireWindowFocusEvent("focus")
+            },
+        },
+        {
+            order: "window focus, then visibility on the same turn",
+            report: () => {
+                fireWindowFocusEvent("focus")
+                setTabVisibility("visible")
+                return Promise.resolve()
+            },
+        },
+    ]
+
+    it.each(
+        TAB_SWITCH_REPORTS.flatMap((row) =>
+            [1, 2].map((observers) => ({ ...row, observers }))
+        )
+    )(
+        "flagQuery_tabSwitchReportedTwice_startsOneUnabortedRead ($order, $observers observers)",
+        async ({ report, observers }) => {
+            const { readsBefore } = await mountFlagObservers(observers)
+            fireWindowFocusEvent("blur")
+            setTabVisibility("hidden")
+            await advance(0)
+            // Held, so the first report's read is still in flight when the
+            // second report comes.
+            flagMode = "held"
+
+            await report()
+            await advance(100)
+            releaseHeldFlagReads(true)
+            await advance(100)
+
+            expect(flagReadsAbortedSince(readsBefore)).toEqual([false])
+        }
+    )
+
+    // The tab is shown again while its window stays unfocused, as when a
+    // covering window moves away. That read settles, the flag is switched
+    // off, and the window is focused 1 s after the tab was shown, well inside
+    // the 2 s read deadline, with no visibility change.
+    it("flagQuery_windowFocusAfterVisibilityReadSettled_readsAtOnce", async () => {
+        const { readsBefore } = await mountFlagObservers()
+        fireWindowFocusEvent("blur")
+        setTabVisibility("hidden")
+        setTabVisibility("visible")
+        await advance(500)
+        flagMode = "disabled"
+        await advance(500)
+
+        fireWindowFocusEvent("focus")
+        await advance(100)
+
+        expect({
+            readsAborted: flagReadsAbortedSince(readsBefore),
+            shown: flagShown(),
+        }).toEqual({ readsAborted: [false, false], shown: "flag off" })
+    })
+
+    /** The two ways the tab loses focus and gains it again. */
+    const FOCUS_LOSSES_AND_GAINS = [
+        {
+            via: "window blur and focus",
+            lose: () => fireWindowFocusEvent("blur"),
+            gain: () => fireWindowFocusEvent("focus"),
+        },
+        {
+            via: "tab hidden and shown",
+            lose: () => setTabVisibility("hidden"),
+            gain: () => setTabVisibility("visible"),
+        },
+    ]
+
+    it.each(FOCUS_LOSSES_AND_GAINS)(
+        "flagQuery_focusRegainedDuringFocusRead_answersFromNewRead ($via)",
+        async ({ lose, gain }) => {
+            const { readsBefore } = await mountFlagObservers()
+            lose()
+            flagMode = "held"
+            gain()
+            await advance(0)
+
+            flagMode = "disabled"
+            lose()
+            gain()
+            await advance(100)
+            // The first gain's read answers `true` only after the read that
+            // replaced it has answered.
+            releaseHeldFlagReads(true)
+            await advance(100)
+
+            expect({
+                readsAborted: flagReadsAbortedSince(readsBefore),
+                shown: flagShown(),
+            }).toEqual({ readsAborted: [true, false], shown: "flag off" })
+        }
+    )
+
+    // The tab is switched away and back while a focus read is in flight. The
+    // read the switch back starts replaces that one, which then settles at
+    // once, and the switch's second report shares the replacing read.
+    it.each(TAB_SWITCH_REPORTS)(
+        "flagQuery_tabSwitchBackDuringFocusRead_replacesItOnce ($order)",
+        async ({ report }) => {
+            const { readsBefore } = await mountFlagObservers()
+            fireWindowFocusEvent("blur")
+            flagMode = "held"
+            fireWindowFocusEvent("focus")
+            await advance(0)
+
+            fireWindowFocusEvent("blur")
+            setTabVisibility("hidden")
+            await report()
+            await advance(100)
+            releaseHeldFlagReads(true)
+            await advance(100)
+
+            expect(flagReadsAbortedSince(readsBefore)).toEqual([true, false])
+        }
+    )
+
+    // A browser fires a `focus` that does not bubble at the element itself;
+    // a widget may dispatch one that bubbles, which reaches the window.
+    it.each([
+        {
+            via: "the browser's own element focus",
+            focusElement: (element: HTMLElement) => {
+                element.focus()
+            },
+        },
+        {
+            via: "a bubbling focus event from an element",
+            focusElement: (element: HTMLElement) => {
+                element.dispatchEvent(
+                    new FocusEvent("focus", { bubbles: true })
+                )
+            },
+        },
+    ])(
+        "flagQuery_elementFocused_startsNoRead ($via)",
+        async ({ focusElement }) => {
+            const { readsBefore } = await mountFlagObservers(
+                1,
+                <input aria-label="Threshold" />
+            )
+
+            focusElement(screen.getByRole("textbox"))
+            await advance(100)
+
+            expect(flagReadsAbortedSince(readsBefore)).toEqual([])
+        }
+    )
+
+    const PROBLEM_FLAGS_URL = `${services.featureFlag()}/flags?tag=problem_pattern`
+
+    /** Observes the problem-pattern flags as the header icon and `/feature-flags` do. */
+    function ProblemFlagsProbe() {
+        const { data } = useProblemFlagsQuery()
+        return <p>{`${data?.length ?? 0} problem flags`}</p>
+    }
+
+    it("useProblemFlagsQuery_windowRefocus_startsNoRead", async () => {
+        const fetchSpy = vi.spyOn(window, "fetch")
+        const answerOthers = fetchSpy.getMockImplementation()
+        if (answerOthers === undefined) {
+            throw new Error("stubFetch has not stubbed fetch")
+        }
+        let problemFlagReads = 0
+        fetchSpy.mockImplementation((input, init) => {
+            if (input !== PROBLEM_FLAGS_URL) {
+                return answerOthers(input, init)
+            }
+            problemFlagReads += 1
+            return Promise.resolve(
+                respond({ status: 200, body: { results: [] } })
+            )
+        })
+        const { readsBefore } = await mountFlagObservers(
+            1,
+            <ProblemFlagsProbe />
+        )
+        const problemFlagReadsBefore = problemFlagReads
+
+        fireWindowFocusEvent("blur")
+        fireWindowFocusEvent("focus")
+        await advance(100)
+
+        expect({
+            flagReads: flagRequestCount() - readsBefore,
+            problemFlagReads: problemFlagReads - problemFlagReadsBefore,
+        }).toEqual({ flagReads: 1, problemFlagReads: 0 })
+    })
+
+    it("flagQuery_windowRefocusAfterLastObserverUnmounts_startsAndCancelsNoRead", async () => {
+        const { readsBefore, unmount } = await mountFlagObservers()
+        unmount()
+        flagMode = "held"
+        // A read in flight that nothing observes any more.
+        const read = client.query(portfolioInsightsFlagQuery(client))
+        await advance(0)
+
+        fireWindowFocusEvent("blur")
+        fireWindowFocusEvent("focus")
+        await advance(100)
+        const readsAborted = flagReadsAbortedSince(readsBefore)
+        releaseHeldFlagReads(true)
+        await act(async () => {
+            await read
+        })
+
+        expect(readsAborted).toEqual([false])
+    })
+
+    it("flagQuery_reconnectDuringFocusRead_startsOwnRead", async () => {
+        const { readsBefore } = await mountFlagObservers()
+        fireWindowFocusEvent("blur")
+        flagMode = "held"
+        fireWindowFocusEvent("focus")
+        await advance(0)
+
+        flagMode = "disabled"
+        onlineManager.setOnline(false)
+        onlineManager.setOnline(true)
+        await advance(100)
+        // The focus read answers `true` only after the reconnect's read has
+        // answered.
+        releaseHeldFlagReads(true)
+        await advance(100)
+
+        expect({
+            readsAborted: flagReadsAbortedSince(readsBefore),
+            shown: flagShown(),
+        }).toEqual({ readsAborted: [true, false], shown: "flag off" })
     })
 })
 
@@ -2020,4 +2826,259 @@ describe("guardFeatureRequest", () => {
             })
         }
     )
+})
+
+// Covers the wiring the cases above stand in for, through the app's own
+// routes and layouts: the shipped public and protected routes under
+// `ProviderLayout`, as the app's router mounts them. An `/insights` entry
+// runs the lazy child route and the loader `protectedRoutes` registers, and
+// the notification watcher is the one `ProtectedLayout` mounts. Those
+// loaders and layouts share the module-level `queryClient`, which every case
+// resets.
+describe("shipped routes and layouts", () => {
+    const USER_REQUEST = `GET ${services.user()}/accounts/${ACCOUNT_ID}`
+    const BALANCE_REQUEST = `GET ${BROKER}/balance/${ACCOUNT_ID}`
+    const PRESET_USERS_REQUEST = `GET ${services.user()}/accounts/presets`
+    const PROBLEM_FLAGS_REQUEST = `GET ${services.featureFlag()}/flags?tag=problem_pattern`
+
+    /** The watcher's `refetchInterval`. */
+    const NOTIFICATION_POLL_MS = 15_000
+
+    /**
+     * The answer to every request the shipped loaders, layouts and pages of
+     * these routes send, other than the flag read.
+     */
+    const answers = new Map<string, StubResponse>([
+        [
+            USER_REQUEST,
+            {
+                status: 200,
+                body: {
+                    id: ACCOUNT_ID,
+                    packageId: "a0000000-0000-4000-8000-000000000001",
+                    firstName: "First",
+                    lastName: "Last",
+                    email: "first.last@example.com",
+                    address: "test address 123",
+                },
+            },
+        ],
+        [
+            BALANCE_REQUEST,
+            { status: 200, body: { accountId: ACCOUNT_ID, value: 1000 } },
+        ],
+        [PRESET_USERS_REQUEST, { status: 200, body: { results: [] } }],
+        [PROBLEM_FLAGS_REQUEST, { status: 200, body: { results: [] } }],
+        [INSIGHTS_REQUEST, { status: 200, body: insightsA }],
+        [INSTRUMENTS_REQUEST, { status: 200, body: { results: instruments } }],
+        [ALERTS_REQUEST, { status: 200, body: { results: noAlerts } }],
+        [NOTIFICATIONS_REQUEST, { status: 200, body: { results: noAlerts } }],
+    ])
+
+    /** A request as sent, and whether the insights page showed as it went. */
+    type SentRequest = { key: string; pageShown: boolean }
+
+    /** Every request sent in the current case, in order. */
+    let sent: SentRequest[]
+    /** Requests `answers` has no entry for; every case requires there be none. */
+    let unexpected: string[]
+    let shipped: AppRouter | undefined
+
+    /**
+     * Answers the flag read `true` and every other request from `answers`.
+     * Any request without an answer rejects and is recorded.
+     */
+    function stubShippedFetch(): void {
+        vi.spyOn(window, "fetch").mockImplementation(
+            (
+                input: RequestInfo | URL,
+                init?: RequestInit
+            ): Promise<Response> => {
+                const url =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                          ? input.href
+                          : input.url
+                const key = `${init?.method ?? "GET"} ${url}`
+                sent.push({
+                    key,
+                    pageShown:
+                        document.getElementById("portfolio-insights") !== null,
+                })
+                if (key === FLAG_REQUEST) {
+                    return Promise.resolve(flagResponse(true))
+                }
+                const answer = answers.get(key)
+                if (answer === undefined) {
+                    unexpected.push(key)
+                    return Promise.reject(
+                        new Error(`Unexpected request ${key}`)
+                    )
+                }
+                return Promise.resolve(respond(answer))
+            }
+        )
+    }
+
+    function sentCount(key: string): number {
+        return sent.filter((request) => request.key === key).length
+    }
+
+    /**
+     * Flag reads sent before the insights page showed. Everything that
+     * observes the shared flag query mounts with the page or after it, so
+     * only an entry decision the route's loader makes can send one.
+     */
+    function flagReadsBeforePage(): number {
+        return sent.filter(
+            ({ key, pageShown }) => key === FLAG_REQUEST && !pageShown
+        ).length
+    }
+
+    /**
+     * Settles once the router's first navigation, its loaders and lazy routes
+     * included, has completed; bounded by the case's own timeout rather than
+     * a polling window, as the lazy routes load their modules for real.
+     */
+    function initialLoad(target: AppRouter): Promise<void> {
+        return new Promise((resolve) => {
+            if (target.state.initialized) {
+                resolve()
+                return
+            }
+            const unsubscribe = target.subscribe((state) => {
+                if (state.initialized) {
+                    unsubscribe()
+                    resolve()
+                }
+            })
+        })
+    }
+
+    /**
+     * Renders the shipped public and protected routes under the root route
+     * of `router/index.tsx`, with its layout, error element and fallback, on
+     * a memory history at `path`, and waits until its first navigation has
+     * rendered. That module is not imported: it builds a browser router over
+     * the window's history as it loads.
+     */
+    async function renderShippedRoutes(path: string): Promise<AppRouter> {
+        const built = createMemoryRouter(
+            [
+                {
+                    path: "/",
+                    element: <ProviderLayout />,
+                    errorElement: <ErrorPage />,
+                    HydrateFallback: PageSpinner,
+                    children: [publicRoutes, protectedRoutes],
+                },
+            ],
+            { initialEntries: [path] }
+        )
+        shipped = built
+        render(<RouterProvider router={built} />)
+        await act(async () => {
+            await initialLoad(built)
+        })
+        return built
+    }
+
+    beforeEach(() => {
+        // The polls run on this clock. It also follows real time, which the
+        // lazy routes' module loads and `waitFor` need; a case lasts far less
+        // than one 15 s poll interval, so only `advance` reaches a poll.
+        vi.useFakeTimers({ shouldAdvanceTime: true })
+        sent = []
+        unexpected = []
+        shipped = undefined
+        // BizEvents reports the missing OneAgent; it is not under test here.
+        vi.spyOn(console, "log").mockImplementation(() => undefined)
+        stubShippedFetch()
+    })
+
+    afterEach(async () => {
+        // Unmount first, so no observer refetches what is cancelled below.
+        cleanup()
+        shipped?.dispose()
+        shipped = undefined
+        await queryClient.cancelQueries()
+        queryClient.clear()
+        vi.useRealTimers()
+        vi.restoreAllMocks()
+        sessionStorage.clear()
+    })
+
+    it("protectedRoutes_insightsEntryFlagOn_decidesOnceAndRendersLazyPage", async () => {
+        sessionStorage.setItem(SESSION_KEY, ACCOUNT_ID)
+
+        const entered = await renderShippedRoutes("/insights")
+
+        expect({
+            path: entered.state.location.pathname,
+            pageShown: document.getElementById("portfolio-insights") !== null,
+            flagReadsBeforePage: flagReadsBeforePage(),
+            unexpected,
+        }).toEqual({
+            path: "/insights",
+            pageShown: true,
+            flagReadsBeforePage: 1,
+            unexpected: [],
+        })
+    })
+
+    it("protectedLayout_signedInOnDeposit_watcherPollsNotifications", async () => {
+        sessionStorage.setItem(SESSION_KEY, ACCOUNT_ID)
+        const shown = await renderShippedRoutes("/deposit")
+        // The first poll, sent once the shared flag read answers `true`. Its
+        // answer re-arms the 15 s interval, so the advance below reaches
+        // exactly one more poll.
+        await waitFor(() =>
+            expect({
+                polls: sentCount(NOTIFICATIONS_REQUEST),
+                answered: queryClient.getQueryState(
+                    alertKeys.notifications(ACCOUNT_ID)
+                )?.status,
+            }).toEqual({ polls: 1, answered: "success" })
+        )
+
+        await advance(NOTIFICATION_POLL_MS)
+
+        expect({
+            path: shown.state.location.pathname,
+            depositForm: document.getElementById("amount") !== null,
+            polls: sentCount(NOTIFICATIONS_REQUEST),
+            unexpected,
+        }).toEqual({
+            path: "/deposit",
+            depositForm: true,
+            polls: 2,
+            unexpected: [],
+        })
+    })
+
+    it("publicRoutes_loginWithoutSession_sendsNoNotificationPoll", async () => {
+        // The feature reads on, so the flag is not what keeps a poll from
+        // being sent.
+        queryClient.setQueryData<boolean>(
+            featureFlagKeys.portfolioInsights,
+            true
+        )
+        const shown = await renderShippedRoutes("/login")
+
+        await advance(2 * NOTIFICATION_POLL_MS)
+
+        expect({
+            path: shown.state.location.pathname,
+            loginPage:
+                screen.queryByRole("heading", { name: "Sign in" }) !== null,
+            polls: sentCount(NOTIFICATIONS_REQUEST),
+            unexpected,
+        }).toEqual({
+            path: "/login",
+            loginPage: true,
+            polls: 0,
+            unexpected: [],
+        })
+    })
 })
