@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useNavigate } from "react-router"
 import { BizEvents } from "../../api/bizEvents"
-import { loggableError, withStackFramesOf } from "../../api/http"
+import { loggableError } from "../../api/http"
 import type { Instrument } from "../../api/instrument/types"
 import { AlertsPanel } from "../../components/insights/AlertsPanel"
 import {
@@ -18,6 +18,7 @@ import {
     isCurrentFeatureContext,
     isFeatureDisabledError,
 } from "../../utils/portfolioInsightsFeature"
+import { onLogout } from "../../utils/queryKeys"
 
 /**
  * Renders its content one commit after it mounts, so text placed in a live
@@ -36,125 +37,55 @@ function AfterMount({ children }: { children: ReactNode }) {
 }
 
 /**
- * `sessionStorage` key of the allocation row count the page last showed for
- * each account in this tab, as a JSON object keyed by account id. While the
- * figures load, the placeholder reserves that many one-line rows, as tall as
- * that many loaded rows, whose cells never wrap, so on a reload of the page
- * the alerts panel stays put when a table of that many rows arrives. The
- * record survives a reload and is discarded with the tab; logout leaves it in
- * place, because every entry names its account.
+ * The allocation row count the page last showed for each account in this
+ * session, by account id. While the figures load again, as after their cache
+ * entry was dropped or on a return to an account, the placeholder reserves
+ * that many one-line rows, as tall as that many loaded rows, whose cells
+ * never wrap, so the alerts panel stays put when a table of that many rows
+ * arrives. The record is held in memory only: a logout empties it, and a
+ * reload or closing the tab discards it.
  */
-export const ALLOCATION_ROWS_STORAGE_KEY = "portfolio-insights.allocation-rows"
+const allocationRowsShown = new Map<string, number>()
+
+// A logout ends the session the record belongs to.
+onLogout(() => {
+    allocationRowsShown.clear()
+})
 
 /**
- * Rows reserved for an account this tab has shown no figures for, when its
- * instruments fail to load before its figures arrive.
+ * Rows reserved for an account this session has shown no figures for, when
+ * its instruments fail to load before its figures arrive.
  */
 const DEFAULT_ALLOCATION_ROWS = 1
 
 /**
  * The most rows the placeholder reserves; a larger remembered count or
- * holdings estimate reserves this many, so a corrupted record or a very large
- * portfolio cannot build a large table.
+ * holdings estimate reserves this many, so a very large portfolio cannot
+ * build a large table.
  */
-export const MAX_ALLOCATION_ROWS = 100
-
-// The record only steadies the layout, so its storage errors are logged in
-// full and not rethrown (an exception to the propagate-errors convention): a
-// failure must never break the page, which then reserves rows as it does
-// when nothing is remembered.
+const MAX_ALLOCATION_ROWS = 100
 
 /**
- * The entries of a stored record; an absent or corrupt record holds none.
- * With `report` set, a record that is not JSON or not an object is logged.
- * Only the read for use sets it: the write replaces such a record, and
- * reporting it there would log the same record again.
- */
-function parseAllocationRows(
-    text: string | null,
-    report: boolean
-): Record<string, unknown> | undefined {
-    if (text === null) return undefined
-    let parsed: unknown
-    try {
-        parsed = JSON.parse(text)
-    } catch (error) {
-        if (!report) return undefined
-        // The parser's SyntaxError quotes the record, and so its account ids,
-        // in its message and stack header. A SyntaxError with a fixed message
-        // stands in for it and is logged whole with the parser error's stack
-        // frames, so the log still shows where parsing failed, as
-        // .claude/rules/typescript.md requires, without the record. A thrown
-        // value that is not an Error could hold the record too and is never
-        // logged; the stand-in then keeps the frames of this catch.
-        const parseFailure = new SyntaxError(
-            "The allocation rows record is not valid JSON"
-        )
-        console.error(
-            "[PortfolioInsights] ignoring an allocation rows record that is not valid JSON",
-            error instanceof Error
-                ? withStackFramesOf(parseFailure, error)
-                : parseFailure
-        )
-        return undefined
-    }
-    if (
-        typeof parsed !== "object" ||
-        parsed === null ||
-        Array.isArray(parsed)
-    ) {
-        if (report) {
-            console.error(
-                "[PortfolioInsights] ignoring an allocation rows record that is not an object"
-            )
-        }
-        return undefined
-    }
-    return parsed as Record<string, unknown>
-}
-
-/**
- * The allocation row count the page last showed for `accountId` in this tab,
- * at most `MAX_ALLOCATION_ROWS`. With no such count, an unreadable record, or
- * an entry that is not a whole number of at least 0, it is `undefined`: the
- * tab remembers nothing for the account. Never throws.
+ * The allocation row count the page last showed for `accountId` in this
+ * session, at most `MAX_ALLOCATION_ROWS`, or `undefined` when it has shown
+ * none for the account.
  */
 function rememberedAllocationRows(accountId: string): number | undefined {
-    let text: string | null
-    try {
-        text = sessionStorage.getItem(ALLOCATION_ROWS_STORAGE_KEY)
-    } catch (error) {
-        console.error(
-            "[PortfolioInsights] could not read the remembered allocation rows",
-            error
-        )
-        return undefined
-    }
-    const record = parseAllocationRows(text, true)
-    if (record === undefined || !Object.hasOwn(record, accountId)) {
-        return undefined
-    }
-    const rows = record[accountId]
-    if (typeof rows !== "number" || !Number.isInteger(rows) || rows < 0) {
-        console.error(
-            "[PortfolioInsights] ignoring a remembered allocation row count that is not a whole number of at least 0"
-        )
-        return undefined
-    }
-    return Math.min(rows, MAX_ALLOCATION_ROWS)
+    const rows = allocationRowsShown.get(accountId)
+    return rows === undefined ? undefined : Math.min(rows, MAX_ALLOCATION_ROWS)
 }
 
 /**
  * The rows the loading placeholder reserves for an account, at most
  * `MAX_ALLOCATION_ROWS`, or `undefined` while nothing gives an estimate yet.
- * `remembered`, the count the tab remembers for the account, comes first,
- * because it is the exact one last shown. Without it, `instruments`, the
- * account's instruments as the page's instruments query holds them, gives an
- * estimate: the figures list one allocation per holding, an instrument with
- * an `amount` above 0, though the instrument listing omits instruments
- * without price or product data. With no listing, `instrumentsFailed`, set
- * once that query has failed, gives `DEFAULT_ALLOCATION_ROWS`; a listing
- * still loading gives no estimate.
+ * `remembered`, the count this session remembers for the account, comes
+ * first, because it is the exact one last shown. Without it, `instruments`,
+ * the account's instruments as the page's instruments query holds them,
+ * gives an estimate: the figures list one allocation per holding, an
+ * instrument with an `amount` above 0, though the instrument listing omits
+ * instruments without price or product data. With no listing,
+ * `instrumentsFailed`, set once that query has failed, gives
+ * `DEFAULT_ALLOCATION_ROWS`; a listing still loading gives no estimate.
  */
 function placeholderAllocationRows(
     remembered: number | undefined,
@@ -178,25 +109,10 @@ type AllocationRowsReservation = { accountId: string; rows: number }
 
 /**
  * Records that the page showed `rows` allocation rows for `accountId`,
- * keeping the entries of other accounts; a corrupt record is replaced and
- * not logged here, as only its read for use reports it. Never throws.
+ * keeping the entries of other accounts.
  */
 function rememberAllocationRows(accountId: string, rows: number): void {
-    try {
-        const record = parseAllocationRows(
-            sessionStorage.getItem(ALLOCATION_ROWS_STORAGE_KEY),
-            false
-        )
-        sessionStorage.setItem(
-            ALLOCATION_ROWS_STORAGE_KEY,
-            JSON.stringify({ ...record, [accountId]: rows })
-        )
-    } catch (error) {
-        console.error(
-            "[PortfolioInsights] could not remember the allocation rows",
-            error
-        )
-    }
+    allocationRowsShown.set(accountId, rows)
 }
 
 /**
@@ -277,15 +193,7 @@ export function PortfolioInsights() {
         }
     }, [data, dataUpdatedAt, flag, userId])
 
-    // The remembered count, read once each time the figures start loading
-    // for an account, so an unusable record is logged once rather than on
-    // every render that waits for an estimate; the write once the figures
-    // show replaces such a record without logging it again.
     const awaitingFigures = flag && insights.isPending
-    const rememberedRows = useMemo(
-        () => (awaitingFigures ? rememberedAllocationRows(userId) : undefined),
-        [awaitingFigures, userId]
-    )
 
     // The footprint the summary reserves while its figures load, decided
     // once per loading period of an account, in the first render that has
@@ -304,7 +212,7 @@ export function PortfolioInsights() {
             : undefined
     if (reserved === undefined && awaitingFigures) {
         const rows = placeholderAllocationRows(
-            rememberedRows,
+            rememberedAllocationRows(userId),
             instruments,
             instrumentsFailed
         )
