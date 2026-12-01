@@ -77,11 +77,13 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Scheduler
 
         /// <summary>
         /// Runs one cycle immediately, then one more each time <paramref name="waitForNextTick"/>
-        /// yields <c>true</c>, and returns when it yields <c>false</c>. A cycle's scope opens
-        /// only while <paramref name="cancellationToken"/> is live: the token is read before the
-        /// first cycle and after each tick that yields <c>true</c>, and once it is cancelled the
-        /// loop returns normally without opening another scope, whether or not
-        /// <paramref name="waitForNextTick"/> honours the token.
+        /// yields <c>true</c>, and returns when it yields <c>false</c>. The token is read before
+        /// the first cycle and after each tick that yields <c>true</c>, so a cycle's scope opens
+        /// only while <paramref name="cancellationToken"/> is live. Once the token is cancelled,
+        /// the loop stops when its current or next <paramref name="waitForNextTick"/> call
+        /// returns or throws, or when the cycle in progress throws; a tick that yields
+        /// <c>true</c> then opens no scope. The loop awaits <paramref name="waitForNextTick"/>
+        /// directly, so it does not return before a call that ignores the token completes.
         /// </summary>
         /// <remarks>
         /// A cycle that throws while <paramref name="cancellationToken"/> is live, whatever the
@@ -133,9 +135,9 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Scheduler
         /// </summary>
         public Task StartingAsync(CancellationToken cancellationToken)
         {
-            // The host calls this before it starts any hosted service, so the startup lines are
-            // written while the host starts and never interleave with another service's console
-            // output.
+            // The host calls this before it calls StartAsync on any hosted service, so the
+            // interval's Warning, if any, and the startup line are recorded before any hosted
+            // service's StartAsync writes its startup records.
             _ = ResolveIntervalOnce();
             return Task.CompletedTask;
         }
@@ -152,7 +154,6 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Scheduler
             return Task.CompletedTask;
         }
 
-        /// <summary>Nothing runs here: StopAsync has already ended the cycles.</summary>
         public Task StoppedAsync(CancellationToken cancellationToken)
         {
             return Task.CompletedTask;

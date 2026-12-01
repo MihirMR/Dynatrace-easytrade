@@ -19,9 +19,11 @@ namespace EasyTrade.BrokerService.Test.UnitTests
     /// Host shutdown during one evaluation cycle. Each case cancels the cycle's token from inside
     /// the call it targets, so the point of cancellation is exact and nothing waits on time. A
     /// cancelled cycle ends <see cref="AlertEvaluationOutcome.Cancelled"/> with the Debug
-    /// cancelled line only: no summary line, no duration, no failure for the cancellation, and
-    /// every trigger committed before it still counted. The uncancelled flag-disabled cycle is
-    /// covered beside its cancelled counterpart.
+    /// cancelled line only: no summary line, no duration, and no failure logged or counted for
+    /// the cancellation. Triggers committed before the shutdown stay committed, and each is
+    /// counted only when its <c>triggered = true</c> reply returned, which can be after the
+    /// shutdown arrived. The uncancelled flag-disabled cycle is covered beside its cancelled
+    /// counterpart.
     /// </summary>
     public class AlertEvaluationCancellationTests
     {
@@ -49,6 +51,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             SummaryLines: 0,
             CancelledLines: 1,
             FlagSkippedLines: 0,
+            ErrorLines: 0,
+            CycleFailedLines: 0,
             DurationMeasurements: 0,
             TriggeredMetric: 0,
             FailedMetric: 0
@@ -74,6 +78,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         {
             WhenFetchReturns,
             WhileListRead,
+            WhileEmptyListRead,
         }
 
         [Theory]
@@ -181,7 +186,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             CycleFailure failure
         )
         {
-            // Arrange
+            // Arrange: the failure line is recorded before the shutdown lands in its log call,
+            // so it is the cycle's one Error line and its one cycle-failure line.
             using CycleHarness harness = new();
             harness.SeedArmed(AlertType.TARGET_PRICE, 10m);
             harness.Logger.CancelWhen = (level, message) =>
@@ -195,7 +201,12 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         FakeAlertRepositoryMethod.List,
                         new DbException("Db Adapter call error: unavailable")
                     );
-                    expected = CancelledWithoutWork with { ListCalls = 1 };
+                    expected = CancelledWithoutWork with
+                    {
+                        ListCalls = 1,
+                        ErrorLines = 1,
+                        CycleFailedLines = 1,
+                    };
                     break;
 
                 case CycleFailure.PricesThrow:
@@ -208,6 +219,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         AlertCount = 1,
                         ListCalls = 1,
                         PriceFetches = 1,
+                        ErrorLines = 1,
+                        CycleFailedLines = 1,
                     };
                     break;
 
@@ -219,6 +232,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         ListCalls = 1,
                         PriceFetches = 1,
                         PriceListReads = 1,
+                        ErrorLines = 1,
+                        CycleFailedLines = 1,
                     };
                     break;
 
@@ -234,19 +249,29 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         [Theory]
-        [InlineData(SummaryPath.EmptyArmedSet)]
-        [InlineData(SummaryPath.ListFails)]
-        [InlineData(SummaryPath.PricesFail)]
-        [InlineData(SummaryPath.AllAlertsEvaluated)]
+        [InlineData(SummaryPath.EmptyArmedSet, true)]
+        [InlineData(SummaryPath.EmptyArmedSet, false)]
+        [InlineData(SummaryPath.ListFails, true)]
+        [InlineData(SummaryPath.ListFails, false)]
+        [InlineData(SummaryPath.PricesFail, true)]
+        [InlineData(SummaryPath.PricesFail, false)]
+        [InlineData(SummaryPath.AllAlertsEvaluated, true)]
+        [InlineData(SummaryPath.AllAlertsEvaluated, false)]
         public async Task RunCycle_CancelledWhileSummaryEnablementChecked_ShouldReturnCancelled(
-            SummaryPath path
+            SummaryPath path,
+            bool informationEnabled
         )
         {
             // Arrange: on these paths the summary makes the only Information enablement check,
-            // so cancelling inside it lands after every earlier token check passed, standing in
-            // for a shutdown during that check or the log-gate wait before it.
+            // whether the level is on or off, so cancelling inside it lands after every earlier
+            // token check passed, standing in for a shutdown during that check or the log-gate
+            // wait before it.
             using CycleHarness harness = new();
             harness.Logger.CancelWhenChecked = level => level == LogLevel.Information;
+            if (!informationEnabled)
+            {
+                harness.Logger.DisabledWhen = level => level == LogLevel.Information;
+            }
             CycleEffects expected;
             switch (path)
             {
@@ -254,13 +279,19 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     expected = CancelledWithoutWork with { ListCalls = 1 };
                     break;
 
+                // The failure paths log their cycle-failure line before the shutdown arrives.
                 case SummaryPath.ListFails:
                     harness.SeedArmed(AlertType.TARGET_PRICE, 10m);
                     harness.Alerts.ThrowOnNext(
                         FakeAlertRepositoryMethod.List,
                         new DbException("Db Adapter call error: unavailable")
                     );
-                    expected = CancelledWithoutWork with { ListCalls = 1 };
+                    expected = CancelledWithoutWork with
+                    {
+                        ListCalls = 1,
+                        ErrorLines = 1,
+                        CycleFailedLines = 1,
+                    };
                     break;
 
                 case SummaryPath.PricesFail:
@@ -274,6 +305,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         AlertCount = 1,
                         ListCalls = 1,
                         PriceFetches = 1,
+                        ErrorLines = 1,
+                        CycleFailedLines = 1,
                     };
                     break;
 
@@ -303,25 +336,37 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [Theory]
         [InlineData(PriceCancellation.WhenFetchReturns, 0)]
         [InlineData(PriceCancellation.WhileListRead, 1)]
+        [InlineData(PriceCancellation.WhileEmptyListRead, 1)]
         public async Task RunCycle_CancelledDuringPriceFetch_ShouldReturnCancelledBeforeAnyAlert(
             PriceCancellation point,
             int expectedListReads
         )
         {
-            // Arrange
+            // Arrange: no row logs an Error line or a cycle-failure line at any level, so a
+            // shutdown here is never reported as a prices_failed or prices_empty cycle failure.
             using CycleHarness harness = new();
             harness.SeedArmed(AlertType.TARGET_PRICE, 10m);
-            if (point == PriceCancellation.WhenFetchReturns)
+            switch (point)
             {
-                harness.FetchPrices = () =>
-                {
-                    harness.Shutdown.Cancel();
-                    return Task.FromResult<IEnumerable<Price>>(harness.PriceList);
-                };
-            }
-            else
-            {
-                harness.PriceList = new TrackedPrices(harness.Candles, harness.Shutdown.Cancel);
+                case PriceCancellation.WhenFetchReturns:
+                    harness.FetchPrices = () =>
+                    {
+                        harness.Shutdown.Cancel();
+                        return Task.FromResult<IEnumerable<Price>>(harness.PriceList);
+                    };
+                    break;
+
+                case PriceCancellation.WhileListRead:
+                    harness.PriceList = new TrackedPrices(harness.Candles, harness.Shutdown.Cancel);
+                    break;
+
+                // Read uncancelled, an empty list is a prices_empty cycle failure.
+                case PriceCancellation.WhileEmptyListRead:
+                    harness.PriceList = new TrackedPrices([], harness.Shutdown.Cancel);
+                    break;
+
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(point), point, null);
             }
 
             // Act
@@ -344,7 +389,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         public async Task RunCycle_CancelledDuringPositionsFailure_ShouldStopBeforeNextAlert()
         {
             // Arrange: one account whose positions read fails, so each of its three alerts
-            // would be one failure; shutdown arrives while the first failure is logged.
+            // would be one failure; shutdown arrives while the first failure is logged, which
+            // leaves that per-alert line the only Error line and logs no cycle-failure line.
             using CycleHarness harness = new();
             for (int index = 0; index < 3; index++)
             {
@@ -371,6 +417,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     PriceFetches = 1,
                     PriceListReads = 1,
                     PositionReads = 1,
+                    ErrorLines = 1,
                     FailedMetric = 1,
                 },
                 effects
@@ -535,6 +582,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             int SummaryLines,
             int CancelledLines,
             int FlagSkippedLines,
+            int ErrorLines,
+            int CycleFailedLines,
             int DurationMeasurements,
             double TriggeredMetric,
             double FailedMetric
@@ -567,7 +616,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         /// <summary>
         /// Records every call into the shared sink, then cancels the cycle when
         /// <see cref="CancelWhen"/> matches it, so a shutdown lands inside that exact log call.
-        /// <see cref="CancelWhenChecked"/> does the same for an enablement check.
+        /// <see cref="CancelWhenChecked"/> does the same for an enablement check, and
+        /// <see cref="DisabledWhen"/> turns levels off for the enablement check.
         /// </summary>
         private sealed class CancellingLogger(
             ILogger<AlertEvaluationService> inner,
@@ -582,6 +632,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             /// </summary>
             public Func<LogLevel, bool>? CancelWhenChecked { get; set; }
 
+            /// <summary>
+            /// Makes <see cref="IsEnabled"/> report every level it matches as disabled, whatever
+            /// the inner logger answered. <see cref="Log{TState}"/> still records every call, so
+            /// a line written without its enablement check stays visible.
+            /// </summary>
+            public Func<LogLevel, bool>? DisabledWhen { get; set; }
+
             public IDisposable? BeginScope<TState>(TState state)
                 where TState : notnull
             {
@@ -590,7 +647,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
 
             public bool IsEnabled(LogLevel logLevel)
             {
-                bool enabled = inner.IsEnabled(logLevel);
+                Func<LogLevel, bool>? disabledWhen = DisabledWhen;
+                bool enabled =
+                    inner.IsEnabled(logLevel) && (disabledWhen is null || !disabledWhen(logLevel));
                 Func<LogLevel, bool>? cancelWhenChecked = CancelWhenChecked;
                 if (cancelWhenChecked is not null && cancelWhenChecked(logLevel))
                 {
@@ -945,6 +1004,8 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                                 StringComparison.Ordinal
                             )
                         ),
+                    Sink.ByLevel(LogLevel.Error).Count,
+                    Sink.WithMessageStartingWith(CycleFailedPrefix).Count,
                     _metrics.Count(PortfolioInsightsMetrics.EvaluationDurationName),
                     _metrics.Sum(PortfolioInsightsMetrics.TriggeredName),
                     _metrics.Sum(PortfolioInsightsMetrics.EvaluationFailedName)

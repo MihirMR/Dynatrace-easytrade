@@ -325,18 +325,11 @@ namespace EasyTrade.BrokerService.Test.Fakes
             return NoopScope.Instance;
         }
 
-        // This logger declines no level except None. The LoggerFactory applies the host's filter
-        // rules before it consults this method: LoggerFilterOptions, with its minimum level
-        // (Information by default) and its category and provider rules from AddFilter or the
-        // Logging configuration section. Those rules, not this method alone, decide whether a
-        // category's line is recorded, a Debug line for example, and whether the
-        // Microsoft.AspNetCore.Hosting.Diagnostics logger counts as enabled. ASP.NET Core hosting
-        // checks that logger at Critical; while it is enabled, hosting starts the request
-        // Activity, parented to any inbound traceparent, whatever any ActivitySource listener's
-        // sampling decides. A DiagnosticListener subscriber enabled for the HttpRequestIn event
-        // does the same; an ActivitySource listener alone only samples the Activity, so a
-        // declined sample leaves none. A host that relies on this logger for the request Activity
-        // must register this provider without filtering that category out.
+        // This fake declines no level except None, but the LoggerFactory applies the host's
+        // filter rules before consulting it, so they, not this method, decide which categories and
+        // levels are recorded. ASP.NET Core hosting starts the request Activity while its
+        // Microsoft.AspNetCore.Hosting.Diagnostics logger is enabled (it checks at Critical), so a
+        // host relying on this provider for that Activity must not filter that category out.
         public bool IsEnabled(LogLevel logLevel)
         {
             return logLevel != LogLevel.None;

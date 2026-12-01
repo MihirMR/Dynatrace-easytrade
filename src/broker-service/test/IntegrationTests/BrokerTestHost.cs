@@ -174,8 +174,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         // than the 5 s a startup test allows StopAsync, so that test still detects a slow stop.
         private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(10);
 
-        // Every broker request answers within the gate's 2 s flag deadline plus processing; a
-        // hung request fails the test instead of waiting for HttpClient's 100 s default.
+        // The test client's watchdog, not a bound the broker keeps: a hung broker request fails
+        // its test after 30 s instead of waiting for HttpClient's 100 s default.
         private static readonly TimeSpan ClientTimeout = TimeSpan.FromSeconds(30);
 
         // The most a start or cycle gets, once its deadline cancelled its token, to end before
@@ -387,13 +387,14 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         /// call fails without it; both run on <see cref="BrokerTestHostOptions.DeadlineClock"/>.
         /// The scope is disposed only once the cycle has ended, so a cycle that outlives the call
         /// never meets a disposed scope; <see cref="DisposeAsync"/> waits for it, bounded. A
-        /// cancellation of <paramref name="cancellationToken"/> ends the cycle as the evaluator
-        /// reports it, as before.
+        /// cancellation of <paramref name="cancellationToken"/> reaches the evaluator through the
+        /// linked token and is not classified as the deadline: a cycle that ends with the caller's
+        /// token cancelled returns the evaluator's result or rethrows its exception.
         /// </remarks>
         /// <exception cref="TimeoutException">
         /// The cycle had not ended by the bound, or ended, whatever its outcome, only after the
-        /// deadline cancelled its token; a failure it ended with is the inner exception. The
-        /// message lists the recorded entries.
+        /// deadline, not the caller, cancelled its token; a failure it ended with is the inner
+        /// exception. The message lists the recorded entries.
         /// </exception>
         public async Task<AlertEvaluationResult> RunCycleAsync(
             CancellationToken cancellationToken = default
@@ -544,33 +545,23 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         /// <summary>
-        /// Disposes the client, stops the host unless it already stopped, disposes it, waits,
-        /// bounded, for the scopes of cycles <see cref="RunCycleAsync"/> gave up on, and, for a
-        /// production-registration host, makes the process-wide OpenFeature default provider of
-        /// its start the default again. A stop failure that an earlier <see cref="StopAsync"/>
-        /// call already reported is not raised again; calling it twice does nothing.
+        /// Disposes the client, stops the host unless it already stopped, disposes it and waits,
+        /// bounded, for the scopes of cycles <see cref="RunCycleAsync"/> gave up on. For a
+        /// production-registration host it then restores the process-wide OpenFeature default
+        /// provider of its start. A second call does nothing.
         /// </summary>
         /// <remarks>
-        /// Stopping and disposing the app get <see cref="TeardownTimeout"/> together, on the
-        /// system clock; a host that has not ended both by then raises a
-        /// <see cref="TimeoutException"/> with the other failures and goes on releasing in the
-        /// background. The release a failed start makes runs the same steps on
-        /// <see cref="BrokerTestHostOptions.DeadlineClock"/>, with the start's own bound in place
-        /// of <see cref="TeardownTimeout"/> when that is shorter; a stop and disposal that would
-        /// end on their own, only later than that bound, are reported as that same
-        /// <see cref="TimeoutException"/> and go on in the background too.
-        /// Production startup sets <c>Api.Instance</c>'s default provider to the
-        /// host's own through the shipped init action; without the restore every later reader
-        /// would inherit that provider over the disposed host. Providers bound to other domains,
-        /// hooks and the evaluation context are never touched. Every step catches its own
-        /// failure, so the restore, which comes last, runs whatever the steps before it reported,
-        /// also when a start fails or the teardown outlives its bound; a restore failure is
-        /// raised with theirs. Production hosts whose lives overlap must be disposed in the
-        /// reverse order of their starts, as nested <c>await using</c> declarations dispose them,
-        /// so each restores the provider the one started before it installed. The private domain
-        /// a host kept its prior provider under stays bound to an empty
-        /// <c>InMemoryProvider</c>, because OpenFeature offers no public way to remove a domain,
-        /// and no client reads it.
+        /// Each step runs whatever the steps before it reported. Their failures are raised
+        /// together at the end, one as itself and several as an
+        /// <see cref="AggregateException"/>; a stop failure that an earlier
+        /// <see cref="StopAsync"/> call already reported is not raised again. Stopping and
+        /// disposing the host get <see cref="TeardownTimeout"/> together, on the system clock;
+        /// past it, a <see cref="TimeoutException"/> joins the failures and the release goes on
+        /// in the background. The restore comes last and is attempted regardless of those
+        /// failures and of releases still running in the background. Production hosts whose
+        /// lives overlap must be disposed in the reverse order of their starts, as nested
+        /// <c>await using</c> declarations dispose them, so each restores the provider that the
+        /// host started before it installed.
         /// </remarks>
         public ValueTask DisposeAsync()
         {
@@ -617,9 +608,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 failures.AddRange(await teardown);
             }
 
-            // A cycle RunCycleAsync gave up on, which it reported, releases its scope once it
-            // ends; with the host gone, whatever it waited on through the host has ended too. One
-            // still running after the bound was reported already, so only a failed release is.
+            // A cycle RunCycleAsync gave up on has its scope disposed only once it ends; stopping
+            // and disposing the host does not mean that the cycle, or a dependency it waits on, has
+            // ended. The wait for those releases has its own bound, ShutdownTimeout on clock. A
+            // release still unfinished after it belongs to a cycle whose TimeoutException
+            // RunCycleAsync already raised, so only a failed release joins the failures.
             Task[] abandonedReleases = [.. _abandonedCycleReleases];
             if (abandonedReleases.Length > 0)
             {
@@ -638,9 +631,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
                 }
             }
 
-            // Last, so the default provider stays the host's until nothing of the host reads it,
-            // and after a timed-out teardown too, so no later reader inherits the provider of a
-            // host still releasing in the background.
+            // Last, so a host that stops and is disposed within its bound keeps its own provider as
+            // the default until it has. It is attempted after the bounded waits whatever failures
+            // they recorded, also while a timed-out teardown or an abandoned cycle may still be
+            // releasing in the background. Only a restore that succeeds keeps later readers from
+            // inheriting the host's provider; a failed restore is raised with the other failures.
             await RestorePriorProviderAsync(failures);
 
             if (failures.Count == 1)
@@ -1025,11 +1020,13 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         }
 
         // Makes the default provider of the start the default again, unless it still is, then
-        // releases the private domain. The domain is rebound to a new empty provider, because
-        // OpenFeature shuts down the provider a rebinding replaces once nothing else holds it, so
-        // none is reused; with the prior provider the default again, the rebinding leaves it held
-        // only as the default, and whoever replaces it next has OpenFeature shut it down as
-        // usual. A failed restore keeps the domain, so the prior provider stays usable.
+        // releases the private domain. OpenFeature offers no public way to remove a domain, so
+        // it is rebound to an empty InMemoryProvider that no client reads, a new one each time,
+        // because OpenFeature shuts down the provider a rebinding replaces once nothing else
+        // holds it. With the prior provider the default again, the rebinding leaves it held only
+        // as the default, and whoever replaces it next has OpenFeature shut it down as usual. A
+        // failed restore keeps the domain, so the prior provider stays usable. Providers bound
+        // to other domains, hooks and the evaluation context are never touched.
         private async Task RestorePriorProviderAsync(List<Exception> failures)
         {
             string? domain = _priorProviderDomain;

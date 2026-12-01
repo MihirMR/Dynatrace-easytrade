@@ -51,6 +51,10 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData("0", 60, true, "0")]
         [InlineData("-5", 60, true, "-5")]
         [InlineData("4294968", 60, true, "4294968")]
+        [InlineData("1e2", 60, true, "1e2")]
+        [InlineData("1,000", 60, true, "1,000")]
+        [InlineData("15.0", 60, true, "15.0")]
+        [InlineData("(5)", 60, true, "(5)")]
         [InlineData("1", 1, false, null)]
         [InlineData("15", 15, false, null)]
         [InlineData("4294967", 4294967, false, null)]
@@ -232,6 +236,52 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.DoesNotContain(logger.Calls, call => call.Level == LogLevel.Information);
         }
 
+        [Fact]
+        public async Task ExecuteAsync_HostStopDuringCycle_ShouldCancelCycleToken()
+        {
+            // Arrange
+            ServiceCollection services = new();
+            services.AddSingleton<CycleTokenProbe>();
+            services.AddScoped<IAlertEvaluationService, TokenWaitingEvaluationService>();
+            await using ServiceProvider provider = services.BuildServiceProvider(
+                new ServiceProviderOptions { ValidateOnBuild = true, ValidateScopes = true }
+            );
+            CycleTokenProbe probe = provider.GetRequiredService<CycleTokenProbe>();
+            IConfiguration configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(
+                    new Dictionary<string, string?>
+                    {
+                        [Constants.AlertEvaluationIntervalSeconds] = "15",
+                    }
+                )
+                .Build();
+            RecordingLogger<AlertEvaluationSchedulerService> logger = new();
+            using AlertEvaluationSchedulerService scheduler = new(
+                provider.GetRequiredService<IServiceScopeFactory>(),
+                configuration,
+                logger
+            );
+            using CancellationTokenSource stopBound = new(WaitBound);
+
+            // Act
+            await scheduler.StartAsync(CancellationToken.None);
+            // The stop begins only once the startup cycle is waiting on the token it was given.
+            CancellationToken cycleToken = await probe.Started.WaitAsync(WaitBound);
+            // Read before the stop, so a token cancelled before it is told apart from the
+            // token the stop cancels.
+            bool liveBeforeStop = !cycleToken.IsCancellationRequested;
+            await scheduler.StopAsync(stopBound.Token);
+            bool endedByCycleToken = await probe.EndedByCycleToken.WaitAsync(WaitBound);
+
+            // Assert
+            Assert.True(
+                liveBeforeStop && endedByCycleToken,
+                "The host stop must cancel the token the running cycle was given, live until "
+                    + $"then (live before the stop: {liveBeforeStop}; cycle's wait ended by "
+                    + $"that token: {endedByCycleToken})."
+            );
+        }
+
         [Theory]
         [InlineData("15", 15, false)]
         [InlineData("abc", 60, true)]
@@ -352,6 +402,89 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         TimeSpan.Zero
                     )
                 );
+            }
+        }
+
+        /// <summary>
+        /// Singleton that hands over the token a <see cref="TokenWaitingEvaluationService"/>
+        /// cycle was given once that cycle has registered on it, and reports how its wait ended.
+        /// Only the first cycle is recorded.
+        /// </summary>
+        private sealed class CycleTokenProbe
+        {
+            private readonly TaskCompletionSource<CancellationToken> _started = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+
+            private readonly TaskCompletionSource<bool> _endedByCycleToken = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+
+            /// <summary>
+            /// Completes with the cycle's token once the cycle has registered on it, so the
+            /// token's state can be read while the cycle waits.
+            /// </summary>
+            public Task<CancellationToken> Started => _started.Task;
+
+            /// <summary>
+            /// Completes as the cycle's wait ends: true when the cycle's own token ended it,
+            /// as a token already cancelled when the cycle starts does at once, and false when
+            /// <see cref="WaitBound"/> elapsed first.
+            /// </summary>
+            public Task<bool> EndedByCycleToken => _endedByCycleToken.Task;
+
+            public void RecordStarted(CancellationToken cycleToken)
+            {
+                _started.TrySetResult(cycleToken);
+            }
+
+            public void RecordEnded(bool byCycleToken)
+            {
+                _endedByCycleToken.TrySetResult(byCycleToken);
+            }
+        }
+
+        /// <summary>
+        /// Scoped service whose cycle waits only on the token the scheduler gives it, and hands
+        /// that token to the probe once it has registered on it. Its cancellation ends the cycle
+        /// as Cancelled, as AlertEvaluationService ends a cycle whose token is cancelled. A token
+        /// already cancelled when the cycle starts runs the registration at once, so the cycle
+        /// ends without waiting. A token that is never cancelled ends the wait with
+        /// <see cref="TimeoutException"/> after <see cref="WaitBound"/>, so the test fails
+        /// instead of hanging.
+        /// </summary>
+        private sealed class TokenWaitingEvaluationService(CycleTokenProbe probe)
+            : IAlertEvaluationService
+        {
+            public async Task<AlertEvaluationResult> RunCycleAsync(
+                CancellationToken cancellationToken
+            )
+            {
+                TaskCompletionSource<AlertEvaluationResult> cancelled = new(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                );
+                await using CancellationTokenRegistration registration = cancellationToken.Register(
+                    () =>
+                        cancelled.TrySetResult(
+                            new AlertEvaluationResult(
+                                AlertEvaluationOutcome.Cancelled,
+                                0,
+                                0,
+                                0,
+                                0,
+                                TimeSpan.Zero
+                            )
+                        )
+                );
+                probe.RecordStarted(cancellationToken);
+                try
+                {
+                    return await cancelled.Task.WaitAsync(WaitBound);
+                }
+                finally
+                {
+                    probe.RecordEnded(cancelled.Task.IsCompletedSuccessfully);
+                }
             }
         }
 

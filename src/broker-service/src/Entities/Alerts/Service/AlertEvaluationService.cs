@@ -11,20 +11,8 @@ using EasyTrade.BrokerService.Helpers.Metrics;
 namespace EasyTrade.BrokerService.Entities.Alerts.Service
 {
     /// <summary>
-    /// Runs one alert evaluation cycle over the armed alerts of every account. One flag read
-    /// starts the cycle; when the flag is off or unreadable nothing is listed or priced and no
-    /// metric is recorded (<see cref="AlertEvaluationOutcome.FlagDisabled"/>). Otherwise the
-    /// armed alerts are listed once: a failed listing ends the cycle
-    /// <see cref="AlertEvaluationOutcome.Failed"/> and an empty armed set ends it
-    /// <see cref="AlertEvaluationOutcome.Completed"/>, both without pricing. Otherwise the latest
-    /// prices are fetched once, and a failed or empty fetch ends the cycle
-    /// <see cref="AlertEvaluationOutcome.Failed"/> with no alert evaluated. Otherwise every armed
-    /// alert is evaluated. Only a crossing whose rounded observed value lies in the trigger-value
-    /// domain reaches one conditional trigger write, which alone decides whether the alert
-    /// notifies; any other crossing is a per-alert failure (<c>trigger_value_out_of_range</c>)
-    /// and is never written. A trigger is counted only when that write is observed to return
-    /// <c>triggered = true</c>; a trigger db-adapter committed stays committed through
-    /// cancellation, and one whose reply was not observed stays committed and uncounted.
+    /// Runs alert evaluation cycles over the armed alerts of every account, under the cycle
+    /// contract that <see cref="IAlertEvaluationService"/> documents.
     /// </summary>
     public class AlertEvaluationService(
         IAlertRepository alertRepository,
@@ -280,8 +268,8 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
                 return;
             }
 
-            // The positions read takes no token, so it never starts once the cycle is cancelled,
-            // and the token is checked again when it returns.
+            // The positions read takes no token and cannot be interrupted, so the token is checked
+            // immediately before it starts and again as soon as it returns.
             cancellationToken.ThrowIfCancellationRequested();
             IReadOnlyList<HoldingPosition> positions;
             try
@@ -422,7 +410,7 @@ namespace EasyTrade.BrokerService.Entities.Alerts.Service
             try
             {
                 // Log calls with value-type arguments are guarded by IsEnabled so the arguments
-                // are boxed only when the level is on (CA1873); the rendered text is unchanged.
+                // are boxed only when the level is on (CA1873).
                 if (logger.IsEnabled(LogLevel.Information))
                 {
                     lock (LogGate)

@@ -91,7 +91,8 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             + InstrumentIdText
             + "\",\"direction\":\"ABOVE\",\"threshold\":100.5}";
 
-        // The same create as a P/L alert, whose holding check also reads the account's positions.
+        // The same create as a P/L alert. Its holding check adds a db-adapter GetOwnedInstruments
+        // read: the account's owned-instrument rows need the instrument at a positive quantity.
         private const string CreateProfitLossBody =
             "{\"accountId\":\""
             + AccountIdText

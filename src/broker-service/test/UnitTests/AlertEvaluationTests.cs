@@ -86,8 +86,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         private const decimal OverflowEntryPrice = 0.00000001m;
         private const decimal OverflowClose = 1_000_000_000_000_000_000_000m;
 
-        // The plan fixes the evaluator's per-cycle bound on concurrent work at eight. It is
-        // stated here rather than read from the evaluator, so a changed bound fails the test.
+        // A value no AlertType member has, as a repository that passed an unsupported type
+        // through would hand it to the evaluator. Its metric tag renders as the number.
+        private const AlertType UndefinedAlertType = (AlertType)99;
+
+        // The expected per-cycle bound on concurrent work, stated as a literal independent of
+        // AlertEvaluationService.MaxAccountConcurrency, so an unintended change to the
+        // evaluator's bound fails the test instead of moving the expectation with it.
         private const int AccountBound = 8;
 
         // Twice the bound plus one, so every release refills the loop to the bound again until
@@ -130,6 +135,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             PositionsThrow,
             PositionsOverflow,
             TriggerValueOutOfRange,
+            UndefinedType,
         }
 
         public enum CycleFailureScenario
@@ -533,9 +539,13 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         [Theory]
-        [InlineData(ReasonNoHolding)]
-        [InlineData(ReasonNoPrice)]
-        public async Task RunCycle_SkipReason_ShouldSkipWithoutFailure(string reason)
+        [InlineData(ReasonNoHolding, AlertType.PROFIT_LOSS)]
+        [InlineData(ReasonNoPrice, AlertType.TARGET_PRICE)]
+        [InlineData(ReasonNoPrice, AlertType.PROFIT_LOSS)]
+        public async Task RunCycle_SkipReason_ShouldSkipWithoutFailure(
+            string reason,
+            AlertType type
+        )
         {
             // Arrange
             using CycleHarness harness = new();
@@ -553,10 +563,23 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     PnlThreshold
                 );
             }
-            else
+            else if (type == AlertType.TARGET_PRICE)
             {
                 // The price list is not empty, but only A has a candle.
                 alert = harness.SeedTargetPriceAlert(harness.InstrumentB);
+            }
+            else
+            {
+                // B is held, but only A has a candle. Unpriced, B's 10 units are worth 0 against
+                // their cost basis of 1000, a P/L of -100 %, which crosses BELOW 5: an evaluator
+                // that valued the missing price would trigger instead of skipping.
+                harness.HoldTenBoughtAtHundred(harness.InstrumentB);
+                alert = harness.SeedAlert(
+                    AlertType.PROFIT_LOSS,
+                    AlertDirection.BELOW,
+                    harness.InstrumentB,
+                    PnlThreshold
+                );
             }
             AlertEvaluationService evaluator = harness.BuildEvaluator();
 
@@ -574,6 +597,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     Skipped: 1,
                     Failed: 0,
                     Triggered: 0,
+                    TriggerWrites: 0,
                     FailedMeasurements: 0,
                     Warnings: 1,
                     WarningAlertId: alert.Id,
@@ -584,6 +608,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     result.Skipped,
                     result.Failed,
                     result.Triggered,
+                    harness.Alerts.TriggerCalls.Count,
                     harness.Measurements.Count(EvaluationFailedName),
                     warnings.Length,
                     warnings.FirstOrDefault()?.GetField("alertId"),
@@ -597,6 +622,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData(AlertFailureScenario.PositionsThrow)]
         [InlineData(AlertFailureScenario.PositionsOverflow)]
         [InlineData(AlertFailureScenario.TriggerValueOutOfRange)]
+        [InlineData(AlertFailureScenario.UndefinedType)]
         public async Task RunCycle_AlertFailure_ShouldCountAndContinue(
             AlertFailureScenario scenario
         )
@@ -609,7 +635,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // alert on A and on B and fail its positions load, PositionsThrow with a DbException
             // and PositionsOverflow through the real positions path, whose P/L arithmetic
             // overflows decimal; TriggerValueOutOfRange's TARGET_PRICE alert on B crosses at a
-            // close whose trigger value is out of range.
+            // close whose trigger value is out of range; UndefinedType's alert on B has a type no
+            // member names and sits ABOVE the threshold at B's crossing close, so it would
+            // trigger if it were priced as a TARGET_PRICE alert instead of failing.
             using CycleHarness harness = new();
             harness.AddCandle(harness.InstrumentA, CrossingClose);
             List<Alert> written = [harness.SeedTargetPriceAlert(harness.InstrumentA)];
@@ -658,6 +686,17 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                         )
                     );
                     break;
+                case AlertFailureScenario.UndefinedType:
+                    harness.AddCandle(harness.InstrumentB, CrossingClose);
+                    failing.Add(
+                        harness.SeedAlert(
+                            UndefinedAlertType,
+                            AlertDirection.ABOVE,
+                            harness.InstrumentB,
+                            PriceThreshold
+                        )
+                    );
+                    break;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null);
             }
@@ -674,9 +713,11 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // recorded without a decision, as the injected exception failed it before deciding.
             string targetPriceTag = MetricCapture.StringTag(AlertTypeTag, "TARGET_PRICE");
             string profitLossTag = MetricCapture.StringTag(AlertTypeTag, "PROFIT_LOSS");
+            string undefinedTypeTag = MetricCapture.StringTag(AlertTypeTag, "99");
             string counterKind = typeof(LongCounter).ToString();
             string? dbException = typeof(DbException).FullName;
             string? overflow = typeof(OverflowException).FullName;
+            string? argumentOutOfRange = typeof(ArgumentOutOfRangeException).FullName;
             string writtenAlerts = Join(written.Select(alert => alert.Id.ToString()));
             IReadOnlyList<AlertTriggerCall> writes = harness.Alerts.TriggerCalls;
             Alert[] threw =
@@ -737,6 +778,19 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                     FailedMetricUnits: AlertUnit,
                     FailedMetricMeters: MeterName,
                     FailureLines: DescribeFailures(failing, ReasonOutOfRange, exceptionType: null),
+                    WrittenAlerts: writtenAlerts
+                ),
+                AlertFailureScenario.UndefinedType => new FailureEffects(
+                    AlertEvaluationOutcome.Completed,
+                    Triggered: 1,
+                    Failed: 1,
+                    FailedMetricSum: 1,
+                    FailedMetricValues: "1",
+                    FailedMetricTags: undefinedTypeTag,
+                    FailedMetricKinds: counterKind,
+                    FailedMetricUnits: AlertUnit,
+                    FailedMetricMeters: MeterName,
+                    FailureLines: DescribeFailures(failing, ReasonException, argumentOutOfRange),
                     WrittenAlerts: writtenAlerts
                 ),
                 _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null),
@@ -1058,7 +1112,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // Act
             AlertEvaluationResult result = await harness.RunAsync(evaluator, shutdown.Token);
 
-            // Assert: every committed trigger is counted, in the result and the metric.
+            // Assert: the result and the triggered metric count exactly the writes that reported
+            // true to the evaluator. No reply is cut off in this scenario, so those are the
+            // writes the store recorded as true.
             int committed = harness.Alerts.TriggerCalls.Count(write => write.Result == true);
             Assert.Equal(
                 new CancellationEffects(
@@ -1472,6 +1528,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             int Skipped,
             int Failed,
             int Triggered,
+            int TriggerWrites,
             int FailedMeasurements,
             int Warnings,
             object? WarningAlertId,

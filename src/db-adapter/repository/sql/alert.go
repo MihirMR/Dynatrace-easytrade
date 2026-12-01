@@ -19,9 +19,10 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Enabled, ArmingRevision and Acknowledged carry no gorm default tags, so GORM writes the fields as
-// they are and the adapter sends its initial values (true, 1, false) explicitly in the INSERT.
-// CreatedAt is stamped by the adapter clock, never by GORM.
+// Alert is one row of the Alerts table: an alert on an account's instrument, its current arming and
+// that arming's notification. Enabled, ArmingRevision and Acknowledged carry no gorm default tags,
+// so GORM writes the fields as they are and the adapter sends its initial values (true, 1, false)
+// explicitly in the INSERT. CreatedAt is stamped by the adapter clock, never by GORM.
 type Alert struct {
 	Id             *uuid.UUID `gorm:"primaryKey;default:(-)"`
 	AccountId      *uuid.UUID
@@ -88,8 +89,9 @@ var _ repository.AlertRepository = (*AlertRepository)(nil)
 
 type AlertRepository struct{ db *gorm.DB }
 
-// Alert statements log through alertLogger, a session on the shared connection, so only their own
-// error lines change; the shared gorm.Config and the other repositories' logging stay as they are
+// NewAlertRepository returns an AlertRepository on a session of the shared connection. Its
+// statements log through alertLogger, so only the alert statements' own error lines change; the
+// shared gorm.Config and the other repositories' logging stay as they are
 func NewAlertRepository(db *gorm.DB) repository.AlertRepository {
 	return &AlertRepository{db: db.Session(&gorm.Session{NewDB: true, Logger: alertLogger{Interface: db.Logger}})}
 }

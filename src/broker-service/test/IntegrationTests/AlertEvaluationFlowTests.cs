@@ -162,7 +162,10 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Task<AlertEvaluationResult>? cycleB = null;
             try
             {
-                // Act: B starts only once A holds listing 1, so A is the cycle that wins.
+                // Act: starting B only once A has entered its listing makes A listing 1 and B
+                // listing 2, the ordinals the hook keys on. The releaseB gate then holds B until
+                // A's cycle has completed and the test has re-armed the alert, so A's revision-1
+                // trigger wins and B's revision-1 write lands only after the re-arm.
                 cycleA = Task.Run(() => evaluatorA.RunCycleAsync(CancellationToken.None));
                 await firstListEntered.Task.WaitAsync(WaitBound);
                 cycleB = Task.Run(() => evaluatorB.RunCycleAsync(CancellationToken.None));

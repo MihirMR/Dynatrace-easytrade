@@ -18,6 +18,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/dynatrace/easytrade/dbadapter/config"
 	"github.com/dynatrace/easytrade/dbadapter/db"
@@ -25,8 +26,6 @@ import (
 	"github.com/dynatrace/easytrade/dbadapter/repository"
 	"github.com/dynatrace/easytrade/dbadapter/server"
 	"github.com/google/uuid"
-	// Already required, through gorm.io/driver/sqlserver, at the version go.mod pins: importing it adds
-	// no dependency
 	mssql "github.com/microsoft/go-mssqldb"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
@@ -127,7 +126,7 @@ func connectAlertTestBackend(ctx context.Context, cfg config.DatabaseConfig) (*s
 	if err != nil {
 		err = fmt.Errorf("connecting with DB_TYPE=%s within DB_CONNECT_TIMEOUT=%s: %w", cfg.Type, cfg.ConnectTimeout, err)
 		if closeErr := pool.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("closing the DB_URL pool for DB_TYPE=%s: %w", cfg.Type, closeErr))
+			err = errors.Join(err, fmt.Errorf("closing the DB_URL pool for DB_TYPE=%s: %w", cfg.Type, classifyConnectError(closeErr)))
 		}
 		return nil, err
 	}
@@ -271,9 +270,12 @@ func (d *attemptDialer) DialContext(ctx context.Context, network, addr string) (
 // connectAlertTestPool waits until a ready attempt succeeds, then builds the backend NewPostgresBackend
 // or NewMSSQLBackend builds: newSQLBackend over GORM, with dialector on the pool DB_URL was parsed into
 // once and the backend's naming strategy. No attempt parses DB_URL again, so db.Connect's retry log and
-// error carry connection failures only. db.Connect checks its deadline only between attempts, so every
-// attempt runs under, and ends with, one shared deadline: DB_CONNECT_TIMEOUT from the start of the
-// wait, or the end of ctx if that comes sooner. GORM's automatic ping takes no context, so it is
+// error carry connection failures only, and each failed attempt is logged and returned as its
+// classification only: a driver's error can name the user, database and host and repeat the server's
+// login message. The driver's error stays reachable through errors.Is and errors.As, so an attempt
+// that ended with ctx still matches ctx's error. db.Connect checks its deadline only between attempts,
+// so every attempt runs under, and ends with, one shared deadline: DB_CONNECT_TIMEOUT from the start of
+// the wait, or the end of ctx if that comes sooner. GORM's automatic ping takes no context, so it is
 // disabled: the bounded wait has already reached the database
 func connectAlertTestPool(ctx context.Context, cfg config.DatabaseConfig, ready func(context.Context) error, dialector gorm.Dialector) (*sqlBackend, error) {
 	ctx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
@@ -282,7 +284,8 @@ func connectAlertTestPool(ctx context.Context, cfg config.DatabaseConfig, ready 
 		Timeout:       cfg.ConnectTimeout,
 		RetryInterval: cfg.RetryInterval,
 	}, func() (struct{}, error) {
-		err := ready(ctx)
+		// Classified before db.Connect logs it and before ctx's error is wrapped around it
+		err := classifyConnectError(ready(ctx))
 		// pgx's database/sql ping reports every failure, the end of its context included, as
 		// driver.ErrBadConn, so an attempt that failed once ctx ended carries ctx's error itself
 		if err != nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
@@ -488,9 +491,9 @@ func createDisposableAccount(t *testing.T, b *sqlBackend) *pb.AccountMessage {
 	return account
 }
 
-// pgDriverError and mssqlDriverError hold the methods of the drivers' error types, pgconn.PgError
-// and mssql.Error. Matching through them classifies a rejection without importing either driver,
-// which the module carries only indirectly through GORM.
+// pgDriverError and mssqlDriverError hold the methods of the drivers' error types: SQLState of
+// pgconn.PgError and SQLErrorNumber of mssql.Error. A rejection is classified through those
+// methods rather than through the concrete error types.
 type pgDriverError interface {
 	error
 	SQLState() string
@@ -563,34 +566,60 @@ var (
 	invalidUUIDText = dialectError{name: "invalid uuid text", pgStates: []string{"22P02"}, mssqlNumbers: []int32{8169}}
 )
 
+// stampedBetween reports whether ts is set and lies within [before, after], both ends included: the
+// adapter truncates its clock to microseconds, and two reads of the wall clock can return one instant
+func stampedBetween(ts *timestamppb.Timestamp, before, after time.Time) bool {
+	return ts != nil && !ts.AsTime().Before(before) && !ts.AsTime().After(after)
+}
+
 func TestAlertRepository_createAndGet_roundTrip(t *testing.T) {
 	repo := alertTestBackend(t).Alert()
 
-	created := createTestAlert(t, repo, repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, "123.45")
+	// Every type with each direction, so a stored value that is not the request's fails a row
+	cases := []struct {
+		name      string
+		typ       string
+		direction string
+		threshold string
+	}{
+		{"targetPriceAbove", repository.AlertTypeTargetPrice, repository.AlertDirectionAbove, "123.45"},
+		{"targetPriceBelow", repository.AlertTypeTargetPrice, repository.AlertDirectionBelow, "123.45"},
+		{"profitLossAbove", repository.AlertTypeProfitLoss, repository.AlertDirectionAbove, "-12.5"},
+		{"profitLossBelow", repository.AlertTypeProfitLoss, repository.AlertDirectionBelow, "-12.5"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Truncated as the adapter clock is, so a stamp taken in the same microsecond is in bounds
+			before := time.Now().UTC().Truncate(time.Microsecond)
+			created := createTestAlert(t, repo, tc.typ, tc.direction, tc.threshold)
+			after := time.Now().UTC()
 
-	if _, err := uuid.Parse(created.Id); err != nil {
-		t.Fatalf("Create returned id %q, want a database-generated UUID: %v", created.Id, err)
-	}
-	if created.CreatedAt == nil || created.CreatedAt.AsTime().IsZero() {
-		t.Fatalf("Create returned CreatedAt %v, want the adapter clock", created.CreatedAt)
-	}
-	want := &pb.AlertMessage{
-		Id:             created.Id,
-		AccountId:      testOwnerAccountID,
-		Type:           repository.AlertTypeTargetPrice,
-		InstrumentId:   testInstrumentID,
-		Direction:      repository.AlertDirectionAbove,
-		Threshold:      "123.45",
-		Enabled:        true,
-		ArmingRevision: 1,
-		Acknowledged:   false,
-		CreatedAt:      created.CreatedAt,
-	}
-	if !proto.Equal(created, want) {
-		t.Errorf("Create = %v, want %v", created, want)
-	}
-	if got := getTestAlert(t, repo, created.Id); !proto.Equal(got, created) {
-		t.Errorf("GetByID = %v, want the created alert %v", got, created)
+			if _, err := uuid.Parse(created.Id); err != nil {
+				t.Fatalf("Create returned id %q, want a database-generated UUID: %v", created.Id, err)
+			}
+			if !stampedBetween(created.CreatedAt, before, after) {
+				t.Fatalf("Create returned CreatedAt %v, want the adapter's UTC clock within [%v, %v]",
+					created.CreatedAt.AsTime(), before, after)
+			}
+			want := &pb.AlertMessage{
+				Id:             created.Id,
+				AccountId:      testOwnerAccountID,
+				Type:           tc.typ,
+				InstrumentId:   testInstrumentID,
+				Direction:      tc.direction,
+				Threshold:      tc.threshold,
+				Enabled:        true,
+				ArmingRevision: 1,
+				Acknowledged:   false,
+				CreatedAt:      created.CreatedAt,
+			}
+			if !proto.Equal(created, want) {
+				t.Errorf("Create = %v, want %v", created, want)
+			}
+			if got := getTestAlert(t, repo, created.Id); !proto.Equal(got, want) {
+				t.Errorf("GetByID = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -922,6 +951,31 @@ func TestAlertRepository_triggerTwice_secondNotTriggered(t *testing.T) {
 	}
 	if got := getTestAlert(t, repo, alert.Id); !proto.Equal(got, first) {
 		t.Errorf("row after second Trigger = %v, want it unchanged from %v", got, first)
+	}
+}
+
+func TestAlertRepository_trigger_recordsUnacknowledgedNotification(t *testing.T) {
+	repo := alertTestBackend(t).Alert()
+	alert := createArmedTestAlert(t, repo)
+
+	// Truncated as the adapter clock is, so a stamp taken in the same microsecond is in bounds
+	before := time.Now().UTC().Truncate(time.Microsecond)
+	mustTrigger(t, repo, alert.Id, alert.ArmingRevision, "12.5")
+	after := time.Now().UTC()
+
+	got := getTestAlert(t, repo, alert.Id)
+	if !stampedBetween(got.TriggeredAt, before, after) {
+		t.Fatalf("TriggeredAt after Trigger = %v, want the adapter's UTC clock within [%v, %v]",
+			got.TriggeredAt.AsTime(), before, after)
+	}
+	// The created row plus its notification: still enabled at the same arming revision, and a new
+	// notification is unacknowledged
+	want := cloneAlert(alert)
+	want.TriggeredAt = got.TriggeredAt
+	want.TriggerValue = "12.5"
+	want.Acknowledged = false
+	if !proto.Equal(got, want) {
+		t.Errorf("row after Trigger = %v, want %v", got, want)
 	}
 }
 
@@ -1617,6 +1671,112 @@ func TestAlertRepository_updateEnabledStatementFails_errorPropagated(t *testing.
 	}
 }
 
+// UpdateEnabled reads its snapshot inside its UPDATE's transaction, so a read that fails after the
+// UPDATE succeeded must fail the call and roll the UPDATE back. The observed repository's callbacks
+// record a successful UPDATE of the Alerts table and fail the first Alerts query after it before the
+// query reaches the database; the unobserved backend then reads the row back
+func TestAlertRepository_updateEnabledSnapshotReadFails_errorPropagatedRowUnchanged(t *testing.T) {
+	b := alertTestBackend(t)
+	repo := b.Alert()
+
+	cases := []struct {
+		name    string
+		enabled bool
+		// triggered triggers the alert first, so a re-arm that committed would clear its trigger
+		triggered bool
+	}{
+		{"rearm", true, true},
+		{"disable", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alert := createArmedTestAlert(t, repo)
+			if tc.triggered {
+				mustTrigger(t, repo, alert.Id, 1, "5")
+			}
+			before := getTestAlert(t, repo, alert.Id)
+			observed := openObservedAlertGORM(t, b)
+			injected := errors.New("injected snapshot read failure")
+			// Both callbacks run on the goroutine that calls UpdateEnabled, this one
+			var updated, readFailed bool
+			if err := observed.Callback().Raw().After("gorm:raw").Register("alert_test:record_snapshot_update", func(db *gorm.DB) {
+				if db.Error == nil && strings.HasPrefix(db.Statement.SQL.String(), "UPDATE "+q(repository.TableAlerts)+" ") {
+					updated = true
+				}
+			}); err != nil {
+				t.Fatalf("registering the UPDATE recorder: %v", err)
+			}
+			if err := observed.Callback().Query().Before("gorm:query").Register("alert_test:fail_snapshot_read", func(db *gorm.DB) {
+				if updated && !readFailed && db.Statement.Schema != nil && db.Statement.Schema.Table == repository.TableAlerts {
+					readFailed = true
+					db.AddError(injected)
+				}
+			}); err != nil {
+				t.Fatalf("registering the read failure: %v", err)
+			}
+
+			snapshot, err := NewAlertRepository(observed).UpdateEnabled(context.Background(), alert.Id, tc.enabled)
+
+			if !readFailed {
+				t.Fatalf("UpdateEnabled(%t) ran no Alerts query after a successful UPDATE, so no read failed", tc.enabled)
+			}
+			if !errors.Is(err, injected) || errors.Is(err, repository.ErrNotFound) {
+				t.Errorf("UpdateEnabled(%t) whose snapshot read failed: err = %v, want the read's error, not ErrNotFound", tc.enabled, err)
+			}
+			if snapshot != nil {
+				t.Errorf("UpdateEnabled(%t) whose snapshot read failed returned %v, want nil", tc.enabled, snapshot)
+			}
+			if got := getTestAlert(t, repo, alert.Id); !proto.Equal(got, before) {
+				t.Errorf("row after UpdateEnabled(%t) whose snapshot read failed = %v, want it unchanged from %v", tc.enabled, got, before)
+			}
+		})
+	}
+}
+
+// Acknowledge must report a failed acknowledge UPDATE rather than read the row and report an arming
+// that has not triggered. The observed repository's callback fails that UPDATE alone before it
+// reaches the database, so the read that follows a zero-row UPDATE would succeed
+func TestAlertRepository_acknowledgeStatementFails_errorPropagatedRowUnchanged(t *testing.T) {
+	b := alertTestBackend(t)
+	repo := b.Alert()
+	alert := createArmedTestAlert(t, repo)
+	mustTrigger(t, repo, alert.Id, 1, "5")
+	before := getTestAlert(t, repo, alert.Id)
+	if before.TriggeredAt == nil || before.Acknowledged {
+		t.Fatalf("setup row = %v, want an unacknowledged trigger", before)
+	}
+	observed := openObservedAlertGORM(t, b)
+	injected := errors.New("injected acknowledge failure")
+	// Statement.SQL holds the statement with the dialect's bind variables, so it is matched on the text
+	// before the first one; no other alert statement sets Acknowledged first. The callback runs on the
+	// goroutine that calls Acknowledge, this one
+	acknowledgeStart, _, _ := strings.Cut(alertAcknowledgeSQL, "?")
+	failed := false
+	if err := observed.Callback().Raw().Before("gorm:raw").Register("alert_test:fail_acknowledge", func(db *gorm.DB) {
+		if strings.HasPrefix(db.Statement.SQL.String(), acknowledgeStart) {
+			failed = true
+			db.AddError(injected)
+		}
+	}); err != nil {
+		t.Fatalf("registering the acknowledge failure: %v", err)
+	}
+
+	n, err := NewAlertRepository(observed).Acknowledge(context.Background(), alert.Id)
+
+	if !failed {
+		t.Fatalf("Acknowledge(%s) ran no acknowledge UPDATE, so none failed", alert.Id)
+	}
+	if !errors.Is(err, injected) || errors.Is(err, repository.ErrNotFound) {
+		t.Errorf("Acknowledge(%s) whose UPDATE failed: err = %v, want the UPDATE's error, not ErrNotFound", alert.Id, err)
+	}
+	if n != 0 {
+		t.Errorf("Acknowledge(%s) whose UPDATE failed = %d, want 0", alert.Id, n)
+	}
+	if got := getTestAlert(t, repo, alert.Id); !proto.Equal(got, before) {
+		t.Errorf("row after Acknowledge whose UPDATE failed = %v, want it unchanged and unacknowledged, as %v", got, before)
+	}
+}
+
 func TestAlertRepository_listSameCreatedAt_higherIdFirst(t *testing.T) {
 	b := alertTestBackend(t)
 	repo := b.Alert()
@@ -1857,17 +2017,25 @@ func (rb *alertReadBoundary) pools() (update, read gorm.ConnPool) {
 	return rb.updatePool, rb.readPool
 }
 
-// newAlertReadBoundaryRepository builds the production alert repository over a GORM instance of its
-// own, opened with the backend's dialector and naming strategy, and registers an alertReadBoundary's
-// callbacks there. GORM keeps callbacks per instance, so the shared backend runs unobserved. The
-// dialector wraps the backend's open pool, so Open connects nothing and the repository draws its
-// connections from that pool. The instance is never closed: closing it would close the shared pool
-func newAlertReadBoundaryRepository(t *testing.T, b *sqlBackend) (repository.AlertRepository, *alertReadBoundary) {
+// openObservedAlertGORM opens a GORM instance of its own, with the backend's dialector, naming
+// strategy and logger, for a test to register callbacks on. GORM keeps callbacks per instance, so the
+// shared backend runs unobserved. The dialector wraps the backend's open pool, so Open connects
+// nothing and a repository built on the instance draws its connections from that pool. The instance
+// is never closed: closing it would close the shared pool
+func openObservedAlertGORM(t *testing.T, b *sqlBackend) *gorm.DB {
 	t.Helper()
 	observed, err := gorm.Open(b.gormDB.Dialector, &gorm.Config{NamingStrategy: dbNamer{}, DisableAutomaticPing: true, Logger: b.gormDB.Logger})
 	if err != nil {
 		t.Fatalf("opening GORM on the backend's pool: %v", err)
 	}
+	return observed
+}
+
+// newAlertReadBoundaryRepository builds the production alert repository over an observed GORM
+// instance (openObservedAlertGORM) and registers an alertReadBoundary's callbacks there
+func newAlertReadBoundaryRepository(t *testing.T, b *sqlBackend) (repository.AlertRepository, *alertReadBoundary) {
+	t.Helper()
+	observed := openObservedAlertGORM(t, b)
 	boundary := &alertReadBoundary{reached: make(chan struct{}, 1), release: make(chan struct{})}
 	if err := observed.Callback().Raw().After("gorm:raw").Register("alert_test:record_update", boundary.afterRaw); err != nil {
 		t.Fatalf("registering the UPDATE recorder: %v", err)
@@ -3420,6 +3588,234 @@ func TestConnectAlertTestBackend_readinessQueryBlocked_cancellationEndsAttempt(t
 			// Returns once the client has closed the held connection; the go test timeout bounds a client
 			// that never does
 			<-held.closed
+		})
+	}
+}
+
+// classifiedConnectError is a failed connection attempt, or a failed close of the pool, as db.Connect
+// logs it and connectAlertTestBackend returns it. A driver's error can name the user, database and
+// host and repeat the server's login message, so Error gives only safeAlertError's classification of
+// it. The driver's error stays reachable through errors.Is and errors.As, so an attempt that ended
+// with its context still matches context.Canceled or context.DeadlineExceeded
+type classifiedConnectError struct {
+	class string
+	cause error
+}
+
+func (e *classifiedConnectError) Error() string { return e.class }
+
+func (e *classifiedConnectError) Unwrap() error { return e.cause }
+
+// classifyConnectError wraps err, the error of a connection attempt or of closing the pool, in its
+// classification, and returns nil for a nil err
+func classifyConnectError(err error) error {
+	if err == nil {
+		return nil
+	}
+	safe := safeAlertError(err)
+	class := safe.Error()
+	// A storage failure's text names the alert statement it failed, which a connection is not
+	var storage *alertStorageError
+	if errors.As(safe, &storage) {
+		class = storage.class
+	}
+	return &classifiedConnectError{class: class, cause: err}
+}
+
+const (
+	// PostgreSQL's invalid_password, the SQLSTATE of a failed password check
+	pgInvalidPassword = "28P01"
+	// SQL Server's error number for a failed login
+	mssqlLoginFailed = 18456
+	// loginRejectionMarker is the user name the login-rejecting servers below put in their rejection,
+	// as a real server's names the user, so a test can tell whether any output repeats it
+	loginRejectionMarker = "LoginLeak7Marker"
+)
+
+// loginFailureDatabaseURL returns the dbType connection string of leakMarkedDatabaseURLs aimed at a
+// loopback listener that serves every connection it accepts with serve. It also returns the listener's
+// address and the channel serve hands a held connection on to
+func loginFailureDatabaseURL(t *testing.T, dbType string, serve func(conn net.Conn, arrived chan<- heldConnection, done <-chan struct{})) (string, string, <-chan heldConnection) {
+	t.Helper()
+	listener := listenOnLoopback(t)
+	arrived := make(chan heldConnection)
+	done := make(chan struct{})
+	// Registered after the listener's cleanup, so it runs first: it ends every handler and closes the
+	// connections the clients left open
+	t.Cleanup(func() { close(done) })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn, arrived, done)
+		}
+	}()
+	addr := listener.Addr().String()
+	dsn, ok := leakMarkedDatabaseURLs(addr)[dbType]
+	if !ok {
+		t.Fatalf("no connection string for DB_TYPE %q", dbType)
+	}
+	return dsn, addr, arrived
+}
+
+// rejectPostgresLogin serves conn as a PostgreSQL server that rejects every password. It answers a
+// StartupMessage with the ErrorResponse of a failed password check, whose message names
+// loginRejectionMarker, and then reads conn until the client closes it. As the server does, it closes a
+// connection that carries a CancelRequest once it has read the request
+func rejectPostgresLogin(conn net.Conn, _ chan<- heldConnection, done <-chan struct{}) {
+	closeWhenDone(conn, done)
+	defer func() { _ = conn.Close() }()
+	// The startup packet: an Int32 length that counts itself, then an Int32 code whose high 16 bits are
+	// the protocol's major version, 3, in a StartupMessage, and 1234 in a CancelRequest
+	var startup [8]byte
+	if _, err := io.ReadFull(conn, startup[:]); err != nil {
+		return
+	}
+	length := binary.BigEndian.Uint32(startup[:4])
+	if length < uint32(len(startup)) {
+		return
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(length)-int64(len(startup))); err != nil {
+		return
+	}
+	// Any other code is a CancelRequest: with sslmode=disable the client sends no SSLRequest
+	if binary.BigEndian.Uint32(startup[4:])>>16 != 3 {
+		return
+	}
+	// Each field is a type byte and a null-terminated value, and a zero byte ends the fields
+	var fields []byte
+	for _, field := range []struct {
+		typ   byte
+		value string
+	}{
+		{'S', "FATAL"},
+		{'V', "FATAL"},
+		{'C', pgInvalidPassword},
+		{'M', `password authentication failed for user "` + loginRejectionMarker + `"`},
+	} {
+		fields = append(append(append(fields, field.typ), field.value...), 0)
+	}
+	fields = append(fields, 0)
+	// ErrorResponse: its type byte, then an Int32 length that counts itself and the fields
+	response := binary.BigEndian.AppendUint32([]byte{'E'}, uint32(4+len(fields)))
+	if _, err := conn.Write(append(response, fields...)); err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, conn)
+}
+
+// rejectMSSQLLogin serves conn as a SQL Server that offers no encryption and rejects every login, with
+// the byte layout go-mssqldb's readPrelogin, parseError72 and parseDone read. It answers PRELOGIN as
+// holdMSSQLQuery does, and LOGIN7 with the ERROR token of a failed login, whose message names
+// loginRejectionMarker, and a final DONE whose status reports the error. It then reads conn until the
+// client closes it
+func rejectMSSQLLogin(conn net.Conn, _ chan<- heldConnection, done <-chan struct{}) {
+	closeWhenDone(conn, done)
+	defer func() { _ = conn.Close() }()
+	if typ, err := readTDSMessage(conn); err != nil || typ != tdsPrelogin {
+		return
+	}
+	// One option, ENCRYPTION at offset 6 with length 1, the terminator, then ENCRYPT_NOT_SUP
+	if err := writeTDSMessage(conn, tdsReply, []byte{0x01, 0x00, 0x06, 0x00, 0x01, 0xFF, 0x02}); err != nil {
+		return
+	}
+	if typ, err := readTDSMessage(conn); err != nil || typ != tdsLogin7 {
+		return
+	}
+	message := utf16.Encode([]rune("Login failed for user '" + loginRejectionMarker + "'."))
+	// The ERROR token's body, little-endian: the error number, state 1, class 14, the message as a
+	// US_VARCHAR of UTF-16 code units, an empty server name and an empty procedure name as B_VARCHARs,
+	// and line number 1
+	body := binary.LittleEndian.AppendUint32(nil, mssqlLoginFailed)
+	body = append(body, 1, 14)
+	body = binary.LittleEndian.AppendUint16(body, uint16(len(message)))
+	for _, unit := range message {
+		body = binary.LittleEndian.AppendUint16(body, unit)
+	}
+	body = append(body, 0, 0)
+	body = binary.LittleEndian.AppendUint32(body, 1)
+	// ERROR, with the little-endian length of its body
+	reply := append(binary.LittleEndian.AppendUint16([]byte{0xAA}, uint16(len(body))), body...)
+	// DONE, little-endian: status DONE_ERROR, current command 0, 64-bit row count 0
+	reply = append(reply, 0xFD, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+	if err := writeTDSMessage(conn, tdsReply, reply); err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, conn)
+}
+
+func TestConnectAlertTestBackend_attemptFailsWithDriverDetails_logAndErrorCarryClassOnly(t *testing.T) {
+	clearPostgresEnv(t)
+	reachesPgInvalidPassword := func(err error) bool {
+		var pgErr interface{ SQLState() string }
+		return errors.As(err, &pgErr) && pgErr.SQLState() == pgInvalidPassword
+	}
+	reachesMSSQLLoginFailed := func(err error) bool {
+		var msErr mssql.Error
+		return errors.As(err, &msErr) && msErr.Number == mssqlLoginFailed
+	}
+	isCanceled := func(err error) bool { return errors.Is(err, context.Canceled) }
+	cases := []struct {
+		name   string
+		dbType string
+		serve  func(conn net.Conn, arrived chan<- heldConnection, done <-chan struct{})
+		// wantClass is the classification the attempt is logged and reported as
+		wantClass string
+		// reaches reports whether the returned error still wraps the driver's error or the end of ctx
+		reaches func(error) bool
+	}{
+		{"postgresLoginRejected", "postgres", rejectPostgresLogin, "SQLSTATE " + pgInvalidPassword, reachesPgInvalidPassword},
+		{"mssqlLoginRejected", "mssql", rejectMSSQLLogin, fmt.Sprintf("SQL Server error %d", mssqlLoginFailed), reachesMSSQLLoginFailed},
+		// The handshake is never answered, so the attempt ends with ctx, and the driver's error names
+		// the address it dialed and, for pgx, the user and database
+		{"postgresHandshakeUnanswered", "postgres", holdConnection, "context canceled", isCanceled},
+		{"mssqlHandshakeUnanswered", "mssql", holdConnection, "context canceled", isCanceled},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dsn, addr, arrived := loginFailureDatabaseURL(t, tc.dbType, tc.serve)
+			connectorLog := captureConnectorLog(t)
+			failedAttempt := awaitFailedAttempt(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			result := make(chan error, 1)
+
+			// Neither the deadline nor a retry comes during the test. A rejected login fails the first
+			// attempt, which db.Connect logs before ctx is cancelled; an unanswered handshake holds the
+			// first attempt until ctx is cancelled
+			go func() {
+				_, err := connectAlertTestBackend(ctx, config.DatabaseConfig{Type: tc.dbType, Url: dsn, ConnectTimeout: time.Hour, RetryInterval: time.Hour})
+				result <- err
+			}()
+			var held *heldConnection
+			select {
+			case <-failedAttempt:
+			case h := <-arrived:
+				held = &h
+			case err := <-result:
+				t.Fatalf("connectAlertTestBackend = %v before its attempt failed or reached the listener", err)
+			}
+			cancel()
+			err := <-result
+			if held != nil {
+				// Returns once the client has closed the held connection; the go test timeout bounds a
+				// client that never does
+				<-held.closed
+			}
+
+			if err == nil || !strings.Contains(err.Error(), "DB_CONNECT_TIMEOUT") || !strings.Contains(err.Error(), tc.wantClass) || !tc.reaches(err) {
+				t.Errorf("connectAlertTestBackend = %v, want an error naming the DB_CONNECT_TIMEOUT stage and %q that wraps the driver's error", err, tc.wantClass)
+			}
+			if !strings.Contains(connectorLog.String(), tc.wantClass) {
+				t.Errorf("connector log %q, want the failed attempt logged as %q", connectorLog, tc.wantClass)
+			}
+			for _, detail := range []string{loginRejectionMarker, leakMarker, addr, "TradeManagement"} {
+				if strings.Contains(fmt.Sprint(err), detail) || strings.Contains(connectorLog.String(), detail) {
+					t.Errorf("error %q or connector log %q repeats the driver's detail %q", err, connectorLog, detail)
+				}
+			}
 		})
 	}
 }
