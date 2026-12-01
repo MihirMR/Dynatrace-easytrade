@@ -35,6 +35,11 @@ const accountId = "a0000000-0000-4000-8000-000000000000"
 const instrumentId = "c0000000-0000-4000-8000-000000000001"
 const alertId = "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f"
 
+/** Ids no request names: a reply carrying one is about something else. */
+const otherAccountId = "b0000000-0000-4000-8000-000000000000"
+const otherInstrumentId = "c0000000-0000-4000-8000-000000000009"
+const otherAlertId = "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e60"
+
 const flagUrl = `${services.featureFlag()}/flags/portfolio-insights-enabled`
 
 const enabledFlag = {
@@ -644,6 +649,27 @@ it.each(alertReads)(
     }
 )
 
+// Services may write a GUID in either letter case; the reply still names the
+// requested account, so its entries are returned as the broker wrote them.
+it.each(alertReads)(
+    "alertRead_accountIdInOtherLetterCase_returnsEntriesUnchanged ($read)",
+    async ({ url, call, entries }) => {
+        const replied = entries.map((entry) => ({
+            ...entry,
+            accountId: entry.accountId.toUpperCase(),
+        }))
+        stubFetch({
+            method: "GET",
+            url,
+            respond: respondWith({ results: replied }),
+        })
+
+        const alerts = await call()
+
+        expect(alerts).toEqual(replied)
+    }
+)
+
 const acknowledgedTriggeredAlert: Alert = {
     ...triggeredAlert,
     id: "6f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e52",
@@ -806,9 +832,50 @@ const malformedAlertBodies: {
         }),
         field: "results[0].accountId",
     },
+    // A row of another account is refused like a malformed one, so it never
+    // reaches the requested account's cache, list or Toasts.
+    {
+        variant: "empty account id",
+        bodyText: JSON.stringify({ results: [{ ...alert, accountId: "" }] }),
+        field: "results[0].accountId",
+    },
+    {
+        variant: "non-GUID account id",
+        bodyText: JSON.stringify({ results: [{ ...alert, accountId: "1" }] }),
+        field: "results[0].accountId",
+    },
+    {
+        variant: "other account id",
+        bodyText: JSON.stringify({
+            results: [{ ...alert, accountId: otherAccountId }],
+        }),
+        field: "results[0].accountId",
+    },
+    {
+        variant: "other account in a later entry",
+        bodyText: JSON.stringify({
+            results: [
+                triggeredAlert,
+                { ...disabledTriggeredAlert, accountId: otherAccountId },
+            ],
+        }),
+        field: "results[1].accountId",
+    },
     {
         variant: "instrument id as a number",
         bodyText: JSON.stringify({ results: [{ ...alert, instrumentId: 1 }] }),
+        field: "results[0].instrumentId",
+    },
+    {
+        variant: "empty instrument id",
+        bodyText: JSON.stringify({ results: [{ ...alert, instrumentId: "" }] }),
+        field: "results[0].instrumentId",
+    },
+    {
+        variant: "non-GUID instrument id",
+        bodyText: JSON.stringify({
+            results: [{ ...alert, instrumentId: "not-a-guid" }],
+        }),
         field: "results[0].instrumentId",
     },
     {
@@ -941,7 +1008,7 @@ const featureRequests: {
         request: "updateAlertEnabled",
         method: "PATCH",
         url: `${services.broker()}/alerts/${alertId}`,
-        call: (signal) => updateAlertEnabled(alertId, true, signal),
+        call: (signal) => updateAlertEnabled(accountId, alertId, true, signal),
     },
     {
         request: "deleteAlert",
@@ -1092,7 +1159,7 @@ const alertWrites: {
         write: "updateAlertEnabled",
         method: "PATCH",
         url: `${services.broker()}/alerts/${alertId}`,
-        call: () => updateAlertEnabled(alertId, false),
+        call: () => updateAlertEnabled(accountId, alertId, false),
         others: [201, 202, 204],
     },
     {
@@ -1150,7 +1217,7 @@ it("updateAlertEnabled_ok200_sendsEnabledAndReturnsAlert", async () => {
         },
     })
 
-    const updated = await updateAlertEnabled(alertId, false)
+    const updated = await updateAlertEnabled(accountId, alertId, false)
 
     expect({ updated, body: sent?.body }).toEqual({
         updated: snapshot,
@@ -1178,7 +1245,7 @@ const alertBodyWrites: {
         method: "PATCH",
         url: `${services.broker()}/alerts/${alertId}`,
         status: 200,
-        call: () => updateAlertEnabled(alertId, true),
+        call: () => updateAlertEnabled(accountId, alertId, true),
     },
 ]
 
@@ -1239,6 +1306,215 @@ it.each(
             message: `Invalid response body at ${field}`,
             mentionsRequest: false,
         })
+    }
+)
+
+/**
+ * Well-formed write replies about an account, instrument or alert other than
+ * the request's: create names its account and instrument, PATCH its account
+ * and alert id.
+ */
+const otherIdentityReplies: {
+    write: string
+    variant: string
+    method: string
+    url: string
+    status: number
+    call: () => Promise<unknown>
+    body: Alert
+    field: string
+}[] = [
+    {
+        write: "createAlert",
+        variant: "other account id",
+        method: "POST",
+        url: `${services.broker()}/alerts`,
+        status: 201,
+        call: () => createAlert(createRequest),
+        body: { ...alert, accountId: otherAccountId },
+        field: "body.accountId",
+    },
+    {
+        write: "createAlert",
+        variant: "empty account id",
+        method: "POST",
+        url: `${services.broker()}/alerts`,
+        status: 201,
+        call: () => createAlert(createRequest),
+        body: { ...alert, accountId: "" },
+        field: "body.accountId",
+    },
+    {
+        write: "createAlert",
+        variant: "non-GUID account id",
+        method: "POST",
+        url: `${services.broker()}/alerts`,
+        status: 201,
+        call: () => createAlert(createRequest),
+        body: { ...alert, accountId: "1" },
+        field: "body.accountId",
+    },
+    {
+        write: "createAlert",
+        variant: "other instrument id",
+        method: "POST",
+        url: `${services.broker()}/alerts`,
+        status: 201,
+        call: () => createAlert(createRequest),
+        body: { ...alert, instrumentId: otherInstrumentId },
+        field: "body.instrumentId",
+    },
+    {
+        write: "createAlert",
+        variant: "empty instrument id",
+        method: "POST",
+        url: `${services.broker()}/alerts`,
+        status: 201,
+        call: () => createAlert(createRequest),
+        body: { ...alert, instrumentId: "" },
+        field: "body.instrumentId",
+    },
+    {
+        write: "updateAlertEnabled",
+        variant: "other alert id",
+        method: "PATCH",
+        url: `${services.broker()}/alerts/${alertId}`,
+        status: 200,
+        call: () => updateAlertEnabled(accountId, alertId, true),
+        body: { ...alert, id: otherAlertId },
+        field: "body.id",
+    },
+    {
+        write: "updateAlertEnabled",
+        variant: "other account id",
+        method: "PATCH",
+        url: `${services.broker()}/alerts/${alertId}`,
+        status: 200,
+        call: () => updateAlertEnabled(accountId, alertId, true),
+        body: { ...alert, accountId: otherAccountId },
+        field: "body.accountId",
+    },
+]
+
+// The specified status does not confirm a write the reply is not about.
+it.each(otherIdentityReplies)(
+    "alertWrite_replyForOtherIdentity_rejectsInvalidResponseError ($write, $variant)",
+    async ({ method, url, status, call, body, field }) => {
+        stubFetch({ method, url, respond: respondWith(body, status) })
+
+        const error = await rejectionOf(call())
+
+        expect(invalidResponseShape(error)).toEqual({
+            isInvalidResponse: true,
+            name: "InvalidResponseError",
+            field,
+            message: `Invalid response body at ${field}`,
+            mentionsRequest: false,
+        })
+    }
+)
+
+// Ids that differ only in letter case name the same account, instrument and
+// alert, so the reply is returned as the broker wrote it.
+it.each<{
+    write: string
+    method: string
+    url: string
+    status: number
+    body: Alert
+    call: () => Promise<Alert>
+}>([
+    {
+        write: "createAlert",
+        method: "POST",
+        url: `${services.broker()}/alerts`,
+        status: 201,
+        body: {
+            ...alert,
+            accountId: accountId.toUpperCase(),
+            instrumentId: instrumentId.toUpperCase(),
+        },
+        call: async () => (await createAlert(createRequest)).alert,
+    },
+    {
+        write: "updateAlertEnabled",
+        method: "PATCH",
+        url: `${services.broker()}/alerts/${alertId}`,
+        status: 200,
+        body: {
+            ...alert,
+            id: alertId.toUpperCase(),
+            accountId: accountId.toUpperCase(),
+        },
+        call: () => updateAlertEnabled(accountId, alertId, true),
+    },
+])(
+    "alertWrite_identityInOtherLetterCase_returnsReplyAlert ($write)",
+    async ({ method, url, status, body, call }) => {
+        stubFetch({ method, url, respond: respondWith(body, status) })
+
+        const returned = await call()
+
+        expect(returned).toEqual(body)
+    }
+)
+
+/** Account and instrument ids that are not canonical GUIDs. */
+const nonGuidIds: { variant: string; value: string }[] = [
+    { variant: "empty", value: "" },
+    { variant: "non-GUID text", value: "1" },
+]
+
+/** Each request id a reply must echo as a GUID, set to `value`. */
+const guardedRequestIds: {
+    request: string
+    field: string
+    call: (value: string) => Promise<unknown>
+}[] = [
+    {
+        request: "listAlerts",
+        field: "accountId",
+        call: (value) => listAlerts(value),
+    },
+    {
+        request: "listAlertNotifications",
+        field: "accountId",
+        call: (value) => listAlertNotifications(value, true),
+    },
+    {
+        request: "createAlert",
+        field: "accountId",
+        call: (value) => createAlert({ ...createRequest, accountId: value }),
+    },
+    {
+        request: "createAlert",
+        field: "instrumentId",
+        call: (value) => createAlert({ ...createRequest, instrumentId: value }),
+    },
+    {
+        request: "updateAlertEnabled",
+        field: "accountId",
+        call: (value) => updateAlertEnabled(value, alertId, true),
+    },
+]
+
+// No reply could confirm a request for an id that is not a GUID, so nothing
+// is sent; the message names only the field, never the value.
+it.each(
+    guardedRequestIds.flatMap((request) =>
+        nonGuidIds.map((id) => ({ ...request, ...id }))
+    )
+)(
+    "alertRequest_nonGuidIdentity_rejectsBeforeFetch ($request $field, $variant)",
+    async ({ field, call, value }) => {
+        const fetchSpy = stubFetch()
+
+        const error = await rejectionOf(call(value))
+
+        expect({
+            message: error instanceof Error ? error.message : undefined,
+            fetched: fetchSpy.mock.calls.length,
+        }).toEqual({ message: `Invalid alert request: ${field}`, fetched: 0 })
     }
 )
 

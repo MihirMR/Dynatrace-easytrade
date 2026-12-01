@@ -8,8 +8,10 @@
 #     and timeout is one that records the hard limit perf.sh's hard_timeout gives a Docker call
 #     and runs that call through the docker function, so no container, stack, database or
 #     network is reached. docker and curl program files ahead of the real ones on PATH fail any
-#     case whose calls go around the functions. The armed-set query runs against real SQL Server
-#     and PostgreSQL databases in scripts/portfolio-insights/harness-sql-test.sh; the stub cases
+#     case whose calls go around the functions. One case alone runs the real curl, on the PATH
+#     the suite started with, and only against loopback ports nothing listens on, so it reaches
+#     no network either. The armed-set query runs against real SQL Server and PostgreSQL
+#     databases in scripts/portfolio-insights/harness-sql-test.sh; the stub cases
 #     cover perf.sh's own handling of it: the exact query text and client invocation, login and
 #     query timeouts included, per dialect, refusal before any query, the id,revision rows and
 #     the one time row it reads back through the container client's output, an answer without
@@ -24,25 +26,27 @@
 # calls and unexpected answers, the owned-set comparison, re-arming after a rejected sample,
 # alert creation outcomes and the write-ahead record of each create, unknown creates and their
 # reconciliation, the in-flight create of a killed run, http's write-out record and the POST's
-# shield against INT and TERM, the typed flag and alert replies, the run lock container on the
-# project's Docker engine (its creation, stale reclaim by id, refusal and release), setup's
-# readiness wait against its deadline, setup's Docker reads and stop of loadgen failing or cut
-# off before any change, setup's target check stopping a base URL another stack serves before
-# any change or any earlier run's alert is taken on, the time limit of every request, which no
-# exported variable changes, and every cleanup and exit path, the bounded start of loadgen
-# included. Covered elsewhere: the recording of a created alert by perf-inputs-test.sh; each
-# time-row format read into ARMED_AT and the sample and follow-up selection built on the armed
-# set by perf-cycle-test.sh; the insights p95 measurement by perf-insights-test.sh;
-# hard_timeout, broker_logs, running_services, container_env, the compose plugin check and the
-# armed-set query against Docker calls that never answer by harness-test.sh; a log read that
-# ends after its wait's deadline by harness-test.sh and perf-cycle-test.sh.
+# shield against INT and TERM, the curl policy every request starts with, asking for no redirect,
+# and with it, through the real curl with curl config files or proxy variables set, a request that
+# reaches only its URL's host and a URL of another scheme that is refused unsent, the typed flag
+# and alert replies, the run lock container on the project's Docker engine (its creation, stale
+# reclaim by id, refusal and release), setup's readiness wait against its deadline, setup's Docker
+# reads and stop of loadgen failing or cut off before any change, setup's target check stopping a
+# base URL another stack serves before any change or any earlier run's alert is taken on, the time
+# limit of every request, which no exported variable changes, and every cleanup and exit path, the
+# bounded start of loadgen included. Covered elsewhere: the recording of a created alert by
+# perf-inputs-test.sh; each time-row format read into ARMED_AT and the sample and follow-up
+# selection built on the armed set by perf-cycle-test.sh; the insights p95 measurement by
+# perf-insights-test.sh; hard_timeout, broker_logs, running_services, container_env, the compose
+# plugin check and the armed-set query against Docker calls that never answer by harness-test.sh;
+# a log read that ends after its wait's deadline by harness-test.sh and perf-cycle-test.sh.
 #
 # Usage: scripts/portfolio-insights/perf-test.sh
 #   --help  Show this help and exit
 #
-# Needs bash, jq and coreutils only. Prints one PASS or FAIL line per case and a final SUMMARY
-# line. Exits 0 when every case passes, 1 when any case fails, and 2 on a usage error or a
-# missing tool. The run's temporary files are removed on exit.
+# Needs bash, jq and coreutils, and curl for the one case that runs it. Prints one PASS or FAIL
+# line per case and a final SUMMARY line. Exits 0 when every case passes, 1 when any case fails,
+# and 2 on a usage error or a missing tool. The run's temporary files are removed on exit.
 
 set -euo pipefail
 
@@ -67,7 +71,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for test_tool in jq sed awk sort comm cut wc tr head tail mv mktemp uname; do
+for test_tool in jq curl sed awk sort comm cut wc tr head tail mv mktemp uname; do
     if ! command -v "$test_tool" >/dev/null 2>&1; then
         echo "$test_tool is required on PATH." >&2
         exit 2
@@ -146,7 +150,7 @@ RESPAWN_ID="beef$(printf '%060d' 2)"
 reset_stubs() {
     local file
     for file in docker.calls logs.calls requests responses sleeps exec.args timeouts in-flight.seen \
-        max-times proxy.log other-proxy.log; do
+        max-times curl-leads proxy.log other-proxy.log; do
         : >"$STUB/$file"
     done
     rm -f "$STUB"/lock.* "$STUB"/env.*
@@ -183,6 +187,8 @@ reset_stubs() {
 # so a call that reaches these went around the stubs: run_case fails its case, whichever of its
 # rows made the call, and no case reaches a Docker engine or the network.
 : >"$STUB/external.calls"
+# The PATH this suite started with, holding the real curl: the one case that runs it restores it.
+REAL_PATH="$PATH"
 mkdir "$TEST_TMP/bin"
 for test_tool in docker curl; do
     cat >"$TEST_TMP/bin/$test_tool" <<'EOF'
@@ -496,10 +502,12 @@ timeout() {
 # Before it answers, curl's own shell gets each signal STUB_SELF_SIGNALS names, in order, as a
 # signal to the process group delivers it. A POST also appends the lines
 # $RUN_DIR/in-flight-create holds while it is in flight to in-flight.seen. Each request's
-# --max-time value goes, one per line, to max-times.
+# --max-time value goes, one per line, to max-times, and "METHOD FIRST follows=F" to curl-leads:
+# FIRST is its first seven arguments, and F is 1 when an option asks curl to follow a redirect
+# (-L, a cluster of short options holding L, or --location...), else 0.
 curl() {
     local method="GET" body_file="" data="" url="" sent=() answers=() response rc status payload exit_field signal
-    local max_time=""
+    local max_time="" lead="${*:1:7}" follows=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -X)
@@ -518,10 +526,13 @@ curl() {
                 max_time="$2"
                 shift 2
                 ;;
-            -D | -H | -w)
+            -D | -H | -w | --proto | --noproxy | --max-redirs)
                 shift 2
                 ;;
             -*)
+                if [[ "$1" == --location* || ("$1" != --* && "$1" == *L*) ]]; then
+                    follows=1
+                fi
                 shift
                 ;;
             *)
@@ -532,6 +543,7 @@ curl() {
     done
     printf '%s %s%s\n' "$method" "$url" "${data:+ $data}" >>"$STUB/requests"
     echo "$max_time" >>"$STUB/max-times"
+    printf '%s %s follows=%s\n' "$method" "$lead" "$follows" >>"$STUB/curl-leads"
     if [[ "$method" == "POST" && -f "$RUN_DIR/in-flight-create" ]]; then
         stub_print "$RUN_DIR/in-flight-create" >>"$STUB/in-flight.seen"
     fi
@@ -1850,7 +1862,7 @@ post_in_flight_unwritable_case() {
 }
 
 # ---------------------------------------------------------------------------------------------
-# The http write-out record and the POST's shield
+# The http write-out record, the POST's shield and the curl policy
 
 # record_row ROW MODE RC STATUS PAYLOAD EXPECTED: one GET, answered RC STATUS PAYLOAD with curl
 # mode MODE; EXPECTED is "status=S type=[T] error=[E]".
@@ -1894,6 +1906,95 @@ http_shield_case() {
     STUB_SELF_SIGNALS="TERM"
     http GET "$FLAG_ENDPOINT"
     expect "GET" "status=000" "status=$HTTP_STATUS"
+}
+
+# The first seven arguments of every curl perf.sh runs: its CURL_POLICY, as curl receives it.
+POLICY_LEAD="--disable --proto =http,https --noproxy * --max-redirs 0"
+
+# policy_row METHOD STATUS URL [BODY]: one http request answered with STATUS; its curl must start
+# with the policy and ask for no redirect to be followed.
+policy_row() {
+    local method="$1" status="$2"
+    shift 2
+    : >"$STUB/curl-leads"
+    respond 0 "$status" "{}"
+    http "$method" "$@"
+    expect "$method: status" "$status" "$HTTP_STATUS"
+    expect_file "$method: curl lead" "$STUB/curl-leads" "$method $POLICY_LEAD follows=0"
+}
+
+# Every method, so both branches of http_within, the POST's shielded one among them.
+http_policy_case() {
+    policy_row GET 200 "$FLAG_ENDPOINT"
+    policy_row PUT 200 "$FLAG_ENDPOINT" '{"enabled": true}'
+    policy_row DELETE 204 "$ALERTS_ENDPOINT/$ALERT_ID"
+    policy_row POST 201 "$ALERTS_ENDPOINT" '{}'
+}
+
+# The real curl, offline, on loopback ports nothing listens on: AMBIENT_TARGET_PORT, the one a
+# request's URL names, and AMBIENT_PROXY_PORT, the proxy the ambient settings name. curl names the
+# address it could not reach as 127.0.0.1:PORT, or as 127.0.0.1 port PORT in older versions.
+AMBIENT_TARGET_PORT=1
+AMBIENT_PROXY_PORT=9
+AMBIENT_URL="http://127.0.0.1:$AMBIENT_TARGET_PORT/broker-service/readyz"
+REACHED_TARGET_RE="127\\.0\\.0\\.1(:| port )$AMBIENT_TARGET_PORT([^0-9]|\$)"
+REACHED_PROXY_RE="127\\.0\\.0\\.1(:| port )$AMBIENT_PROXY_PORT([^0-9]|\$)"
+
+# ambient_row ROW SETTING URL CONTROL EXPECTED UNEXPECTED: in a subshell without the curl stub and
+# with the PATH the suite started with, SETTING in effect: "config", a .curlrc, _curlrc and curlrc
+# under CURL_HOME, XDG_CONFIG_HOME, HOME, APPDATA and USERPROFILE setting the proxy, redirects and
+# --insecure; "variables", every proxy variable set to that proxy; "none". First the control: curl
+# to URL without the policy must fail with an error matching CONTROL, or the setting is not in
+# effect and the row proves nothing. Then http_within to URL must give status 000 with an error
+# matching EXPECTED and not UNEXPECTED.
+ambient_row() {
+    local row="$1" setting="$2" url="$3" control="$4" expected="$5" unexpected="$6" name status=0
+    local home="$TEST_TMP/ambient" proxy="http://127.0.0.1:$AMBIENT_PROXY_PORT"
+    rm -rf "$home"
+    mkdir "$home"
+    if [[ "$setting" == config ]]; then
+        for name in .curlrc _curlrc curlrc; do
+            printf 'proxy = "%s"\nlocation\ninsecure\n' "$proxy" >"$home/$name"
+        done
+    fi
+    : >"$RUN_DIR/control.err"
+    (
+        unset -f curl
+        PATH="$REAL_PATH"
+        unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY ftp_proxy FTP_PROXY all_proxy ALL_PROXY \
+            no_proxy NO_PROXY
+        export CURL_HOME="$home" XDG_CONFIG_HOME="$home" HOME="$home" APPDATA="$home" \
+            USERPROFILE="$home"
+        if [[ "$setting" == variables ]]; then
+            export http_proxy="$proxy" https_proxy="$proxy" HTTPS_PROXY="$proxy" \
+                all_proxy="$proxy" ALL_PROXY="$proxy"
+        fi
+        curl -sS --max-time 5 -o "$RUN_DIR/control.body" "$url" 2>"$RUN_DIR/control.err" || true
+        http_within 5 GET "$url"
+        echo "status=$HTTP_STATUS error=[$HTTP_ERROR]"
+    ) >"$TEST_OUT" 2>&1 || status=$?
+    expect "$row: subshell status" 0 "$status"
+    slurp "$RUN_DIR/control.err"
+    # Native Windows curl ends its message with a carriage return.
+    REPLY="${REPLY//$'\r'/}"
+    if [[ ! "$REPLY" =~ $control ]]; then
+        case_reasons+=("$row: the control, curl without the policy, gave [$REPLY], no error matching [$control], so the setting is not in effect and the row proves nothing")
+    fi
+    slurp "$TEST_OUT"
+    if [[ "$REPLY" != "status=000 error=["* || ! "$REPLY" =~ $expected || "$REPLY" =~ $unexpected ]]; then
+        case_reasons+=("$row: http_within gave [$REPLY], expected status 000 with an error matching [$expected] and not [$unexpected]")
+    fi
+}
+
+# Ambient curl settings steer the control to the proxy, never http_within, which reaches the
+# URL's own host; and a URL of another scheme is refused before any connection is made.
+http_ambient_case() {
+    ambient_row "config files" config "$AMBIENT_URL" "$REACHED_PROXY_RE" "$REACHED_TARGET_RE" \
+        "$REACHED_PROXY_RE"
+    ambient_row "proxy variables" variables "$AMBIENT_URL" "$REACHED_PROXY_RE" \
+        "$REACHED_TARGET_RE" "$REACHED_PROXY_RE"
+    ambient_row "ftp url" none "ftp://127.0.0.1:$AMBIENT_TARGET_PORT/" "$REACHED_TARGET_RE" \
+        '[Pp]rotocol "?ftp"?' "$REACHED_TARGET_RE"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -4691,6 +4792,8 @@ run_case "postAlert_anyOutcome_writesCreateAheadThenEmptiesInFlightRecord" post_
 run_case "postAlert_inFlightRecordUnwritable_refusesBeforeRequest" post_in_flight_unwritable_case
 run_case "http_writeOutRecord_takesCurlExitStatusOverSubstitutionStatus" http_record_case
 run_case "http_groupSignalDuringRequest_postCompletesOtherRequestsEnd" http_shield_case
+run_case "httpWithin_everyMethod_startsCurlWithPolicyFollowingNoRedirect" http_policy_case
+run_case "httpWithin_ambientCurlConfigProxyVariablesOrFtpUrl_reachesOnlyUrlHostOverHttp" http_ambient_case
 run_case "readFlag_flagReply_setsTypedBooleansOrFixedReason" read_flag_case
 run_case "putFlag_reply_succeedsOnlyWhenReplyShowsValue" put_flag_case
 run_case "readInitialFlag_flagReply_keepsValueOrAbortsWithFixedReason" read_initial_flag_case

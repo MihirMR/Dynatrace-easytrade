@@ -46,10 +46,10 @@ import {
 import { ToastWrapper } from "../providers"
 
 /** The account the watcher is rendered for unless a case names another. */
-const ACCOUNT_ID = "1"
+const ACCOUNT_ID = "ac000000-0000-4000-8000-000000000001"
 
 /** The account an in-place switch moves the tab to, and back from. */
-const OTHER_ACCOUNT_ID = "2"
+const OTHER_ACCOUNT_ID = "ac000000-0000-4000-8000-000000000002"
 
 const INSTRUMENT_ID = "c0000000-0000-4000-8000-000000000001"
 
@@ -533,6 +533,35 @@ describe("AlertNotificationWatcher", () => {
         }
     )
 
+    // GUIDs compare case-insensitively and the alerts API accepts either case,
+    // so a poll that spells the same arming's ids in other letters is the
+    // notification already shown. The cached poll shows it was delivered.
+    it("watcher_sameNotificationInOtherLetterCase_toastsOnce", async () => {
+        const respelled: Alert = {
+            ...triggeredAlert,
+            id: triggeredAlert.id.toUpperCase(),
+            accountId: ACCOUNT_ID.toUpperCase(),
+        }
+        stub.replies = [[triggeredAlert], [respelled]]
+        seedInstruments(client)
+        renderWatcher(client)
+        await waitFor(() => expect(shownToasts()).toHaveLength(1))
+
+        await advance(POLL_INTERVAL_MS)
+        await waitFor(() => expect(stub.notificationRequests).toBe(2))
+        await servedPollsSettled(stub)
+
+        expect({
+            toasts: shownToasts(),
+            delivered: client
+                .getQueryData<Alert[]>(alertKeys.notifications(ACCOUNT_ID))
+                ?.map((notification) => notification.id),
+        }).toEqual({
+            toasts: ["Alert triggered: EasyTravel Price above 10 (now 10.5)"],
+            delivered: [respelled.id],
+        })
+    })
+
     it("watcher_sameNotificationAfterTabReload_toastsOnce", async () => {
         // Another alert of the account, triggered while the tab reloads. The
         // reloaded page toasts it, so its watcher polled and delivered, and
@@ -643,6 +672,53 @@ describe("AlertNotificationWatcher", () => {
                     hasBeenShown(notificationKey(notification))
                 ),
             }).toEqual({ content: true, toasts: [], recorded: [] })
+        }
+    )
+
+    // A notification of another account breaks the read's contract too, so
+    // the whole poll fails: it toasts nothing, not even the signed-in
+    // account's row beside it, and records nothing as shown.
+    it.each<{ poll: string; beside: Alert[]; field: string }>([
+        { poll: "alone", beside: [], field: "results[0].accountId" },
+        {
+            poll: "after a row of the account",
+            beside: [triggeredAlert],
+            field: "results[1].accountId",
+        },
+    ])(
+        "watcher_otherAccountNotification_showsNoToast ($poll)",
+        async ({ beside, field }) => {
+            const consoleError = vi
+                .spyOn(console, "error")
+                .mockImplementation(() => undefined)
+            const otherAccountAlert: Alert = {
+                ...triggeredAlert,
+                id: "a0000000-0000-4000-8000-000000000004",
+                accountId: OTHER_ACCOUNT_ID,
+            }
+            const polled = [...beside, otherAccountAlert]
+            stub.fallback = polled
+            seedInstruments(client)
+            renderWatcher(client)
+
+            // Ordinary failures keep query-core's default three retries.
+            await advance(DEFAULT_RETRY_BACKOFF_MS)
+            await waitFor(() =>
+                expect(consoleError).toHaveBeenCalledWith(
+                    "[AlertNotificationWatcher] notification poll failed",
+                    expect.objectContaining({
+                        name: "InvalidResponseError",
+                        field,
+                    })
+                )
+            )
+
+            expect({
+                toasts: shownToasts(),
+                recorded: polled.filter((notification) =>
+                    hasBeenShown(notificationKey(notification))
+                ),
+            }).toEqual({ toasts: [], recorded: [] })
         }
     )
 
@@ -986,7 +1062,7 @@ describe("AlertNotificationWatcher", () => {
         {
             transition: "an account switch away and back",
             run: (target) => {
-                sessionStorage.setItem(SESSION_KEY, "2")
+                sessionStorage.setItem(SESSION_KEY, OTHER_ACCOUNT_ID)
                 invalidateOnLogout(target)
                 sessionStorage.setItem(SESSION_KEY, ACCOUNT_ID)
             },

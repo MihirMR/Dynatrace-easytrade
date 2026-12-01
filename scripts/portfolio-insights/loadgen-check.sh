@@ -475,7 +475,6 @@ check_tools() {
         echo "Missing required tools:$missing" >&2
         exit 2
     fi
-    # Bounded like every other Docker call, so an engine that never answers ends the run here.
     hard_timeout "$DOCKER_CALL_TIMEOUT_SECONDS" docker compose version >/dev/null 2>&1 </dev/null || rc=$?
     case "$rc" in
         0) ;;

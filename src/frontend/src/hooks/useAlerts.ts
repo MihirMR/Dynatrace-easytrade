@@ -487,7 +487,7 @@ export function useUpdateAlertEnabledMutation(accountId: string) {
             ctx,
         }: FeatureWrite<UpdateAlertEnabledVariables>) =>
             dispatchFeatureWrite(client, ctx, accountId, (signal) =>
-                updateAlertEnabled(id, enabled, signal)
+                updateAlertEnabled(accountId, id, enabled, signal)
             ),
         onMutate: ({ input: { id }, ctx }) => {
             clearRowError(id)

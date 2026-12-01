@@ -57,10 +57,10 @@ import { FormatterWrapper, ToastWrapper } from "../providers"
 // alerts panel and the flag query have their own suites.
 
 /** The account the page opens with, also stored as the tab's session user. */
-const ACCOUNT_ID = "1"
+const ACCOUNT_ID = "ac000000-0000-4000-8000-000000000001"
 
 /** The account the tab switches to in place while the page stays mounted. */
-const OTHER_ACCOUNT_ID = "2"
+const OTHER_ACCOUNT_ID = "ac000000-0000-4000-8000-000000000002"
 
 const TRAVEL_ID = "c0000000-0000-4000-8000-000000000001"
 const HEALTH_ID = "c0000000-0000-4000-8000-000000000002"

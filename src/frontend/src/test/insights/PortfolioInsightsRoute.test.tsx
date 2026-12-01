@@ -58,11 +58,7 @@ import {
     invalidateOnLogout,
     portfolioKeys,
 } from "../../utils/queryKeys"
-import {
-    FormatterWrapper,
-    ToastWrapper,
-    UserContextWrapper,
-} from "../providers"
+import { FormatterWrapper, ToastWrapper } from "../providers"
 
 // Covers the blocking flag decision of the `/insights` entry loader and the
 // activation check of the shared flag query, through a memory router that
@@ -70,11 +66,11 @@ import {
 // every insights and alert query runs. How the flag read maps each response
 // is covered by portfolioInsightsApi.test.ts.
 
-/** The account `UserContextWrapper` provides. */
-const ACCOUNT_ID = "1"
+/** The account the routed page's user context provides. */
+const ACCOUNT_ID = "ac000000-0000-4000-8000-000000000001"
 
 /** The account a switch during the entry read moves the tab to. */
-const OTHER_ACCOUNT_ID = "2"
+const OTHER_ACCOUNT_ID = "ac000000-0000-4000-8000-000000000002"
 
 const INSTRUMENT_ID = "c0000000-0000-4000-8000-000000000001"
 
@@ -559,13 +555,13 @@ function mountRouter(built: AppRouter): AppRouter {
     router = built
     render(
         <QueryClientProvider client={client}>
-            <UserContextWrapper>
+            <UserContextProvider userId={ACCOUNT_ID} logoutHandler={vi.fn()}>
                 <FormatterWrapper>
                     <ToastWrapper>
                         <RouterProvider router={built} />
                     </ToastWrapper>
                 </FormatterWrapper>
-            </UserContextWrapper>
+            </UserContextProvider>
         </QueryClientProvider>
     )
     return built

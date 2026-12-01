@@ -197,9 +197,9 @@ is_dns_name() {
     ((${#name} <= 253)) && [[ "$name" =~ $re && ! "${name##*.}" =~ $number ]]
 }
 
-# is_ipv6_address TEXT: an unbracketed IPv6 address in RFC 4291 text form. That is one to eight
-# groups of 1 to 4 hex digits, at most one "::" standing for one or more zero groups, and an
-# optional trailing dotted quad that counts as two groups. A zone id is refused.
+# is_ipv6_address TEXT: an unbracketed IPv6 address in RFC 4291 text form. That is eight groups
+# of 1 to 4 hex digits once at most one "::", standing for one or more zero groups, is expanded.
+# The last two groups may be written as a dotted quad. A zone id is refused.
 is_ipv6_address() {
     local hex='[0123456789ABCDEFabcdef]{1,4}'
     local re="^${hex}(:${hex})*\$"
@@ -418,8 +418,9 @@ if ! RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pi-e2e.XXXXXX")"; then
     echo "Could not create a run directory under ${TMPDIR:-/tmp}." >&2
     exit 2
 fi
-# The fixture, the only file that holds the passwords, and the raw response bytes stay out of
-# the run and evidence directories: in a directory only this user can read, removed on exit.
+# The fixture, the only file the script writes the passwords to, and the raw response files,
+# which may copy a reflected one, stay out of the run and evidence directories: in a directory
+# only this user can read, removed on exit.
 if ! PRIVATE_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/pi-e2e-private.XXXXXX")"; then
     echo "Could not create a private working directory under ${TMPDIR:-/tmp}." >&2
     rmdir "$RUN_DIR"
@@ -552,7 +553,10 @@ transport_reason() {
 # curl messages are kept in the private directory only, never in the run directory. A request
 # takes at most HTTP_TIMEOUT_SECONDS, and inside a poll no longer than the time left to its
 # deadline, PROBE_DEADLINE less the clock, as poll reads it; with none left, the clock at
-# PROBE_DEADLINE or later, it is not sent and reads as a transport error.
+# PROBE_DEADLINE or later, it is not sent and reads as a transport error. The transport is fixed
+# whatever the caller's environment: no curlrc and no proxy variable applies, only an http or
+# https URL is fetched, and a redirect comes back as its own 3xx, never followed. curl honours
+# --disable, which skips every curlrc, only as its first argument, so it leads the arguments.
 http() {
     local method="$1" url="$2" out rc=0 limit="$HTTP_TIMEOUT_SECONDS" left
     : >"$PRIVATE_DIR/body"
@@ -571,7 +575,8 @@ http() {
             limit=$left
         fi
     fi
-    local args=(-sS --max-time "$limit" -X "$method"
+    local args=(--disable -sS --max-time "$limit" -X "$method"
+        --proto '=http,https' --max-redirs 0 --noproxy '*'
         -o "$PRIVATE_DIR/body" -D "$PRIVATE_DIR/headers" -w '%{http_code} %{content_type}'
         -H 'Accept: application/json')
     if [[ $# -ge 3 ]]; then
@@ -603,7 +608,8 @@ http() {
 # after it, and runs FILTER again on a second document, so a valid body followed by anything
 # would pass as that body. Slurped, FILTER runs only once all of JSON parses, and only on a lone
 # document. FILTER keeps lines of its own, so it may begin with def and end with a comment.
-# Carriage returns and NUL bytes, which no shell variable holds, are dropped from the output.
+# The output drops every carriage return, since jq on Windows writes CRLF line ends, and every
+# NUL byte, since no shell variable can hold one.
 jget() {
     local out nl=$'\n'
     local program="if length == 1 then .[0] | ($nl$1$nl) else empty end"
@@ -1015,9 +1021,12 @@ random_guid() {
 }
 
 # random_secret: a throwaway password for a fixture account, Pi- and 16 bytes of the operating
-# system's cryptographic random source as 32 hex digits. It is written only to the fixture and
-# sent only in the signup body; the browser check reads it from the fixture to log in as that
-# account. Fails, printing nothing, when /dev/urandom cannot supply them.
+# system's cryptographic random source as 32 hex digits. Fails, printing nothing, when
+# /dev/urandom cannot supply them. Requests carry the password only in the account's signup
+# body, which reaches curl on stdin, and in the browser check's logins as that account, which
+# read it from the fixture. The script writes it only to the fixture; a response reflecting it
+# can leave a copy in the raw response files beside the fixture. Both sit in the private directory
+# only this user can open, which the exit cleanup removes, failing its check if it cannot.
 random_secret() {
     local hex
     if ! hex="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" || [[ ! "$hex" =~ ^[0-9a-f]{32}$ ]]; then
@@ -1834,9 +1843,9 @@ restore_run_stdout() {
 
 # shellcheck disable=SC2329 # Invoked by the INT and TERM trap that on_signal and cleanup set.
 # on_cleanup_signal: an interrupt once the run is ending, from on_signal's exit on and while
-# cleanup runs. The remaining requests are abandoned, but the private directory is still
-# removed and the run still ends with a cleanup verdict and the SUMMARY line, on the run's
-# stdout. Further interrupts are ignored, so it runs once.
+# cleanup runs. The remaining requests are abandoned. It attempts to remove the fixture and the
+# private directory, and its cleanup FAIL names any private artifact left; it still ends with
+# the SUMMARY line on the run's stdout. Further interrupts are ignored, so it runs once.
 on_cleanup_signal() {
     trap '' INT TERM
     restore_run_stdout
@@ -1855,8 +1864,6 @@ cleanup() {
     local rc=$? remaining problems="" switched
     # An exit inside a poll would leave its deadline in scope and cut cleanup's requests short.
     local PROBE_DEADLINE=""
-    # A second interrupt abandons the remaining requests, but never leaves the passwords behind
-    # and still ends the run with a cleanup verdict and the SUMMARY line.
     trap on_cleanup_signal INT TERM
     trap - EXIT
     # The exit may have come from inside a function writing to a working file.
@@ -2025,20 +2032,15 @@ readiness_once() {
 }
 
 # verify_target_project CHECK: proves, read-only and before the run changes anything, that
-# BASE_URL is served by the reverse-proxy service of PROJECT, so every request through BASE_URL
-# and every Docker call of the run address one stack. It sends both readyz endpoints a GET whose
-# query carries a nonce of 16 random bytes, then reads the project's reverse-proxy log for an
-# access line of each request with status 200. The log is read every TARGET_STEP_SECONDS until
-# TARGET_TIMEOUT_SECONDS have passed, each read bounded by the smaller of
-# LOG_PROBE_TIMEOUT_SECONDS and the time left, and none started once that time is up. Both lines
-# found: PASS CHECK. Otherwise FAIL CHECK, and abort ends the run: no nonce, a probe that does
-# not answer 200, a log read that fails, a log read cut off at its own bound
-# LOG_PROBE_TIMEOUT_SECONDS or before Docker answered any read of the check (Docker did not
-# answer), or no such line by the deadline, as when BASE_URL belongs to another stack. Only once
-# Docker has answered a read without both lines does a later read bounded by the time left and
-# cut off mean the deadline passed rather than that Docker did not answer: it ends the check
-# with the no-such-line reason, noting the cut-off. No reason quotes the log or a response. The
-# text is identical in e2e.sh, perf.sh and loadgen-check.sh.
+# BASE_URL is served by the reverse-proxy service of PROJECT, so every request and Docker call of
+# the run address one stack. It sends both readyz endpoints a GET whose query carries a random
+# nonce and needs an access line of each with status 200 in that project's reverse-proxy log:
+# PASS CHECK, otherwise FAIL CHECK, and abort ends the run. The log is read every
+# TARGET_STEP_SECONDS until TARGET_TIMEOUT_SECONDS have passed, each read bounded by the smaller
+# of LOG_PROBE_TIMEOUT_SECONDS and the time left. A read cut off at its own bound, or before
+# Docker has answered any read, means Docker did not answer; one cut off at the time left after
+# Docker has answered means the deadline passed, reported as no such line. Its body is
+# byte-identical to the copies in perf.sh and loadgen-check.sh, which harness-test.sh checks.
 verify_target_project() {
     local check="$1" nonce since path deadline left limit lines line rest found rc cut="" answered=0
     local status_re='^[0-9.]+" 200 '
@@ -2688,7 +2690,6 @@ step7_errors() {
     # The valid body without its closing brace.
     http PATCH "$ALERTS_URL/$temp" '{"enabled":true'
     expect_error "step 7 PATCH malformed JSON 400" 400 problem
-    # A JSON string, not a boolean.
     http PATCH "$ALERTS_URL/$temp" '{"enabled":"true"}'
     expect_error "step 7 PATCH quoted enabled \"true\" 400" 400 problem
     if ! delete_alert "$temp"; then

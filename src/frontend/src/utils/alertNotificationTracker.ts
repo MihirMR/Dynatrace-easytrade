@@ -13,12 +13,16 @@ export const NOTIFIED_STORAGE_KEY = "portfolio-insights.notified"
 /**
  * Identifies one notification: the current arming of one alert of one
  * account. A re-armed alert has a new `armingRevision`, so its next trigger
- * is a new key and toasts again.
+ * is a new key and toasts again. The account and alert ids are lowercased:
+ * GUIDs compare case-insensitively and the alerts API accepts a reply that
+ * spells them in either case, so every spelling of one arming makes one key
+ * and toasts once. The broker writes lowercase ids, so the keys of its
+ * replies keep the ids exactly as written.
  */
 export function notificationKey(
     alert: Pick<Alert, "accountId" | "id" | "armingRevision">
 ): string {
-    return `${alert.accountId}:${alert.id}:${alert.armingRevision}`
+    return `${alert.accountId.toLowerCase()}:${alert.id.toLowerCase()}:${alert.armingRevision}`
 }
 
 /**

@@ -13,8 +13,8 @@
 #   - step 12: the listings and untriggered state its acknowledge is compared on, the
 #     diagnostic of a changed row, which keeps both rows off every jq command line, and the
 #     provenance and persistence of the browser's acknowledgement;
-#   - http's transport errors, the exact 403 oracle, the jq verdict and lookup helpers, and
-#     random GUIDs;
+#   - http's transport errors and its fixed curl transport, the exact 403 oracle, the jq verdict
+#     and lookup helpers, and random GUIDs;
 #   - the EXIT cleanup's flag switching, restore and failure paths, its reconciliation of
 #     uncertain creates and of an unusable inventory, and bounded polling.
 # scripts/portfolio-insights/e2e-credentials-test.sh covers the passwords, the private directory
@@ -28,13 +28,15 @@
 # records every request, node stands in for the browser check, and date and sleep run a fake
 # clock. docker is a script first on PATH, because e2e.sh runs its log reads under timeout(1):
 # it records each log read and serves a canned broker log. One step-12 case also puts first on
-# PATH a jq that records its arguments. No request leaves the host, no call reaches a Docker
-# engine and no time passes.
+# PATH a jq that records its arguments. The transport cases alone run http on the real curl,
+# against a local file, or a target and a proxy on 127.0.0.1 that the real node serves under
+# timeout(1). No request or name lookup leaves the host, no call reaches a Docker engine and no
+# case sleeps.
 #
 # Usage: scripts/portfolio-insights/e2e-test.sh
 #   --help  Show this help and exit
 #
-# Needs bash, jq, coreutils, grep and sed only: no docker, node, network or running stack.
+# Needs bash, jq, curl, node, coreutils, grep and sed: no docker, network or running stack.
 # Prints one PASS or FAIL line per case and a final SUMMARY line. Exits 0 when every case
 # passes, 1 when any case fails, and 2 on a usage error or a missing tool. Every temporary file
 # lives in one private directory, removed on exit.
@@ -75,10 +77,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if ! command -v jq >/dev/null 2>&1; then
-    echo "jq is required on PATH." >&2
-    exit 2
-fi
+for tool in jq curl node; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "$tool is required on PATH." >&2
+        exit 2
+    fi
+done
 if [[ ! -f "$E2E" ]]; then
     echo "The script under test is missing: $E2E" >&2
     exit 2
@@ -291,7 +295,7 @@ curl() {
                 data=1
                 shift 2
                 ;;
-            --max-time | -w | -H) shift 2 ;;
+            --max-time | --max-redirs | --noproxy | --proto | -w | -H) shift 2 ;;
             -*) shift ;;
             *)
                 url="$1"
@@ -2186,6 +2190,269 @@ test_http_pollDeadline_boundsRequestOrSendsNothing() {
     conclude "http_pollDeadline_boundsRequestOrSendsNothing"
 }
 
+# The loopback responder the transport cases run on the real node: a target and a proxy, both on
+# 127.0.0.1, so no request and no name lookup leaves the host. Once both listen it prints
+# "TARGET_PORT PROXY_PORT". The target logs each request to the file its first argument names
+# as "METHOD PATH[ ambient] [BODY]", ambient marking an X-Ambient header, then answers /followed
+# with a 200 and any other path with a 302 to /followed, both with a JSON body. The proxy logs
+# each request it receives, CONNECT included, as "METHOD TARGET" to the file its second argument
+# names, TARGET in the absolute form a proxied request carries, and answers every one with a 502
+# and forwards none. It exits once its stdin closes.
+TRANSPORT_RESPONDER_JS='const http = require("http");
+const fs = require("fs");
+const target = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+        const ambient = req.headers["x-ambient"] === undefined ? "" : " ambient";
+        const body = Buffer.concat(chunks).toString("latin1");
+        const line = req.method + " " + req.url + ambient + " [" + body + "]\n";
+        fs.appendFileSync(process.argv[1], line);
+        if (req.url === "/followed") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end("{\"followed\":true}");
+        } else {
+            res.writeHead(302, { Location: "/followed", "Content-Type": "application/json" });
+            res.end("{\"redirected\":true}");
+        }
+    });
+});
+const proxied = (req) => fs.appendFileSync(process.argv[2], req.method + " " + req.url + "\n");
+const proxy = http.createServer((req, res) => {
+    proxied(req);
+    req.resume();
+    req.on("end", () => {
+        res.writeHead(502, { "Content-Type": "application/json" });
+        res.end("{\"proxied\":false}");
+    });
+});
+proxy.on("connect", (req, socket) => {
+    proxied(req);
+    socket.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+});
+let listening = 0;
+const ready = () => {
+    listening += 1;
+    if (listening === 2) {
+        process.stdout.write(target.address().port + " " + proxy.address().port + "\n");
+    }
+};
+target.listen(0, "127.0.0.1", ready);
+proxy.listen(0, "127.0.0.1", ready);
+process.stdin.on("end", () => process.exit(0));
+process.stdin.resume();'
+# Bounds on the responder's waits. They never pace a case: each only turns a responder that
+# stalls into a FAIL with its reason. It has TRANSPORT_READY_SECONDS to print its ports and
+# TRANSPORT_EXIT_SECONDS to exit once its stdin closes; when either passes it is sent TERM.
+# timeout(1) also ends it once the case has had all the time its requests can take, and KILL
+# follows TERM by TRANSPORT_KILL_SECONDS, so every path ends with the responder reaped.
+TRANSPORT_READY_SECONDS=30
+TRANSPORT_EXIT_SECONDS=30
+TRANSPORT_KILL_SECONDS=5
+
+# native_path PATH: PATH as a native curl reads it inside a curlrc or a URL, where Git Bash's
+# argument conversion never reaches: the Windows form where cygpath exists, PATH elsewhere.
+native_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+# isolate_real_curl: for the rest of the subshell it runs in, http reaches the real curl, which
+# finds no proxy variable and no curlrc: each home directory curl reads one from is the case's
+# empty home directory.
+isolate_real_curl() {
+    unset -f curl
+    unset CURL_HOME XDG_CONFIG_HOME ALL_PROXY all_proxy HTTP_PROXY http_proxy HTTPS_PROXY \
+        https_proxy NO_PROXY no_proxy
+    mkdir -p "$CASE_DIR/home"
+    export HOME="$CASE_DIR/home" USERPROFILE="$CASE_DIR/home" APPDATA="$CASE_DIR/home"
+    PROBE_DEADLINE=""
+}
+
+# trace_of: written when the case's curlrc trace file exists, none otherwise.
+trace_of() {
+    if [[ -e "$CASE_DIR/trace" ]]; then
+        echo written
+    else
+        echo none
+    fi
+}
+
+# http under each ambient curl setting, a curlrc or a proxy variable: each request, without and
+# with a body, reaches the target directly, never the proxy, without the curlrc's header or
+# trace file, and its 302 comes back unfollowed. Plain curl under the same setting obeys it, its
+# request reaching the proxy under a proxy setting, so no row passes on a setting this curl
+# never reads.
+test_http_ambientCurlSettings_sendsDirectlyWithoutFollowingRedirect() {
+    local row name variable file directives plain route trace_path served proxied ports read_rc
+    local origin proxy_url via lifetime line stopped="" status stderr_text
+    local server_pid server_in server_out server_err="$TEST_TMP/responder.err"
+    local redirected='302 application/json [] [{"redirected":true}]'
+    local direct="GET $redirected; POST $redirected; served [GET /start [], POST /start [{\"a\":1}]]"
+    direct="$direct; proxied []"
+    # name|variable|curlrc file in the directory the variable names, empty for a proxy
+    # variable|its directives|plain curl's exit status, final status and trace file|where plain
+    # curl's request went: direct to the target, or to the proxy
+    local -a rows=(
+        "redirect curlrc in CURL_HOME|CURL_HOME|.curlrc|follow|0 200 written|direct"
+        "proxy curlrc in CURL_HOME|CURL_HOME|.curlrc|proxy|0 502 written|proxy"
+        "redirect curlrc in HOME|HOME|.curlrc|follow|0 200 written|direct"
+        "redirect curlrc in XDG_CONFIG_HOME|XDG_CONFIG_HOME|curlrc|follow|0 200 written|direct"
+        "ALL_PROXY|ALL_PROXY|||0 502 none|proxy"
+        "all_proxy|all_proxy|||0 502 none|proxy"
+        "http_proxy|http_proxy|||0 502 none|proxy"
+    )
+    case "$(uname -s)" in
+        MINGW* | MSYS* | CYGWIN*)
+            rows+=(
+                "redirect _curlrc in CURL_HOME|CURL_HOME|_curlrc|follow|0 200 written|direct"
+                "redirect _curlrc in HOME|HOME|_curlrc|follow|0 200 written|direct"
+                "redirect curlrc in USERPROFILE|USERPROFILE|.curlrc|follow|0 200 written|direct"
+                "redirect _curlrc in APPDATA|APPDATA|_curlrc|follow|0 200 written|direct"
+                "HTTP_PROXY|HTTP_PROXY|||0 502 none|proxy"
+            )
+            ;;
+    esac
+    served="$TEST_TMP/responder-served"
+    proxied="$TEST_TMP/responder-proxied"
+    : >"$served"
+    : >"$proxied"
+    # Three requests a row, each within HTTP_TIMEOUT_SECONDS, after the time to start and before
+    # the time to exit.
+    lifetime=$((TRANSPORT_READY_SECONDS + ${#rows[@]} * 3 * HTTP_TIMEOUT_SECONDS
+        + TRANSPORT_EXIT_SECONDS))
+    # exec makes the coprocess timeout(1) itself, so TERM to its pid reaches the responder.
+    coproc RESPONDER {
+        exec timeout -k "$TRANSPORT_KILL_SECONDS" "$lifetime" node -e "$TRANSPORT_RESPONDER_JS" \
+            "$served" "$proxied" 2>"$server_err"
+    }
+    server_pid=$RESPONDER_PID
+    server_out=${RESPONDER[0]}
+    server_in=${RESPONDER[1]}
+    ports=""
+    read_rc=0
+    IFS= read -t "$TRANSPORT_READY_SECONDS" -r ports <&"$server_out" || read_rc=$?
+    ports="${ports%$'\r'}"
+    if [[ "$ports" =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
+        origin="http://127.0.0.1:${BASH_REMATCH[1]}"
+        proxy_url="http://127.0.0.1:${BASH_REMATCH[2]}"
+        for row in "${rows[@]}"; do
+            IFS='|' read -r name variable file directives plain route <<<"$row"
+            new_run
+            : >"$served"
+            : >"$proxied"
+            mkdir "$CASE_DIR/ambient"
+            trace_path="$(native_path "$CASE_DIR/trace")"
+            case "$directives" in
+                follow)
+                    printf 'location\nheader = "X-Ambient: injected"\ntrace-ascii = "%s"\n' \
+                        "$trace_path" >"$CASE_DIR/ambient/$file"
+                    ;;
+                proxy)
+                    printf 'proxy = "%s"\ntrace-ascii = "%s"\n' "$proxy_url" "$trace_path" \
+                        >"$CASE_DIR/ambient/$file"
+                    ;;
+            esac
+            (
+                isolate_real_curl
+                if [[ -n "$file" ]]; then
+                    export "$variable=$CASE_DIR/ambient"
+                else
+                    export "$variable=$proxy_url"
+                fi
+                http GET "$origin/start"
+                printf 'GET %s %s [%s] [%s]; ' "$HTTP_STATUS" "$HTTP_CTYPE" "$HTTP_ERROR" \
+                    "$HTTP_BODY"
+                http POST "$origin/start" '{"a":1}'
+                printf 'POST %s %s [%s] [%s]; ' "$HTTP_STATUS" "$HTTP_CTYPE" "$HTTP_ERROR" \
+                    "$HTTP_BODY"
+                served_text="$(file_text "$served")"
+                proxied_text="$(file_text "$proxied")"
+                printf 'served [%s]; proxied [%s]; trace %s; ' "${served_text//$'\n'/, }" \
+                    "${proxied_text//$'\n'/, }" "$(trace_of)"
+                rc=0
+                status="$(curl -sS --max-time "$HTTP_TIMEOUT_SECONDS" -o /dev/null \
+                    -w '%{http_code}' "$origin/start" 2>/dev/null)" || rc=$?
+                proxied_text="$(file_text "$proxied")"
+                printf 'plain curl %s %s %s proxied [%s]' "$rc" "$status" "$(trace_of)" \
+                    "${proxied_text//$'\n'/, }"
+            ) >"$CASE_DIR/out" 2>"$CASE_DIR/err"
+            via=""
+            if [[ "$route" == proxy ]]; then
+                via="GET $origin/start"
+            fi
+            row_is "$name" "$(file_text "$CASE_DIR/out")" \
+                "$direct; trace none; plain curl $plain proxied [$via]"
+        done
+    elif [[ $read_rc -gt 128 ]]; then
+        stopped="the responder printed no ports within $TRANSPORT_READY_SECONDS s"
+    else
+        stopped="the responder printed [$ports], not its ports"
+    fi
+    exec {server_in}>&-
+    if [[ -z "$stopped" ]]; then
+        # Its stdout ends once the responder, and timeout(1) with it, has exited.
+        read_rc=0
+        IFS= read -t "$TRANSPORT_EXIT_SECONDS" -r line <&"$server_out" || read_rc=$?
+        if [[ $read_rc -gt 128 ]]; then
+            stopped="the responder had not exited $TRANSPORT_EXIT_SECONDS s after its stdin closed"
+        fi
+    fi
+    if [[ -n "$stopped" ]]; then
+        kill -TERM "$server_pid" 2>/dev/null || true
+    fi
+    exec {server_out}<&-
+    status=0
+    wait "$server_pid" || status=$?
+    stderr_text="$(file_text "$server_err")"
+    if [[ -n "$stopped" ]]; then
+        reasons+=("$stopped; sent TERM, it ended with status $status${stderr_text:+: $stderr_text}")
+    elif [[ $status -ne 0 ]]; then
+        reasons+=("the responder exited with status $status${stderr_text:+: $stderr_text}")
+    fi
+    conclude "http_ambientCurlSettings_sendsDirectlyWithoutFollowingRedirect"
+}
+
+# http fetches only http and https URLs: a file URL to a readable file, without and with a
+# body, ends as curl exit 1 with nothing in the body file, where plain curl reads the file.
+# The real node builds the URL, percent-encoding the path, so a space or other reserved
+# character in TMPDIR still makes a valid URL.
+test_http_fileUrl_refusedWithEmptyBody() {
+    local row name method body native url
+    # name|method|body, empty for none
+    local -a rows=(
+        "without a body|GET|"
+        "with a body|POST|{\"a\":1}"
+    )
+    for row in "${rows[@]}"; do
+        IFS='|' read -r name method body <<<"$row"
+        new_run
+        printf 'local file' >"$CASE_DIR/local"
+        native="$(native_path "$CASE_DIR/local")"
+        if ! url="$(command node -e \
+            'process.stdout.write(require("url").pathToFileURL(process.argv[1]).href)' \
+            "$native" 2>"$CASE_DIR/url-err")"; then
+            reasons+=("$name: node made no file URL of $native: $(file_text "$CASE_DIR/url-err")")
+            continue
+        fi
+        (
+            isolate_real_curl
+            http "$method" "$url" ${body:+"$body"}
+            printf '%s [%s] body file [%s]; ' "$HTTP_STATUS" "$HTTP_ERROR" \
+                "$(file_text "$PRIVATE_DIR/body")"
+            rc=0
+            curl -sS -o "$CASE_DIR/plain" "$url" 2>/dev/null || rc=$?
+            printf 'plain curl %s [%s]' "$rc" "$(file_text "$CASE_DIR/plain")"
+        ) >"$CASE_DIR/out" 2>"$CASE_DIR/err"
+        row_is "$name" "$(file_text "$CASE_DIR/out")" \
+            "000 [curl exit 1] body file []; plain curl 0 [local file]"
+    done
+    conclude "http_fileUrl_refusedWithEmptyBody"
+}
+
 test_expectForbidden_response_passesOnlyExact403() {
     local row name status ctype body expected shown
     # name|status|content type|body|PASS or FAIL|for a FAIL, the media type its reason shows
@@ -3153,6 +3420,8 @@ test_step12UntriggeredAck_changedRow_namesFieldsWithoutRowsInJqArguments
 test_step12UntriggeredAck_browserReport_acceptsOnlyThisRunsAcknowledgement
 test_http_transportError_reportsStatus000WithFixedReason
 test_http_pollDeadline_boundsRequestOrSendsNothing
+test_http_ambientCurlSettings_sendsDirectlyWithoutFollowingRedirect
+test_http_fileUrl_refusedWithEmptyBody
 test_expectForbidden_response_passesOnlyExact403
 test_expectForbidden_createdInstead_failsAndOwnsId
 test_expectForbidden_postUncertain_heldAndJournaled

@@ -132,6 +132,32 @@ it.each<{ scenario: string; other: Alert }>([
     expect(tracker.hasBeenShown(tracker.notificationKey(other))).toBe(false)
 })
 
+/** An arming as the broker writes it: both ids lowercase GUIDs. */
+const guidAlert: Alert = {
+    ...alert,
+    accountId: "d0000000-0000-4000-8000-00000000000a",
+}
+
+// GUIDs compare case-insensitively and the alerts API accepts either case, so
+// a spelling that differs only in letter case names the same arming.
+it.each<{ scenario: string; respelled: Alert }>([
+    {
+        scenario: "alert id",
+        respelled: { ...guidAlert, id: guidAlert.id.toUpperCase() },
+    },
+    {
+        scenario: "account id",
+        respelled: {
+            ...guidAlert,
+            accountId: guidAlert.accountId.toUpperCase(),
+        },
+    },
+])("notificationKey_guidLetterCase_sameKey ($scenario)", ({ respelled }) => {
+    expect(tracker.notificationKey(respelled)).toBe(
+        tracker.notificationKey(guidAlert)
+    )
+})
+
 it("tracker_storage_usesSessionStorageKey", async () => {
     tracker.markShown(tracker.notificationKey(alert))
     await nextRun()

@@ -20,11 +20,8 @@ import {
 } from "@tanstack/react-query"
 import { AlertNotificationWatcher } from "../../components/insights/AlertNotificationWatcher"
 import { AlertsPanel } from "../../components/insights/AlertsPanel"
-import {
-    FormatterWrapper,
-    ToastWrapper,
-    UserContextWrapper,
-} from "../providers"
+import { UserContextProvider } from "../../contexts/UserContext/context"
+import { FormatterWrapper, ToastWrapper } from "../providers"
 import { ApiError } from "../../api/http"
 import type { Alert } from "../../api/alerts/types"
 import type { Instrument } from "../../api/instrument/types"
@@ -41,6 +38,12 @@ import {
 // that a repeated submit sends one create, and where focus goes when panel
 // feedback is dismissed or an action settles.
 // Mutation outcomes themselves are covered by AlertMutations.test.tsx.
+
+/** The account the panel is rendered for and the tab is signed in as. */
+const ACCOUNT_ID = "ac000000-0000-4000-8000-000000000001"
+
+/** The account a case switches the panel and the tab to. */
+const OTHER_ACCOUNT_ID = "ac000000-0000-4000-8000-000000000002"
 
 const INSTRUMENT_ID = "c0000000-0000-4000-8000-000000000001"
 
@@ -65,7 +68,7 @@ const instruments: Instrument[] = [
 
 const armedAlert: Alert = {
     id: "a1000000-0000-4000-8000-000000000001",
-    accountId: "1",
+    accountId: ACCOUNT_ID,
     instrumentId: INSTRUMENT_ID,
     type: "TARGET_PRICE",
     direction: "ABOVE",
@@ -101,17 +104,17 @@ const secondTriggeredAlert: Alert = {
 const otherAccountAlert: Alert = {
     ...armedAlert,
     id: "b2000000-0000-4000-8000-000000000001",
-    accountId: "2",
+    accountId: OTHER_ACCOUNT_ID,
 }
 
 const ROW_NOT_FOUND_MESSAGE = "This alert no longer exists."
 const GENERIC_MESSAGE = "Something went wrong. Please try again later."
 
 const BROKER = `${window.location.origin}/broker-service/v1`
-const LIST_URL = `${BROKER}/alerts?accountId=1`
-const NOTIFICATIONS_URL = `${BROKER}/alerts/notifications?accountId=1&unacknowledged=true`
-const OTHER_LIST_URL = `${BROKER}/alerts?accountId=2`
-const OTHER_NOTIFICATIONS_URL = `${BROKER}/alerts/notifications?accountId=2&unacknowledged=true`
+const LIST_URL = `${BROKER}/alerts?accountId=${ACCOUNT_ID}`
+const NOTIFICATIONS_URL = `${BROKER}/alerts/notifications?accountId=${ACCOUNT_ID}&unacknowledged=true`
+const OTHER_LIST_URL = `${BROKER}/alerts?accountId=${OTHER_ACCOUNT_ID}`
+const OTHER_NOTIFICATIONS_URL = `${BROKER}/alerts/notifications?accountId=${OTHER_ACCOUNT_ID}&unacknowledged=true`
 
 type StubResponse = { status: number; body?: unknown }
 type Handler = () => StubResponse | Promise<StubResponse>
@@ -202,7 +205,7 @@ function panelFor(accountId: string) {
 }
 
 function renderPanel() {
-    return render(panelFor("1"))
+    return render(panelFor(ACCOUNT_ID))
 }
 
 function elementBySelector(selector: string): HTMLElement {
@@ -260,7 +263,8 @@ type RowAction = {
     first: Alert
     second: Alert
     request: (alertId: string) => string
-    success: StubResponse
+    /** The broker's answer when the action on `alert` succeeds. */
+    success: (alert: Alert) => StubResponse
     start: (user: User, alertId: string) => Promise<void>
     selector: (alertId: string) => string
     /** How panel feedback names `first` once its row is gone. */
@@ -278,7 +282,8 @@ const updateAction: RowAction = {
     first: armedAlert,
     second: triggeredAlert,
     request: (alertId) => `PATCH ${BROKER}/alerts/${alertId}`,
-    success: { status: 200, body: armedAlert },
+    // The snapshot names the alert the PATCH addressed, as the broker's does.
+    success: (alert) => ({ status: 200, body: alert }),
     start: (user, alertId) =>
         clickIn(user, rowOf(alertId), "button.alert-toggle"),
     selector: rowSelector,
@@ -290,7 +295,7 @@ const deleteAction: RowAction = {
     first: armedAlert,
     second: triggeredAlert,
     request: (alertId) => `DELETE ${BROKER}/alerts/${alertId}`,
-    success: { status: 204 },
+    success: () => ({ status: 204 }),
     start: (user, alertId) =>
         clickIn(user, rowOf(alertId), "button.alert-delete"),
     selector: rowSelector,
@@ -302,7 +307,7 @@ const acknowledgeAction: RowAction = {
     first: triggeredAlert,
     second: secondTriggeredAlert,
     request: (alertId) => `POST ${BROKER}/alerts/${alertId}/acknowledge`,
-    success: { status: 204 },
+    success: () => ({ status: 204 }),
     start: (user, alertId) =>
         clickIn(user, notificationOf(alertId), "button.alert-acknowledge"),
     selector: notificationSelector,
@@ -363,7 +368,7 @@ const contextEnds: [string, ContextEnd][] = [
         (target) => {
             sessionStorage.removeItem("user-id")
             invalidateOnLogout(target)
-            sessionStorage.setItem("user-id", "1")
+            sessionStorage.setItem("user-id", ACCOUNT_ID)
         },
     ],
 ]
@@ -375,7 +380,9 @@ const contextEnds: [string, ContextEnd][] = [
 async function unmountWhileFirstRowPending(action: RowAction): Promise<void> {
     stubFetch({
         ...bothRowsHandlers(),
-        [action.request(action.first.id)]: heldHandler(action.success),
+        [action.request(action.first.id)]: heldHandler(
+            action.success(action.first)
+        ),
     })
     const user = userEvent.setup({ delay: null })
     const { unmount } = renderPanel()
@@ -717,12 +724,12 @@ const removalFocusCases: RemovalFocusCase[] = [
     },
 ]
 
-/** Resolves once the panel shows the loaded list of account "2". */
+/** Resolves once the panel shows the loaded list of `OTHER_ACCOUNT_ID`. */
 async function waitForOtherAccountList(): Promise<void> {
     await waitFor(() => {
-        expect(client.getQueryState(alertKeys.list("2"))?.status).toBe(
-            "success"
-        )
+        expect(
+            client.getQueryState(alertKeys.list(OTHER_ACCOUNT_ID))?.status
+        ).toBe("success")
         expect(document.querySelector("ul#alerts-list")).not.toBeNull()
     })
 }
@@ -739,7 +746,7 @@ function FetchingProbe({ queryKey }: { queryKey: QueryKey }) {
 
 describe("AlertsPanel", () => {
     beforeEach(() => {
-        sessionStorage.setItem("user-id", "1")
+        sessionStorage.setItem("user-id", ACCOUNT_ID)
         // Retries keep their count but run without the back-off delay.
         client = new QueryClient({
             defaultOptions: { queries: { retryDelay: 0 } },
@@ -842,13 +849,13 @@ describe("AlertsPanel", () => {
         [
             "list",
             LIST_URL,
-            alertKeys.list("1"),
+            alertKeys.list(ACCOUNT_ID),
             "Could not load alerts. Please try again later.",
         ],
         [
             "notifications",
             NOTIFICATIONS_URL,
-            alertKeys.notifications("1"),
+            alertKeys.notifications(ACCOUNT_ID),
             "Could not load notifications. Please try again later.",
         ],
     ])(
@@ -859,7 +866,10 @@ describe("AlertsPanel", () => {
             render(
                 <QueryClientProvider client={client}>
                     <FormatterWrapper>
-                        <AlertsPanel accountId="1" instruments={instruments} />
+                        <AlertsPanel
+                            accountId={ACCOUNT_ID}
+                            instruments={instruments}
+                        />
                         <FetchingProbe queryKey={queryKey} />
                     </FormatterWrapper>
                 </QueryClientProvider>
@@ -910,7 +920,9 @@ describe("AlertsPanel", () => {
             .mock.calls.find(
                 ([message]) => message === "[AlertsPanel] could not load alerts"
             )?.[1] as Error & { status?: number; endpoint?: string }
-        const queryError = client.getQueryState(alertKeys.list("1"))?.error
+        const queryError = client.getQueryState(
+            alertKeys.list(ACCOUNT_ID)
+        )?.error
 
         expect({
             logged: {
@@ -918,7 +930,9 @@ describe("AlertsPanel", () => {
                 status: logged.status,
                 endpoint: logged.endpoint,
                 message: logged.message,
-                stackHasAccountId: (logged.stack ?? "").includes("accountId=1"),
+                stackHasAccountId: (logged.stack ?? "").includes(
+                    `accountId=${ACCOUNT_ID}`
+                ),
             },
             queryError: {
                 isApiError: queryError instanceof ApiError,
@@ -1004,7 +1018,7 @@ describe("AlertsPanel", () => {
                 screen.queryByText(
                     "Could not load alerts. Please try again later."
                 ) !== null,
-            leaked: [marker, "accountId=1"].filter((part) =>
+            leaked: [marker, `accountId=${ACCOUNT_ID}`].filter((part) =>
                 shown.includes(part)
             ),
         }).toEqual({
@@ -1087,8 +1101,8 @@ describe("AlertsPanel", () => {
     )(
         "alertsPanel_overlappingRowActions_keepEachRowPendingUntilItsOwnResponse (%s, %s settles first)",
         async (_kind, settlesFirst, action) => {
-            const firstHeld = heldResponse(action.success)
-            const secondHeld = heldResponse(action.success)
+            const firstHeld = heldResponse(action.success(action.first))
+            const secondHeld = heldResponse(action.success(action.second))
             stubFetch({
                 ...bothRowsHandlers(),
                 [action.request(action.first.id)]: firstHeld.handler,
@@ -1224,7 +1238,9 @@ describe("AlertsPanel", () => {
             stubFetch({
                 ...bothRowsHandlers(),
                 [action.request(action.first.id)]: () => ({ status: 500 }),
-                [action.request(action.second.id)]: heldHandler(action.success),
+                [action.request(action.second.id)]: heldHandler(
+                    action.success(action.second)
+                ),
             })
             const user = userEvent.setup({ delay: null })
             renderPanel()
@@ -1251,7 +1267,7 @@ describe("AlertsPanel", () => {
         "alertsPanel_sameActionRestartsOnFailedRow_clearsItsError (%s)",
         async (_kind, action) => {
             const id = action.first.id
-            const retry = heldResponse(action.success)
+            const retry = heldResponse(action.success(action.first))
             let failed = false
             stubFetch({
                 ...bothRowsHandlers(),
@@ -1286,7 +1302,7 @@ describe("AlertsPanel", () => {
             stubFetch({
                 ...bothRowsHandlers(),
                 [failing.request(id)]: () => ({ status: 500 }),
-                [next.request(id)]: heldHandler(next.success),
+                [next.request(id)]: heldHandler(next.success(failing.first)),
             })
             const user = userEvent.setup({ delay: null })
             renderPanel()
@@ -1785,7 +1801,7 @@ describe("AlertsPanel", () => {
     it.each(rowActions)(
         "alertsPanel_focusMovedWhileRowActionPending_keepsFocus (%s)",
         async (_kind, action) => {
-            const held = heldResponse(action.success)
+            const held = heldResponse(action.success(action.first))
             stubFetch({
                 ...bothRowsHandlers(),
                 [action.request(action.first.id)]: held.handler,
@@ -1983,8 +1999,8 @@ describe("AlertsPanel", () => {
         await updateAction.start(user, triggeredAlert.id)
         await within(rowOf(triggeredAlert.id)).findByText(GENERIC_MESSAGE)
 
-        sessionStorage.setItem("user-id", "2")
-        rerender(panelFor("2"))
+        sessionStorage.setItem("user-id", OTHER_ACCOUNT_ID)
+        rerender(panelFor(OTHER_ACCOUNT_ID))
         await waitForOtherAccountList()
 
         expect({
@@ -2001,14 +2017,14 @@ describe("AlertsPanel", () => {
     it("alertsPanel_accountSwitchedWhileWritesPending_showsControlsEnabled", async () => {
         // The other account's list repeats the pending row's id, so pending
         // state carried over from the first account would show on it.
-        const sameIdRow: Alert = { ...armedAlert, accountId: "2" }
+        const sameIdRow: Alert = { ...armedAlert, accountId: OTHER_ACCOUNT_ID }
         stubFetch({
             [`POST ${BROKER}/alerts`]: heldHandler({
                 status: 201,
                 body: createdAlert,
             }),
             [updateAction.request(armedAlert.id)]: heldHandler(
-                updateAction.success
+                updateAction.success(armedAlert)
             ),
             [`GET ${OTHER_LIST_URL}`]: () => ({
                 status: 200,
@@ -2038,8 +2054,8 @@ describe("AlertsPanel", () => {
             }).toEqual({ row: "disabled", submit: true })
         )
 
-        sessionStorage.setItem("user-id", "2")
-        rerender(panelFor("2"))
+        sessionStorage.setItem("user-id", OTHER_ACCOUNT_ID)
+        rerender(panelFor(OTHER_ACCOUNT_ID))
         await waitForOtherAccountList()
 
         expect({
@@ -2223,8 +2239,11 @@ describe("AlertsPanel", () => {
         render(
             <QueryClientProvider client={client}>
                 <FormatterWrapper>
-                    <AlertsPanel accountId="1" instruments={instruments} />
-                    <FetchingProbe queryKey={alertKeys.list("1")} />
+                    <AlertsPanel
+                        accountId={ACCOUNT_ID}
+                        instruments={instruments}
+                    />
+                    <FetchingProbe queryKey={alertKeys.list(ACCOUNT_ID)} />
                 </FormatterWrapper>
             </QueryClientProvider>
         )
@@ -2325,17 +2344,20 @@ describe("AlertsPanel", () => {
         ): Promise<void> {
             render(
                 <QueryClientProvider client={client}>
-                    <UserContextWrapper>
+                    <UserContextProvider
+                        userId={ACCOUNT_ID}
+                        logoutHandler={vi.fn()}
+                    >
                         <ToastWrapper>
                             <FormatterWrapper>
                                 <AlertNotificationWatcher />
                                 <AlertsPanel
-                                    accountId="1"
+                                    accountId={ACCOUNT_ID}
                                     instruments={instruments}
                                 />
                             </FormatterWrapper>
                         </ToastWrapper>
-                    </UserContextWrapper>
+                    </UserContextProvider>
                 </QueryClientProvider>
             )
             await ready()
@@ -2500,7 +2522,7 @@ describe("AlertsPanel", () => {
             listAnswer = () => ({ status: 503 })
             await act(async () => {
                 await client.invalidateQueries({
-                    queryKey: alertKeys.list("1"),
+                    queryKey: alertKeys.list(ACCOUNT_ID),
                 })
             })
             await screen.findByText(LIST_ERROR)
@@ -2583,9 +2605,10 @@ describe("AlertsPanel", () => {
             // before any later poll lands, so the 403 is written to the list
             // directly: only the panel's own rule decides whether it is
             // refetched.
-            const list = client
-                .getQueryCache()
-                .find<Alert[]>({ queryKey: alertKeys.list("1"), exact: true })
+            const list = client.getQueryCache().find<Alert[]>({
+                queryKey: alertKeys.list(ACCOUNT_ID),
+                exact: true,
+            })
             if (list === undefined) throw new Error("No list query")
             act(() => {
                 list.setState({

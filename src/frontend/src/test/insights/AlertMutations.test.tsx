@@ -54,8 +54,11 @@ import {
 // hook itself. The panel's own query states are covered by
 // AlertsPanel.test.tsx.
 
-/** The account `UserContextWrapper` provides. */
-const ACCOUNT_ID = "1"
+/** The signed-in account: the tab's `SESSION_KEY` and the panel's account. */
+const ACCOUNT_ID = "ac000000-0000-4000-8000-000000000001"
+
+/** Another account, signed in to or named instead of `ACCOUNT_ID`. */
+const OTHER_ACCOUNT_ID = "ac000000-0000-4000-8000-000000000002"
 
 const INSTRUMENT_ID = "c0000000-0000-4000-8000-000000000001"
 
@@ -580,7 +583,7 @@ const contextEnds: { boundary: string; end: () => void }[] = [
     },
     {
         boundary: "account switch",
-        end: () => sessionStorage.setItem(SESSION_KEY, "2"),
+        end: () => sessionStorage.setItem(SESSION_KEY, OTHER_ACCOUNT_ID),
     },
     { boundary: "shutdown", end: () => onPortfolioInsightsDisabled(client) },
 ]
@@ -1280,9 +1283,31 @@ describe("Alert mutations", () => {
         }
     )
 
+    // A create's failure message lasts only until the next create starts, so
+    // a retry that succeeds shows its alert without the earlier rejection.
+    it("createAlert_successAfterFailure_clearsErrorMessage", async () => {
+        stubFetch({
+            [CREATE]: () =>
+                countOf(CREATE) === 1 ? { status: 400 } : createAction.success,
+        })
+        const user = userEvent.setup({ delay: null })
+        renderPanel(client)
+        await waitForInitialLoad()
+        await fillAndSubmit(user)
+        await within(createAction.errorRegion()).findByText(REJECTED_MESSAGE)
+
+        // The form keeps the values the rejected create was submitted with.
+        await user.click(screen.getByRole("button", { name: "Create alert" }))
+        await waitFor(() => elementBySelector("output#alert-created-id"))
+
+        expect(
+            within(createAction.errorRegion()).queryByText(REJECTED_MESSAGE)
+        ).toBeNull()
+    })
+
     // A 2xx other than the specified 201, 200 or 204 confirms nothing, even
     // with an alert-shaped body, and neither does the specified status with
-    // a body that is not a valid alert.
+    // a body that is not a valid alert or is about another account or alert.
     it.each<[string, MutationAction, StubResponse, string | null]>([
         [
             "create 200",
@@ -1309,6 +1334,15 @@ describe("Alert mutations", () => {
             "output#alert-created-id",
         ],
         [
+            "create 201 for another account",
+            createAction,
+            {
+                status: 201,
+                body: { ...createdAlert, accountId: OTHER_ACCOUNT_ID },
+            },
+            "output#alert-created-id",
+        ],
+        [
             "update-enabled 202",
             updateAction,
             { status: 202, body: { ...armedAlert, enabled: false } },
@@ -1325,6 +1359,19 @@ describe("Alert mutations", () => {
             "update-enabled 200 malformed JSON",
             updateAction,
             { status: 200, text: "<not json>" },
+            null,
+        ],
+        [
+            "update-enabled 200 for another alert id",
+            updateAction,
+            {
+                status: 200,
+                body: {
+                    ...armedAlert,
+                    id: "a1000000-0000-4000-8000-000000000003",
+                    enabled: false,
+                },
+            },
             null,
         ],
         [
@@ -1421,7 +1468,7 @@ describe("Alert mutations", () => {
             const listBefore = countOf(LIST)
             const notificationsBefore = countOf(NOTIFICATIONS)
 
-            sessionStorage.setItem(SESSION_KEY, "2")
+            sessionStorage.setItem(SESSION_KEY, OTHER_ACCOUNT_ID)
             held.release()
             await waitForControls(action, "enabled")
 
@@ -1606,7 +1653,7 @@ describe("Alert mutations", () => {
         "alertMutation_otherAccountSignedIn_sendsNothingAndShowsNoMessage ($hook)",
         async ({ request, call }) => {
             stubFetch()
-            sessionStorage.setItem(SESSION_KEY, "2")
+            sessionStorage.setItem(SESSION_KEY, OTHER_ACCOUNT_ID)
 
             const hook = call()
             await waitFor(() => expect(hook.settled()).toBe(true))
@@ -1630,7 +1677,7 @@ describe("Alert mutations", () => {
 
         act(() =>
             result.current.mutate({
-                accountId: "2",
+                accountId: OTHER_ACCOUNT_ID,
                 type: "TARGET_PRICE",
                 instrumentId: INSTRUMENT_ID,
                 direction: "ABOVE",

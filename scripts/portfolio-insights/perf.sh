@@ -21,7 +21,9 @@
 # change and before it takes on what earlier runs left, that --base-url is served by the
 # reverse proxy of --project: a probe request through it must show in that project's
 # reverse-proxy log, or the run stops there. Never run it alongside e2e.sh or loadgen-check.sh:
-# all three toggle the same flag and work on the same preset accounts.
+# all three toggle the same portfolio-insights-enabled flag. perf.sh and loadgen-check.sh also
+# share the preset accounts: loadgen's visits log in as and trade on the PRESET users perf.sh
+# measures, and perf.sh stops loadgen. e2e.sh works on accounts it creates.
 #
 # What it touches: it reads the 25 PRESET accounts without trading on them, creates 1,000
 # alerts of its own on them, stops loadgen while it measures, and runs read-only SELECTs
@@ -61,6 +63,15 @@ REQUIRED_SERVICES="broker-service db db-adapter feature-flag-service pricing-ser
 READY_TIMEOUT_SECONDS=300
 READY_STEP_SECONDS=5
 HTTP_TIMEOUT_SECONDS=15
+# The first arguments of every curl, so that a request goes only where its URL says. --disable
+# must be curl's first argument, the one place curl honours it, and stops curl reading any config
+# file (.curlrc or _curlrc under CURL_HOME, XDG_CONFIG_HOME, HOME or APPDATA), which could add a
+# proxy, a redirect, --insecure or another URL. --proto allows http and https only. --noproxy '*'
+# ignores every proxy variable (http_proxy, HTTPS_PROXY, ALL_PROXY and the rest), so each request
+# connects to the --base-url host itself. No call passes -L, so a 3xx is the answer;
+# --max-redirs 0 makes curl refuse to follow one even if -L were given, ending with exit 47
+# instead. TLS keeps curl's default verification, which no config file can now turn off.
+CURL_POLICY=(--disable --proto '=http,https' --noproxy '*' --max-redirs 0)
 LOG_STEP_SECONDS=5
 # The insights log window, read for the server-side share, starts this far before the host's
 # clock at the first request, so a host clock ahead of the Docker engine's loses no insights
@@ -216,9 +227,10 @@ is_dns_name() {
     ((${#name} <= 253)) && [[ "$name" =~ $re && ! "${name##*.}" =~ $number ]]
 }
 
-# is_ipv6_address TEXT: an unbracketed IPv6 address in RFC 4291 text form. That is one to eight
-# groups of 1 to 4 hex digits, at most one "::" standing for one or more zero groups, and an
-# optional trailing dotted quad that counts as two groups. A zone id is refused.
+# is_ipv6_address TEXT: an unbracketed IPv6 address in RFC 4291 text form. That is eight 16-bit
+# groups of 1 to 4 hex digits once at most one "::" is expanded to one or more zero groups, an
+# optional trailing dotted quad counting as two groups: exactly eight explicit groups without
+# "::", fewer than eight with it, so "::" alone is accepted. A zone id is refused.
 is_ipv6_address() {
     local hex='[0123456789ABCDEFabcdef]{1,4}'
     local re="^${hex}(:${hex})*\$"
@@ -346,7 +358,6 @@ check_tools() {
         echo "Missing required tools:$missing" >&2
         exit 2
     fi
-    # Bounded like every other Docker call, so an engine that never answers ends the run here.
     hard_timeout "$DOCKER_CALL_TIMEOUT_SECONDS" docker compose version >/dev/null 2>&1 </dev/null || rc=$?
     case "$rc" in
         0) ;;
@@ -487,7 +498,8 @@ abort() {
 # a request's limit. A MAX_TIME that is not a whole number above 0 is refused unsent: curl takes
 # 0 as no limit at all. Sets HTTP_STATUS (000 on a transport error or a refused limit),
 # HTTP_CTYPE, HTTP_BODY and HTTP_ERROR (curl's message on a transport error, or why the request
-# was not sent). Never trips set -e.
+# was not sent). Never trips set -e. curl takes CURL_POLICY first, so no curl config file or proxy
+# variable changes where the request goes.
 # curl writes the record "<http_code> <exitcode> <content_type>", content_type last because it
 # can hold spaces. A complete record carries curl's own exit status and outranks the status of
 # the command substitution: under Git Bash an interrupt that arrives while curl runs sets that
@@ -517,10 +529,10 @@ http_within() {
     if [[ "$method" == "POST" ]]; then
         out="$(
             trap '' INT TERM
-            curl "${args[@]}" "$url" 2>"$RUN_DIR/curl-error"
+            curl "${CURL_POLICY[@]}" "${args[@]}" "$url" 2>"$RUN_DIR/curl-error"
         )" || rc=$?
     else
-        out="$(curl "${args[@]}" "$url" 2>"$RUN_DIR/curl-error")" || rc=$?
+        out="$(curl "${CURL_POLICY[@]}" "${args[@]}" "$url" 2>"$RUN_DIR/curl-error")" || rc=$?
     fi
     HTTP_STATUS="000"
     HTTP_CTYPE=""
@@ -2149,20 +2161,13 @@ on_exit() {
 # Setup
 
 # verify_target_project CHECK: proves, read-only and before the run changes anything, that
-# BASE_URL is served by the reverse-proxy service of PROJECT, so every request through BASE_URL
-# and every Docker call of the run address one stack. It sends both readyz endpoints a GET whose
-# query carries a nonce of 16 random bytes, then reads the project's reverse-proxy log for an
-# access line of each request with status 200. The log is read every TARGET_STEP_SECONDS until
-# TARGET_TIMEOUT_SECONDS have passed, each read bounded by the smaller of
-# LOG_PROBE_TIMEOUT_SECONDS and the time left, and none started once that time is up. Both lines
-# found: PASS CHECK. Otherwise FAIL CHECK, and abort ends the run: no nonce, a probe that does
-# not answer 200, a log read that fails, a log read cut off at its own bound
-# LOG_PROBE_TIMEOUT_SECONDS or before Docker answered any read of the check (Docker did not
-# answer), or no such line by the deadline, as when BASE_URL belongs to another stack. Only once
-# Docker has answered a read without both lines does a later read bounded by the time left and
-# cut off mean the deadline passed rather than that Docker did not answer: it ends the check
-# with the no-such-line reason, noting the cut-off. No reason quotes the log or a response. The
-# text is identical in e2e.sh, perf.sh and loadgen-check.sh.
+# BASE_URL is served by the reverse-proxy service of PROJECT. Both readyz probes carry a fresh
+# nonce of 16 random bytes, must answer 200 and must appear with status 200 in that project's
+# reverse-proxy log: PASS CHECK, otherwise FAIL CHECK, and abort ends the run. The log is polled
+# every TARGET_STEP_SECONDS until TARGET_TIMEOUT_SECONDS have passed, each read bounded by the
+# smaller of LOG_PROBE_TIMEOUT_SECONDS and the time left. A read cut off at its own bound, or
+# before Docker answered any read of the check, means Docker did not answer; one cut off at the
+# deadline after an answered read ends the check as probes not found.
 verify_target_project() {
     local check="$1" nonce since path deadline left limit lines line rest found rc cut="" answered=0
     local status_re='^[0-9.]+" 200 '
@@ -2724,9 +2729,10 @@ measure_insights() {
     for ((i = 1; i <= total; i++)); do
         insights_trace "$nonce" "$i"
         rc=0
-        out="$(curl -sS --max-time "$HTTP_TIMEOUT_SECONDS" -o "$RUN_DIR/insights-body" \
-            -H "traceparent: $INSIGHTS_TRACEPARENT" -w '%{http_code} %{time_total}' \
-            "$INSIGHTS_URL/$account" 2>>"$RUN_DIR/curl-error.log")" || rc=$?
+        out="$(curl "${CURL_POLICY[@]}" -sS --max-time "$HTTP_TIMEOUT_SECONDS" \
+            -o "$RUN_DIR/insights-body" -H "traceparent: $INSIGHTS_TRACEPARENT" \
+            -w '%{http_code} %{time_total}' "$INSIGHTS_URL/$account" \
+            2>>"$RUN_DIR/curl-error.log")" || rc=$?
         if ! classify_insights_request "$rc" "$out"; then
             failures=$((failures + 1))
             if [[ $failures -le $INSIGHTS_REASONS_SHOWN ]]; then

@@ -9,8 +9,9 @@
 #     whose trace id belongs to a valid timed request;
 #   - measure_insights end to end, with curl and broker_logs replaced by fakes and the account
 #     chosen by perf.sh's own select_insights_account from the record preflight_inputs leaves:
-#     any failed request or stray timing record fails the check without a p95, a p95 of 500 ms
-#     or more fails it, a clean run passes on the 190th timing with a trace-matched server
+#     every request, warm-ups included, starts curl with perf.sh's CURL_POLICY and asks for no
+#     redirect, any failed request or stray timing record fails the check without a p95, a p95
+#     of 500 ms or more fails it, a clean run passes on the 190th timing with a trace-matched server
 #     share, which stays unreported when no log line matches, a record that leaves no
 #     qualifying account fails `insights p95 account` before any request, and a record whose
 #     cycle inputs fell short still times its first qualifying preset.
@@ -75,6 +76,7 @@ REQUEST_SECONDS=""
 REQUEST_PROBLEM=""
 INSIGHTS_TRACE_ID=""
 INSIGHTS_TRACEPARENT=""
+CURL_POLICY=()
 
 # Steer the fakes below: request numbers that fail (space-padded list), the exit status and
 # -w output they give, the time_total every timed request reports instead of its own, the
@@ -190,15 +192,22 @@ report_value() {
 # time that depends on the number. Warm-ups take 9 s; timed request k takes 2 to 400 ms, a
 # permutation of k, so the 190th sorted value is 380 ms. FAKE_FAIL_INDEXES fail instead.
 # At request FAKE_STRAY_RECORD_AT it appends a line that is no timing to the run's records.
+# Every call appends "FIRST follows=F" to leads: FIRST is its first seven arguments, and F is 1
+# when an option asks curl to follow a redirect (-L, a cluster of short options holding L, or
+# --location...), else 0.
 # shellcheck disable=SC2317,SC2329 # Called by measure_insights, which is loaded from perf.sh.
 curl() {
-    local traceparent="" index k seconds
+    local traceparent="" index k seconds lead="${*:1:7}" follows=0
     while [[ $# -gt 0 ]]; do
         if [[ "$1" == "-H" && "${2:-}" == "traceparent: "* ]]; then
             traceparent="${2#traceparent: }"
         fi
+        if [[ "$1" == --location* || ("$1" == -[!-]* && "$1" == *L*) ]]; then
+            follows=1
+        fi
         shift
     done
+    echo "$lead follows=$follows" >>"$work/leads"
     if [[ ! "$traceparent" =~ $W3C_TRACEPARENT_RE ]]; then
         printf '000 0.000000'
         return 2
@@ -250,7 +259,8 @@ broker_logs() {
 
 # run_measure_insights NAME: runs measure_insights in a subshell, with set -e in force and
 # perf.sh's reporting replaced by CHECK lines, and writes its output, its exit status and the
-# report values to $work/NAME.out. The run directory and the recorded traceparents start empty.
+# report values to $work/NAME.out. The run directory, the recorded traceparents and the recorded
+# curl leads start empty.
 # The preflight record holds the measured account, as the FAKE_INPUT* values set it, after an
 # unqualified preset of OTHER_ACCOUNT when FAKE_UNQUALIFIED_FIRST is 1, with PRESETS_ERROR and
 # INPUTS_VERIFIED as FAKE_PRESETS_ERROR and FAKE_INPUTS_VERIFIED set them.
@@ -259,6 +269,7 @@ run_measure_insights() {
     rm -rf "$work/run"
     mkdir "$work/run"
     : >"$work/sent"
+    : >"$work/leads"
     set +e
     # shellcheck disable=SC2317,SC2329,SC2034 # The functions and values serve measure_insights.
     (
@@ -312,10 +323,10 @@ work="$(mktemp -d -t perf-insights-test.XXXXXX)"
 if [[ ! -f "$PERF_SH" ]]; then
     abort "perfScript_load_definesTestedNames" "$PERF_SH not found"
 fi
-for name in HOLDINGS_EXPECTED HTTP_TIMEOUT_SECONDS LOG_SKEW_MARGIN_SECONDS WARMUP_REQUESTS \
-    TIMED_REQUESTS INSIGHTS_P95_RANK TIME_TOTAL_RE TRACE_NONCE_RE INSIGHTS_REASONS_SHOWN \
-    INSIGHTS_LIMIT_SECONDS INSIGHTS_TRACE_RE R_INSIGHTS_ACCOUNT R_INSIGHTS_P95 \
-    R_INSIGHTS_VERDICT R_SERVER_SHARE; do
+for name in HOLDINGS_EXPECTED HTTP_TIMEOUT_SECONDS CURL_POLICY LOG_SKEW_MARGIN_SECONDS \
+    WARMUP_REQUESTS TIMED_REQUESTS INSIGHTS_P95_RANK TIME_TOTAL_RE TRACE_NONCE_RE \
+    INSIGHTS_REASONS_SHOWN INSIGHTS_LIMIT_SECONDS INSIGHTS_TRACE_RE R_INSIGHTS_ACCOUNT \
+    R_INSIGHTS_P95 R_INSIGHTS_VERDICT R_SERVER_SHARE; do
     load_constant "$name"
 done
 for name in dec_to_units units_to_dec seconds_to_ms nearest_rank epoch_to_rfc3339 \
@@ -327,6 +338,8 @@ check="perfScript_load_definesTestedNames"
 expect_equal "$WARMUP_REQUESTS" 10 "WARMUP_REQUESTS"
 expect_equal "$TIMED_REQUESTS" 200 "TIMED_REQUESTS"
 expect_equal "$INSIGHTS_P95_RANK" 190 "INSIGHTS_P95_RANK"
+expect_equal "${CURL_POLICY[*]}" "--disable --proto =http,https --noproxy * --max-redirs 0" \
+    "CURL_POLICY"
 conclude "$check"
 total=$((WARMUP_REQUESTS + TIMED_REQUESTS))
 
@@ -519,6 +532,13 @@ conclude "$check"
 check="measureInsights_everyRequest_sendsItsOwnTraceparent"
 expect_equal "$(wc -l <"$work/sent" | tr -d ' ')" "$total" "requests sent"
 expect_equal "$(LC_ALL=C sort -u "$work/sent" | wc -l | tr -d ' ')" "$total" "distinct traceparents"
+conclude "$check"
+
+# Every request, warm-ups included, starts curl with perf.sh's CURL_POLICY as curl receives it.
+check="measureInsights_everyRequest_startsCurlWithPolicyFollowingNoRedirect"
+expect_equal "$(wc -l <"$work/leads" | tr -d ' ')" "$total" "curl calls"
+expect_equal "$(LC_ALL=C sort -u "$work/leads")" \
+    "--disable --proto =http,https --noproxy * --max-redirs 0 follows=0" "distinct curl leads"
 conclude "$check"
 
 # measure_insights with failed requests: name | failing requests | curl exit | -w output |

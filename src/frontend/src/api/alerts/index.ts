@@ -25,10 +25,6 @@ function isJsonObject(value: unknown): value is JsonObject {
     return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
-function isNonEmptyText(value: unknown): value is string {
-    return typeof value === "string" && value !== ""
-}
-
 const GUID_PATTERN =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -42,13 +38,51 @@ function isFiniteNumber(value: unknown): value is number {
 }
 
 /**
+ * The identity a reply must carry: the account the request ran for and,
+ * where the request names them, the alert and the instrument.
+ */
+type ExpectedIdentity = {
+    accountId: string
+    id?: string
+    instrumentId?: string
+}
+
+/**
+ * True when both ids name the same account, alert or instrument. Letter case
+ * is ignored, because services may write the same GUID in either case.
+ */
+function sameId(a: string, b: string): boolean {
+    return a.toLowerCase() === b.toLowerCase()
+}
+
+/**
+ * Throws, before any request, unless `value` is a canonical GUID string. A
+ * reply must name the request's ids as GUIDs, so a request naming anything
+ * else could never be confirmed. The message names only `field`, never the
+ * value, which may be a user's id.
+ */
+function requireRequestGuid(value: string, field: string): void {
+    if (!isGuid(value)) {
+        throw new Error(`Invalid alert request: ${field}`)
+    }
+}
+
+/**
  * The entry at `path` as an `Alert`, its values unchanged, or an
  * `InvalidResponseError` naming the first field, in contract order, that
- * breaks the broker's `AlertDTO` shape. The `id` must be the canonical GUID
- * string the broker writes, so every decoded alert can address the
- * `{id:guid}` update, delete and acknowledge routes.
+ * breaks the broker's `AlertDTO` shape or the request's identity. The `id`,
+ * `accountId` and `instrumentId` must be canonical GUID strings, as the
+ * broker writes them, so every decoded alert can address the `{id:guid}`
+ * update, delete and acknowledge routes. The `accountId` must be the account
+ * in `expected`, and the `id` and `instrumentId` the ones it names, so a
+ * reply for another account, alert or instrument is rejected before anything
+ * is returned.
  */
-function toAlert(value: unknown, path: string): Alert {
+function toAlert(
+    value: unknown,
+    path: string,
+    expected: ExpectedIdentity
+): Alert {
     if (!isJsonObject(value)) throw new InvalidResponseError(path)
     const invalid = (key: string) => new InvalidResponseError(`${path}.${key}`)
     const {
@@ -65,9 +99,22 @@ function toAlert(value: unknown, path: string): Alert {
         acknowledged,
         createdAt,
     } = value
-    if (!isGuid(id)) throw invalid("id")
-    if (!isNonEmptyText(accountId)) throw invalid("accountId")
-    if (!isNonEmptyText(instrumentId)) throw invalid("instrumentId")
+    if (
+        !isGuid(id) ||
+        (expected.id !== undefined && !sameId(id, expected.id))
+    ) {
+        throw invalid("id")
+    }
+    if (!isGuid(accountId) || !sameId(accountId, expected.accountId)) {
+        throw invalid("accountId")
+    }
+    if (
+        !isGuid(instrumentId) ||
+        (expected.instrumentId !== undefined &&
+            !sameId(instrumentId, expected.instrumentId))
+    ) {
+        throw invalid("instrumentId")
+    }
     if (!isAlertType(type)) throw invalid("type")
     if (!isAlertDirection(direction)) throw invalid("direction")
     if (!isFiniteNumber(threshold)) throw invalid("threshold")
@@ -106,11 +153,15 @@ function toAlert(value: unknown, path: string): Alert {
 /**
  * The entry at `path` as a notification: an alert whose current arming has
  * triggered, so its `triggeredAt` and `triggerValue` are set. The alert fields
- * are checked first, so a row that breaks them names the same field in both
- * reads.
+ * and the identity in `expected` are checked first, so a row that breaks them
+ * names the same field in both reads.
  */
-function toNotification(value: unknown, path: string): Alert {
-    const alert = toAlert(value, path)
+function toNotification(
+    value: unknown,
+    path: string,
+    expected: ExpectedIdentity
+): Alert {
+    const alert = toAlert(value, path, expected)
     if (alert.triggeredAt === null) {
         throw new InvalidResponseError(`${path}.triggeredAt`)
     }
@@ -122,12 +173,18 @@ function toNotification(value: unknown, path: string): Alert {
 
 /**
  * Checks a 200 body against the `{"results": [...]}` alert envelope that the
- * list and the notification reads share, decoding each entry with `toEntry`,
- * before anything renders or toasts an entry.
+ * list and the notification reads share, decoding each entry with `toEntry`
+ * against the identity in `expected`, before anything renders or toasts an
+ * entry. One entry of another account rejects the whole body.
  */
 function toAlertsDto(
     body: unknown,
-    toEntry: (value: unknown, path: string) => Alert
+    toEntry: (
+        value: unknown,
+        path: string,
+        expected: ExpectedIdentity
+    ) => Alert,
+    expected: ExpectedIdentity
 ): AlertsDto {
     if (!isJsonObject(body)) throw new InvalidResponseError("body")
     const { results } = body
@@ -135,48 +192,56 @@ function toAlertsDto(
     const entries: readonly unknown[] = results
     return {
         results: entries.map((entry, index) =>
-            toEntry(entry, `results[${index}]`)
+            toEntry(entry, `results[${index}]`, expected)
         ),
     }
 }
 
 /**
- * Every alert of the account, newest first. Aborting `signal` cancels the
- * HTTP read; a 200 whose body breaks the alert contract rejects with
- * `InvalidResponseError`.
+ * Every alert of the account, newest first. An `accountId` that is not a
+ * canonical GUID rejects before any request. Aborting `signal` cancels the
+ * HTTP read; a 200 whose body breaks the alert contract, or lists an alert of
+ * another account, rejects with `InvalidResponseError` before anything is
+ * returned.
  */
 export async function listAlerts(
     accountId: string,
     signal?: AbortSignal
 ): Promise<Alert[]> {
+    requireRequestGuid(accountId, "accountId")
     const { results } = toAlertsDto(
         await getJsonWithSignal<unknown>(
             `${services.broker()}/alerts?accountId=${accountId}`,
             signal
         ),
-        toAlert
+        toAlert,
+        { accountId }
     )
     return results
 }
 
 /**
  * Alerts whose current arming has triggered, most recently triggered first;
- * `unacknowledged` keeps only those not yet acknowledged. Aborting `signal`
- * cancels the HTTP read; a 200 whose body breaks the alert contract, or lists
- * an alert without its trigger time and value, rejects with
- * `InvalidResponseError`, so the poll fails instead of its consumers.
+ * `unacknowledged` keeps only those not yet acknowledged. An `accountId` that
+ * is not a canonical GUID rejects before any request. Aborting `signal`
+ * cancels the HTTP read; a 200 whose body breaks the alert contract, lists an
+ * alert without its trigger time and value, or lists an alert of another
+ * account, rejects with `InvalidResponseError` before anything is returned, so
+ * the poll fails instead of its consumers.
  */
 export async function listAlertNotifications(
     accountId: string,
     unacknowledged = true,
     signal?: AbortSignal
 ): Promise<Alert[]> {
+    requireRequestGuid(accountId, "accountId")
     const { results } = toAlertsDto(
         await getJsonWithSignal<unknown>(
             `${services.broker()}/alerts/notifications?accountId=${accountId}&unacknowledged=${unacknowledged}`,
             signal
         ),
-        toNotification
+        toNotification,
+        { accountId }
     )
     return results
 }
@@ -185,21 +250,26 @@ export async function listAlertNotifications(
  * Creates an alert. The threshold is spliced into the body as an unquoted
  * JSON number token: a JavaScript number would round `9999999999.99999999`
  * to `10000000000`, and the broker rejects a quoted number. Before any
- * request, the shared `validateThreshold` enforces the plain decimal grammar,
- * the 10 integer and 8 fractional digit domain and a target price above 0, and
- * rejects with its message otherwise. Only the token it returns is spliced, so
- * the body is always valid JSON. Resolves with the created alert and that
- * token, the threshold exactly as the body carried it. Only the broker's 201
- * with an `AlertDTO` body resolves; any other status, 2xx included, rejects
- * with `ApiError`, a body that is not valid JSON with `MalformedJsonError`,
- * and one that breaks the alert contract with `InvalidResponseError`, so
- * nothing reports a create the broker did not confirm. Aborting `signal`
- * cancels the HTTP request and its body read, as for each alert write below.
+ * request, an `accountId` or `instrumentId` that is not a canonical GUID
+ * rejects, naming that field; then the shared `validateThreshold` enforces
+ * the plain decimal grammar, the 10 integer and 8 fractional digit domain and
+ * a target price above 0, and rejects with its message otherwise. Only the
+ * token it returns is spliced, so the body is always valid JSON. Resolves
+ * with the created alert and that token, the threshold exactly as the body
+ * carried it. Only the broker's 201 with an `AlertDTO` body resolves; any
+ * other status, 2xx included, rejects with `ApiError`, a body that is not
+ * valid JSON with `MalformedJsonError`, and one that breaks the alert
+ * contract, or names an account or instrument other than the request's, with
+ * `InvalidResponseError` before anything is returned, so nothing reports a
+ * create the broker did not confirm. Aborting `signal` cancels the HTTP
+ * request and its body read, as for each alert write below.
  */
 export async function createAlert(
     req: CreateAlertRequest,
     signal?: AbortSignal
 ): Promise<CreatedAlert> {
+    requireRequestGuid(req.accountId, "accountId")
+    requireRequestGuid(req.instrumentId, "instrumentId")
     const threshold = validateThreshold(req.type, req.threshold)
     if (!threshold.ok) {
         throw new Error(`Invalid alert threshold: ${threshold.message}`)
@@ -218,28 +288,39 @@ export async function createAlert(
         201,
         signal
     )
-    return { alert: toAlert(body, "body"), threshold: token }
+    return {
+        alert: toAlert(body, "body", {
+            accountId: req.accountId,
+            instrumentId: req.instrumentId,
+        }),
+        threshold: token,
+    }
 }
 
 /**
- * Enables (re-arming it) or disables an alert; returns this update's state.
- * Only the broker's 200 with an `AlertDTO` body resolves; any other status,
- * 2xx included, rejects with `ApiError` before the body is read, a body that
- * is not valid JSON with `MalformedJsonError`, and one that breaks the alert
- * contract with `InvalidResponseError`.
+ * Enables (re-arming it) or disables alert `id` of `accountId`; returns this
+ * update's state. The request stays id-only: `accountId` only checks the
+ * reply, so one that is not a canonical GUID rejects before any request, as
+ * no reply could confirm it. Only the broker's 200 with an `AlertDTO` body
+ * resolves; any other status, 2xx included, rejects with `ApiError` before
+ * the body is read, a body that is not valid JSON with `MalformedJsonError`,
+ * and one that breaks the alert contract, or names another alert or account,
+ * with `InvalidResponseError` before anything is returned.
  */
 export async function updateAlertEnabled(
+    accountId: string,
     id: string,
     enabled: boolean,
     signal?: AbortSignal
 ): Promise<Alert> {
+    requireRequestGuid(accountId, "accountId")
     const body = await patchJson<unknown>(
         `${services.broker()}/alerts/${id}`,
         { enabled },
         200,
         signal
     )
-    return toAlert(body, "body")
+    return toAlert(body, "body", { accountId, id })
 }
 
 /**
