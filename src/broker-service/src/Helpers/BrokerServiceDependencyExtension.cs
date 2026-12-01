@@ -103,6 +103,11 @@ public static class BrokerServiceDependencyExtension
             .AddSingleton<IPortfolioInsightsFeature, PortfolioInsightsFeature>()
             .AddSingleton<PortfolioInsightsMetrics>()
             .AddHostedService<AlertEvaluationSchedulerService>();
+        // The portfolio insights flag read never follows a redirect, so a redirect answer stays a
+        // non-200 and the feature stays disabled; every other client keeps the host defaults.
+        services
+            .AddHttpClient(FeatureFlagServiceConnector.PortfolioInsightsClientName)
+            .UseSocketsHttpHandler((handler, _) => handler.AllowAutoRedirect = false);
         // The clock of the AlertRepository.CallTimeout bounds in the insights and alert services;
         // the host registers none.
         services.TryAddSingleton(TimeProvider.System);

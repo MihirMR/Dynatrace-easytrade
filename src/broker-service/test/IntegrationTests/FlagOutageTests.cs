@@ -117,9 +117,16 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             AssertLatestPricesRequestedOnce(stub);
         }
 
+        // Each 3xx is a redirect the default HttpClient would follow to the stub's
+        // FlagRedirectTargetPath, which answers the flag enabled.
         [Theory]
         [InlineData(404)]
         [InlineData(500)]
+        [InlineData(301)]
+        [InlineData(302)]
+        [InlineData(303)]
+        [InlineData(307)]
+        [InlineData(308)]
         public async Task FlagOutage_Non200_ShouldReturn403(int status)
         {
             await using StubHttpServer stub = await StartStubAsync();
@@ -133,8 +140,11 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
             Assert.Equal(AlertEvaluationOutcome.FlagDisabled, cycle.Outcome);
             Assert.Equal(0, host.Alerts.ListCallCount);
             Assert.Equal(0, host.Alerts.CallCount(FakeAlertRepositoryMethod.Create));
+            Assert.Empty(host.Alerts.TriggerCalls);
             Assert.Equal(3, stub.Count(StubHttpServer.FlagPath));
             Assert.Equal(0, stub.Count(StubHttpServer.LatestPricesPath));
+            // No redirect was followed.
+            Assert.Equal(0, stub.Count(StubHttpServer.FlagRedirectTargetPath));
             // A non-200 takes the connector's not-found path, so the provider returns its
             // default false: the connector's Warning per read, and no unreadable-flag Warning.
             string notFound = $"Flag with id [{Constants.PortfolioInsightsEnabled}] not found";

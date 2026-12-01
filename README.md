@@ -827,7 +827,8 @@ else echo "FAIL: flag state unreadable, not changed"; fi
 - the db-adapter [real-database tests](src/db-adapter/README.md#real-database-tests), with the
   `localhost` form of `DB_URL`, since the dev `db` publishes 1433 and 5432;
 - `bash scripts/portfolio-insights/e2e.sh --base-url "$BASE" --compose-file "$FILE" --project "$NAME"`,
-  after `npm ci` in `src/loadgen` for its browser check. `perf.sh` and `loadgen-check.sh`
+  after installing `src/loadgen` for its browser check as
+  [its README](src/loadgen/README.md#local-usage) describes. `perf.sh` and `loadgen-check.sh`
   take the same options; run one script at a time. Each script first checks that `--base-url`
   is served by the reverse proxy of `--project`, and stops before any change otherwise.
 

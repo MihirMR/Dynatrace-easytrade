@@ -381,7 +381,9 @@ namespace EasyTrade.BrokerService.Test.Fakes
 
         /// <summary>
         /// Name passed to each <see cref="CreateClient"/> call, in call order. The parameterless
-        /// <c>CreateClient()</c> extension the connectors use passes the empty default name.
+        /// <c>CreateClient()</c> extension passes the empty default name; the flag connector's
+        /// portfolio insights read passes
+        /// <c>FeatureFlagServiceConnector.PortfolioInsightsClientName</c>.
         /// </summary>
         public IReadOnlyList<string> CreatedClientNames
         {

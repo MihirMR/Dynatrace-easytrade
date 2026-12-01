@@ -231,9 +231,9 @@ namespace EasyTrade.BrokerService.Test.IntegrationTests
         public async Task AddBrokerServiceDependencyGroup_SubstitutedProvider_ShouldReadThroughIt()
         {
             // Arrange
-            // No flag-service address or HTTP client is registered, so a feature that built its
-            // own provider over the flag connector could not read the flag: only a read through
-            // the registered FeatureProvider singleton answers enabled.
+            // No flag-service address is registered, so a feature that built its own provider
+            // over the flag connector could not read the flag: only a read through the
+            // registered FeatureProvider singleton answers enabled.
             ServiceCollection services = new();
             services.AddLogging();
             services.AddBrokerServiceDependencyGroup();

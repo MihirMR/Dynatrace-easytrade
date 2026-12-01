@@ -88,8 +88,9 @@ namespace EasyTrade.BrokerService.Test.Fakes
     /// <remarks>
     /// While an HTTP listener listens, its route in <see cref="StubMode.Respond"/>, only a GET of
     /// that route's path, the portfolio insights flag or the latest prices, gets the configured
-    /// answer; every other request answers 404, including every other flag id at the flag
-    /// address and every other pricing route at the pricing address. In
+    /// answer, and a GET of <see cref="StubHttpServer.FlagRedirectTargetPath"/> at the flag
+    /// address gets the enabled flag; every other request answers 404, including every other
+    /// flag id at the flag address and every other pricing route at the pricing address. In
     /// <see cref="StubMode.Hold"/> the pricing route holds only the latest prices, while the flag
     /// route holds every <c>GET /v1/flags/{id}</c>: a whole hung flag service, whose
     /// problem-pattern reads hang until their client gives up. While a route is in
@@ -119,6 +120,14 @@ namespace EasyTrade.BrokerService.Test.Fakes
 
         /// <summary>Path the broker requests for the latest prices.</summary>
         public const string LatestPricesPath = "/v1/prices/latest";
+
+        /// <summary>
+        /// Path on the flag listener that a 3xx of the flag route redirects to. A GET of it
+        /// answers 200 with the portfolio insights flag enabled, whatever
+        /// <see cref="SetFlagEnabled"/> set, so a client that follows the redirect reads the
+        /// feature as enabled; <see cref="Count(string)"/> shows whether one did.
+        /// </summary>
+        public const string FlagRedirectTargetPath = "/redirect-target" + FlagPath;
 
         private const string HttpScheme = "http://";
         private const string GrpcContentType = "application/grpc";
@@ -278,20 +287,15 @@ namespace EasyTrade.BrokerService.Test.Fakes
         /// </summary>
         /// <remarks>
         /// Entering <see cref="StubMode.Refuse"/> drops the route's held requests, which do not
-        /// count as client aborts, closes the route's listener and holds its port with a socket
-        /// that never listens, so the OS refuses each connect. Nothing then reaches or is
-        /// recorded by the stub, and the client gets an <see cref="HttpRequestException"/> whose
-        /// inner <see cref="SocketException"/> has <see cref="SocketError.ConnectionRefused"/>.
-        /// On Windows the client's connect reports the refusal only after its SYN retries, about
-        /// 2 s on loopback; on Linux at once, so a caller with a deadline of about 2 s sees its
-        /// deadline first on Windows. Leaving Refuse listens on the same port again, so the
-        /// route's address never changes. Refuse to Refuse, and Respond to Hold either way,
-        /// leave the listener as it is.
+        /// count as client aborts, then refuses the route's connects as that mode describes.
+        /// Leaving Refuse listens on the same port again, so the route's address never changes.
+        /// Respond to Hold either way, and Refuse to Refuse while the port is held, leave the
+        /// listener as it is.
         /// </remarks>
         /// <exception cref="InvalidOperationException">
-        /// The route's port could not be held, or listened on again; the listener stays closed.
-        /// On Linux, leaving Refuse throws it while another socket listens on the held port, as
-        /// <see cref="StubMode.Refuse"/> describes.
+        /// The route's port could not be held, or listened on again; the listener stays closed
+        /// and leaves the port unheld. On Linux, leaving Refuse throws it while another socket
+        /// listens on the held port, as <see cref="StubMode.Refuse"/> describes.
         /// </exception>
         public async Task SetModeAsync(
             StubRoute route,
@@ -318,7 +322,8 @@ namespace EasyTrade.BrokerService.Test.Fakes
 
         /// <summary>
         /// Status the route answers with in <see cref="StubMode.Respond"/>; 200 by default. Only
-        /// 200 carries a body.
+        /// 200 carries a body. On the flag route a 3xx also carries a <c>Location</c> naming
+        /// <see cref="FlagRedirectTargetPath"/> at the flag address.
         /// </summary>
         public void SetStatus(StubRoute route, HttpStatusCode status)
         {
@@ -712,6 +717,16 @@ namespace EasyTrade.BrokerService.Test.Fakes
                 await ServeAsync(context, listener.Route, request.Path, generation, closingToken);
                 return;
             }
+            if (
+                (listener.Route == StubRoute.Flag)
+                && HttpMethods.IsGet(request.Method)
+                && IsPath(request, FlagRedirectTargetPath)
+            )
+            {
+                // Reached only by a client that followed the flag route's redirect.
+                await WriteFlagAsync(context, true);
+                return;
+            }
             if (IsHeldFlagRead(listener.Route, request))
             {
                 // A hung flag service hangs every flag read, not only the portfolio insights one.
@@ -798,21 +813,19 @@ namespace EasyTrade.BrokerService.Test.Fakes
             }
 
             context.Response.StatusCode = (int)settings.Status;
+            if ((route == StubRoute.Flag) && ((int)settings.Status is >= 300 and <= 399))
+            {
+                // Points a client that follows redirects at a flag that reads as enabled.
+                context.Response.Headers.Location = _flagListener.Address + FlagRedirectTargetPath;
+                return;
+            }
             if (settings.Status != HttpStatusCode.OK)
             {
                 return;
             }
             if (route == StubRoute.Flag)
             {
-                Flag flag = new(
-                    Constants.PortfolioInsightsEnabled,
-                    flagEnabled,
-                    "Portfolio insights",
-                    "Simulated Portfolio Insights demo feature.",
-                    true,
-                    "feature"
-                );
-                await context.Response.WriteAsJsonAsync(flag, WebJson, context.RequestAborted);
+                await WriteFlagAsync(context, flagEnabled);
                 return;
             }
             await context.Response.WriteAsJsonAsync(
@@ -820,6 +833,20 @@ namespace EasyTrade.BrokerService.Test.Fakes
                 WebJson,
                 context.RequestAborted
             );
+        }
+
+        // The portfolio insights flag, shaped as feature-flag-service serializes it.
+        private static Task WriteFlagAsync(HttpContext context, bool enabled)
+        {
+            Flag flag = new(
+                Constants.PortfolioInsightsEnabled,
+                enabled,
+                "Portfolio insights",
+                "Simulated Portfolio Insights demo feature.",
+                true,
+                "feature"
+            );
+            return context.Response.WriteAsJsonAsync(flag, WebJson, context.RequestAborted);
         }
 
         // generation is the recording generation Record put the request in; closingToken is

@@ -58,7 +58,7 @@ through the registered OpenFeature provider with a **2 s deadline** and fails cl
 | --- | --- | --- |
 | `enabled: true` | Enabled | none |
 | `enabled: false` | Disabled | none |
-| Non-200, such as an unknown flag | Disabled | The connector's existing Warning |
+| Non-200, such as an unknown flag or a redirect, which is not followed | Disabled | The connector's existing Warning |
 | Transport failure, unreadable JSON or timeout | Disabled | Warning `Portfolio insights flag unreadable, treating as disabled`, with `reason` (`timeout` or the exception type) |
 
 While the flag is disabled:

@@ -179,13 +179,19 @@ make redeploy services=loadgen   # rebuild and recreate it in the running stack
 
 Run `make help` for every target.
 
+Host installs in `src/loadgen` skip Puppeteer's browser download: run each `npm ci` below as `PUPPETEER_SKIP_DOWNLOAD=true npm ci`.
+Puppeteer's default install downloads Chrome for Testing and unpacks it with `extract-zip` 2.0.1, which has unpatched archive-extraction advisories.
+The unit tests and lint use no browser.
+
 In `src/loadgen`, `npm ci && npm test` runs the `node:test` unit suites: `tsc` builds into `build/`, then `node --test "build/**/*.test.js"` runs every compiled test file.
 
-The full local check is `npm ci && npm test && npm run lint`; `npm run lint` lints `src/` with `eslint.config.mjs` and works on a clean `npm ci` with no extra setup.
-The `brace-expansion` 5.0.9 override in `package.json` breaks brace globs in ESLint's minimatch 3 (`TypeError: expand is not a function`), so `eslint.config.mjs` lists one glob per extension, covering the same files and rules as a single `**/*.{js,mjs,cjs,ts}` glob would.
-When running ESLint by hand, pass paths or one-extension globs such as `"src/**/*.ts"`, never brace globs such as `{js,ts}`.
+`eslint.config.mjs` and the package manifests (`package.json`, `package-lock.json`) are upstream's; `package.json` adds only the `test` script.
+On a clean `npm ci`, plain `npm run lint` stops with `TypeError: expand is not a function`, because the `brace-expansion` 5.0.9 override in `package.json` gives ESLint's minimatch 3 an object where it expects a function, and the config matches files with the brace glob `**/*.{js,mjs,cjs,ts}`.
+Lint therefore needs `brace-expansion` made callable when ESLint is invoked: a `--require` preload in `NODE_OPTIONS`, kept outside the repository, that wraps the module's `expand` export; with it, `npm run lint` lints `src/` with `eslint.config.mjs` and reports 0 errors and 0 warnings.
+The full local check is `npm ci && npm test && npm run lint`, with that preload in `NODE_OPTIONS` for the `npm run lint` step.
 
 [`verification/portfolio-insights-page-check.mjs`](verification/portfolio-insights-page-check.mjs) is the browser check of the Portfolio Insights page; [`scripts/portfolio-insights/e2e.sh`](../../scripts/portfolio-insights/e2e.sh) runs it. It sits outside `src/`, so neither the build nor the image includes it.
+The browser check, and `e2e.sh`, which runs it, use a vetted, preinstalled Chrome named by `PUPPETEER_EXECUTABLE_PATH`.
 
 ## Health endpoints
 

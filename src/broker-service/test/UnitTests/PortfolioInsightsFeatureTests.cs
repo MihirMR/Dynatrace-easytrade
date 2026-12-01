@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Reflection;
 using System.Text;
 using EasyTrade.BrokerService.Helpers;
 using EasyTrade.BrokerService.Helpers.FeatureFlags;
@@ -172,6 +173,27 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         [Fact]
+        public async Task IsEnabled_CallerCancelledBeforeRead_ShouldThrowWithoutReadingFlag()
+        {
+            // Arrange
+            // The connector would answer at once, so only a check made before the read keeps an
+            // already cancelled caller from reaching the provider and the flag service.
+            FeatureUnderTest subject = BuildFeature(SwitchableFlagMode.Enabled);
+            CancellationToken cancelled = new(canceled: true);
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(
+                () => subject.Feature.IsEnabledAsync(cancelled).WaitAsync(ReadBound)
+            );
+
+            // Assert
+            Assert.Equal(
+                (true, 0),
+                (error is OperationCanceledException, subject.Connector.CallCount)
+            );
+        }
+
+        [Fact]
         public async Task IsEnabled_CalledTwice_ShouldReadProviderTwice()
         {
             // Arrange
@@ -243,10 +265,11 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
-        // Problem-pattern reads resolve exactly as before: the requested key and the value from
-        // whichever flag answered, or the default without an answer, and nothing else, whatever
-        // id the answer carried. A key differing from the feature flag only in case is another
-        // flag, because keys are matched ordinally.
+        // A key other than the feature flag's, the problem-pattern flags included, resolves to
+        // the requested key and the value of whichever flag answered, or the default without an
+        // answer, with no error, reason, variant or flag metadata, whatever id the answer carried.
+        // Keys are compared ordinally, so a key differing from the feature flag only in case is
+        // another flag.
         [Theory]
         [InlineData(
             Constants.DbNotResponding,
@@ -368,7 +391,7 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData(HttpStatusCode.OK, """{"enabled":true}""", false, true, "")]
         [InlineData(HttpStatusCode.NotFound, null, true, true, null)]
         [InlineData(HttpStatusCode.InternalServerError, null, false, false, null)]
-        public async Task ResolveBooleanValue_PortfolioInsightsFlagAnswer_ShouldKeepValueAndReportAnsweredId(
+        public async Task ResolveBooleanValue_InsightsFlagAnswer_ShouldKeepValueAndReportId(
             HttpStatusCode status,
             string? answerBody,
             bool defaultValue,
@@ -478,6 +501,30 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             // The handler's default body carries the hyphenated id with Enabled set to true.
             Flag read = Assert.IsType<Flag>(flag);
             Assert.Equal((HyphenatedFlagId, true), (read.Id, read.Enabled));
+        }
+
+        // The portfolio insights read takes the client registered without redirects; a
+        // problem-pattern read keeps the default client, whose name is empty.
+        [Theory]
+        [InlineData(
+            Constants.PortfolioInsightsEnabled,
+            FeatureFlagServiceConnector.PortfolioInsightsClientName
+        )]
+        [InlineData(Constants.DbNotResponding, "")]
+        public async Task GetFlag_FlagId_ShouldCreateClientForFlag(
+            string flagId,
+            string expectedClientName
+        )
+        {
+            // Arrange
+            RecordingHttpClientFactory factory = new();
+            FeatureFlagServiceConnector connector = BuildConnector(factory);
+
+            // Act
+            _ = await connector.GetFlag(flagId, CancellationToken.None);
+
+            // Assert
+            Assert.Equal(expectedClientName, Assert.Single(factory.CreatedClientNames));
         }
 
         [Fact]
@@ -632,6 +679,30 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.Null(run.Result);
         }
 
+        [Fact]
+        public void Order_Policy_ShouldRunAfterBuiltInPolicies()
+        {
+            // Arrange
+            // The policies routing and MVC register. Routing applies policies in ascending order,
+            // and the last built-in one, MVC's action constraints, settles candidate validity.
+            ServiceCollection serviceCollection = new();
+            serviceCollection.AddLogging().AddRouting().AddControllers();
+            using ServiceProvider services = serviceCollection.BuildServiceProvider();
+            MatcherPolicy[] builtIn = [.. services.GetServices<MatcherPolicy>()];
+            PortfolioInsightsFeatureMatcherPolicy policy = new(new FixedFeature(true));
+
+            // Act
+            int order = policy.Order;
+
+            // Assert
+            // Max throws for an empty set, so the comparison cannot pass vacuously.
+            Assert.True(
+                order > builtIn.Max(other => other.Order),
+                $"Policy order {order} must follow every built-in policy: "
+                    + string.Join(", ", builtIn.Select(other => $"{other.GetType()} {other.Order}"))
+            );
+        }
+
         [Theory]
         [InlineData("gated", true)]
         [InlineData("gatedAmongOthers", true)]
@@ -675,16 +746,31 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         }
 
         [Fact]
+        public void AppliesToEndpoints_NullEndpoints_ShouldThrowArgumentNull()
+        {
+            // Arrange
+            PortfolioInsightsFeatureMatcherPolicy policy = new(new FixedFeature(true));
+
+            // Act
+            Exception? error = Record.Exception(() => policy.AppliesToEndpoints(null!));
+
+            // Assert
+            // The policy's own parameter, not the "source" that LINQ would name without the guard.
+            Assert.Equal("endpoints", Assert.IsType<ArgumentNullException>(error).ParamName);
+        }
+
+        [Fact]
         public async Task ApplyAsync_FeatureDisabled_ShouldReplaceOnlyValidGatedCandidates()
         {
             // Arrange
             FixedFeature feature = new(false);
             PortfolioInsightsFeatureMatcherPolicy policy = new(feature);
-            // Metadata as MVC gives an action: its descriptor, its filters and its HTTP method.
+            // Metadata as MVC gives an action: its descriptor, its filters and its HTTP method. A
+            // nonzero order, so the copy can only match it by keeping the endpoint's own order.
             RouteEndpoint gated = BuildEndpoint(
-                new ActionDescriptor(),
-                GateFilter(),
-                new HttpMethodMetadata([HttpMethods.Get])
+                _ => Task.CompletedTask,
+                [new ActionDescriptor(), GateFilter(), new HttpMethodMetadata([HttpMethods.Get])],
+                order: 7
             );
             RouteEndpoint invalidGated = GatedEndpoint();
             RouteEndpoint ungated = UngatedEndpoint();
@@ -933,6 +1019,56 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             Assert.IsAssignableFrom<OperationCanceledException>(error);
             Assert.Same(gated, candidates[0].Endpoint);
             Assert.Empty(httpContext.Items);
+        }
+
+        [Theory]
+        [InlineData("httpContext")]
+        [InlineData("candidates")]
+        public async Task ApplyAsync_NullArgument_ShouldThrowArgumentNull(string nullArgument)
+        {
+            // Arrange
+            // The other argument is a request context or a valid gated candidate, which would
+            // otherwise lead the policy on to read the flag.
+            PortfolioInsightsFeatureMatcherPolicy policy = new(new FixedFeature(false));
+            HttpContext? httpContext =
+                nullArgument == "httpContext" ? null : new DefaultHttpContext();
+            CandidateSet? candidates =
+                nullArgument == "candidates" ? null : SingleCandidate(GatedEndpoint());
+
+            // Act
+            Exception? error = await Record.ExceptionAsync(
+                () => policy.ApplyAsync(httpContext!, candidates!)
+            );
+
+            // Assert
+            Assert.Equal(nullArgument, Assert.IsType<ArgumentNullException>(error).ParamName);
+        }
+
+        [Fact]
+        public void EndpointConventionsAdd_NullConvention_ShouldThrowArgumentNull()
+        {
+            // Arrange
+            // The private adapter through which the policy applies ShortCircuit() to the copy it
+            // builds, called through the public interface it implements.
+            Type? conventionsType = typeof(PortfolioInsightsFeatureMatcherPolicy).GetNestedType(
+                "EndpointConventions",
+                BindingFlags.NonPublic
+            );
+            Assert.True(
+                conventionsType is not null,
+                "PortfolioInsightsFeatureMatcherPolicy has no nested EndpointConventions type."
+            );
+            RouteEndpointBuilder builder = new(null, RoutePatternFactory.Parse("/"), 0);
+            IEndpointConventionBuilder conventions =
+                Assert.IsAssignableFrom<IEndpointConventionBuilder>(
+                    Activator.CreateInstance(conventionsType, builder)
+                );
+
+            // Act
+            Exception? error = Record.Exception(() => conventions.Add(null!));
+
+            // Assert
+            Assert.Equal("convention", Assert.IsType<ArgumentNullException>(error).ParamName);
         }
 
         // The feature over the production PluginProvider and a connector in the given mode.
@@ -1227,13 +1363,14 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         // Built as MVC builds its endpoints, so it also carries the route diagnostics metadata.
         private static RouteEndpoint BuildEndpoint(
             RequestDelegate requestDelegate,
-            object[] metadata
+            object[] metadata,
+            int order = 0
         )
         {
             RouteEndpointBuilder builder = new(
                 requestDelegate,
                 RoutePatternFactory.Parse("v1/portfolio/insights/{accountId:guid}"),
-                0
+                order
             )
             {
                 DisplayName = "Insights test endpoint",

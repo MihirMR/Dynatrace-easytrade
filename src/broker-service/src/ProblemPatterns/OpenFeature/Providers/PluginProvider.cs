@@ -14,8 +14,10 @@ public class PluginProvider(IFeatureFlagServiceConnector flagServiceConnector) :
     /// <see cref="Constants.PortfolioInsightsEnabled"/> reports the id the flag service answered
     /// with, empty when its body carried none. It is present only when the service answered with
     /// a flag, and it is reported rather than checked, so the resolved value is the same whichever
-    /// flag answered. Every other flag, the problem patterns included, resolves as before, with
-    /// its value and no flag metadata.
+    /// flag answered. Only a resolution of <see cref="Constants.PortfolioInsightsEnabled"/>
+    /// carries this key: every other flag key, the problem-pattern flags included, resolves to
+    /// the value of the flag that answered, or the default without an answer, with no flag
+    /// metadata.
     /// </summary>
     public const string FlagIdMetadataKey = "flagId";
 
