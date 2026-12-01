@@ -2,8 +2,10 @@
  * Unit tests of the helpers of portfolio-insights-page-check.mjs: the command
  * line and fixture parsers, the flag body, response classification and
  * recording, Toast attribution and counting, the insights shape and
- * formatting, wait timeouts turned into problems, the check records, and the
- * entry guard that keeps an import from running the check. The bounded waits,
+ * formatting, wait timeouts turned into problems, the check records, the
+ * evidence directory's pinning, the evidence writer, the run's refusal of
+ * evidence names already taken and of an evidence path it cannot create, and
+ * the entry guard that keeps an import from running the check. The bounded waits,
  * redaction, insights comparison and one-Toast-per-arming rule have suites of
  * their own beside this file. The Puppeteer-driven checks need a running stack
  * and are exercised by scripts/portfolio-insights/e2e.sh instead.
@@ -17,7 +19,25 @@
  */
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { constants as fsConstants } from "node:fs"
+import {
+    chmod,
+    link,
+    lstat,
+    mkdir,
+    mkdtemp,
+    open,
+    readFile,
+    readdir,
+    readlink,
+    realpath,
+    rename,
+    rm,
+    stat,
+    symlink,
+    unlink,
+    writeFile,
+} from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import process from "node:process"
@@ -42,6 +62,7 @@ import {
     parseBaseUrl,
     parseFlagBody,
     parseOptions,
+    pinEvidenceDirectory,
     readFixture,
     recordCheck,
     recordResponse,
@@ -50,6 +71,7 @@ import {
     toastCounts,
     triggeredArmings,
     waitOrReport,
+    writeEvidenceFile,
 } from "./portfolio-insights-page-check.mjs"
 
 const MODULE_PATH = fileURLToPath(
@@ -2411,6 +2433,7 @@ test("HELP_text_namesEveryOptionModeFieldAndExitCode", () => {
         "alerts ",
         "threshold ",
         "armingRevision             An integer from 1 to 2147483647.",
+        "Browser: headless Chrome with its sandbox",
         "Exit codes:",
         "Example, from src/loadgen:",
     ]
@@ -2443,4 +2466,886 @@ test("entryGuard_moduleImported_runsNothing", async (t) => {
             assert.deepEqual(runNode(row.args, row.input), row.expected)
         })
     }
+})
+
+/** The start of a PNG, as a screenshot's bytes. */
+const PNG_BYTES = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+/** What an entry planted at an evidence name holds. */
+const EARLIER_EVIDENCE = "earlier evidence, which must stay as it is"
+const FLAG_OFF_REPORT = "portfolio-insights-page-check-flag-off.json"
+
+/** The reason the writer and the run give for an evidence name taken. */
+function nameTaken(fileName) {
+    return `the evidence directory already holds ${fileName}, which is never replaced`
+}
+
+/**
+ * Every entry under `dir` by its path relative to it, sorted: a link by its
+ * target, never followed, a directory as such and a file by its text.
+ */
+async function entriesUnder(dir) {
+    const entries = {}
+    for (const name of (await readdir(dir, { recursive: true })).sort()) {
+        const entry = path.join(dir, name)
+        const stats = await lstat(entry)
+        entries[name] = stats.isSymbolicLink()
+            ? { link: await readlink(entry) }
+            : stats.isDirectory()
+              ? { directory: true }
+              : { text: await readFile(entry, "utf8") }
+    }
+    return entries
+}
+
+/**
+ * Creates a file link at `file` to `target` and returns true, or marks `t`
+ * skipped and returns false where the system refuses to create one, as
+ * Windows does without the privilege.
+ */
+async function plantLink(t, target, file) {
+    try {
+        await symlink(target, file, "file")
+        return true
+    } catch (error) {
+        if (error.code !== "EPERM") {
+            throw error
+        }
+        t.skip("this system refuses to create a symbolic link")
+        return false
+    }
+}
+
+/**
+ * Ways to take an evidence name in `root`/evidence before it is written,
+ * each returning false when the test was skipped: a regular file, a link to
+ * a file outside the directory and a dangling link out of it.
+ */
+const TAKEN_NAMES = [
+    {
+        name: "regularFile",
+        plant: async (t, root, file) => {
+            await writeFile(file, EARLIER_EVIDENCE)
+            return true
+        },
+    },
+    {
+        name: "linkToOutsideFile",
+        plant: async (t, root, file) => {
+            const target = path.join(root, "outside.txt")
+            await writeFile(target, EARLIER_EVIDENCE)
+            return plantLink(t, target, file)
+        },
+    },
+    {
+        name: "danglingLink",
+        plant: (t, root, file) =>
+            plantLink(t, path.join(root, "outside.txt"), file),
+    },
+]
+
+/** A test directory holding an empty `evidence` directory, and both paths. */
+async function evidenceRoot(t) {
+    const root = await tempDir(t)
+    const evidenceDir = path.join(root, "evidence")
+    await mkdir(evidenceDir)
+    return { root, evidenceDir }
+}
+
+/** A report's text, as the evidence writer is given it. */
+const REPORT_TEXT = '{\n    "mode": "flag-off"\n}\n'
+/** The reason the writer gives once the pinned directory has changed. */
+const DIRECTORY_CHANGED =
+    "the evidence directory changed during the run, so nothing more is written to it"
+
+/**
+ * The two ways the writer publishes an evidence file, as the options that
+ * choose them: created at its own name by an open that refuses a link
+ * there, where the system defines `O_NOFOLLOW`, and created at a staging
+ * name then hard-linked to its name, as on Windows and on any system asked.
+ */
+const [EXCLUSIVE_OPEN, LINKED_STAGING] = [
+    {
+        name: "exclusiveOpen",
+        options: { noFollowFlag: fsConstants.O_NOFOLLOW },
+        skip:
+            fsConstants.O_NOFOLLOW === undefined &&
+            "this system's open cannot refuse a link",
+    },
+    { name: "linkedStaging", options: { noFollowFlag: null }, skip: false },
+]
+const PUBLISHES = [EXCLUSIVE_OPEN, LINKED_STAGING]
+
+/**
+ * Every regular file under `dir`, by its path relative to `dir`, with its
+ * text; a link is not followed and a staging name's UUID reads `<uuid>`.
+ */
+async function filesUnder(dir) {
+    const files = {}
+    for (const name of (await readdir(dir)).sort()) {
+        const entry = path.join(dir, name)
+        const stats = await lstat(entry)
+        const shown = name.replace(
+            /\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.partial$/,
+            ".<uuid>.partial"
+        )
+        if (stats.isDirectory()) {
+            for (const [inner, text] of Object.entries(
+                await filesUnder(entry)
+            )) {
+                files[path.join(shown, inner)] = text
+            }
+        } else if (stats.isFile()) {
+            files[shown] = await readFile(entry, "utf8")
+        }
+    }
+    return files
+}
+
+/**
+ * A test directory holding `parent/evidence`, pinned, and an empty `other`
+ * directory, with the paths of the first two and the pinned directory.
+ */
+async function pinnedLayout(t) {
+    const root = await tempDir(t)
+    const evidenceDir = path.join(root, "parent", "evidence")
+    await mkdir(evidenceDir, { recursive: true })
+    await mkdir(path.join(root, "other"))
+    return {
+        root,
+        evidenceDir,
+        pinned: await pinEvidenceDirectory(evidenceDir),
+    }
+}
+
+/**
+ * Ways to change the pinned directory of `pinnedLayout`. Each but the last
+ * first moves it to `moved`; the last moves its parent there. A link to a
+ * directory is a junction on Windows, which needs no privilege.
+ */
+const DIRECTORY_CHANGES = {
+    linkToOtherDirectory: async (root, evidenceDir) => {
+        await rename(evidenceDir, path.join(root, "moved"))
+        await symlink(path.join(root, "other"), evidenceDir, "junction")
+    },
+    linkToSameDirectory: async (root, evidenceDir) => {
+        await rename(evidenceDir, path.join(root, "moved"))
+        await symlink(path.join(root, "moved"), evidenceDir, "junction")
+    },
+    otherDirectoryInPlace: async (root, evidenceDir) => {
+        await rename(evidenceDir, path.join(root, "moved"))
+        await rename(path.join(root, "other"), evidenceDir)
+    },
+    directoryMovedAway: async (root, evidenceDir) => {
+        await rename(evidenceDir, path.join(root, "moved"))
+    },
+    parentReplacedByFile: async (root) => {
+        await rename(path.join(root, "parent"), path.join(root, "moved"))
+        await writeFile(path.join(root, "parent"), EARLIER_EVIDENCE)
+    },
+}
+
+test("writeEvidenceFile_newName_writesDataToNewFileOnly", async (t) => {
+    const rows = [
+        {
+            name: "screenshotBytes",
+            fileName: "flag-off-home.png",
+            data: PNG_BYTES,
+        },
+        { name: "reportText", fileName: FLAG_OFF_REPORT, data: REPORT_TEXT },
+    ]
+    for (const publish of PUBLISHES) {
+        for (const row of rows) {
+            await t.test(
+                `${publish.name}_${row.name}`,
+                { skip: publish.skip },
+                async (st) => {
+                    const evidenceDir = await pinEvidenceDirectory(
+                        await tempDir(st)
+                    )
+
+                    const written = await writeEvidenceFile(
+                        evidenceDir,
+                        row.fileName,
+                        row.data,
+                        publish.options
+                    )
+
+                    assert.deepEqual(
+                        {
+                            written,
+                            bytes: (await readFile(written)).toString("base64"),
+                            names: await readdir(evidenceDir.path),
+                        },
+                        {
+                            written: path.join(evidenceDir.path, row.fileName),
+                            bytes: Buffer.from(row.data).toString("base64"),
+                            names: [row.fileName],
+                        }
+                    )
+                }
+            )
+        }
+    }
+})
+
+test(
+    "writeEvidenceFile_newName_givesGroupAndOthersNoAccess",
+    { skip: process.platform === "win32" && "Windows keeps no file modes" },
+    async (t) => {
+        for (const publish of PUBLISHES) {
+            await t.test(publish.name, { skip: publish.skip }, async (st) => {
+                const written = await writeEvidenceFile(
+                    await pinEvidenceDirectory(await tempDir(st)),
+                    "insights-page.png",
+                    PNG_BYTES,
+                    publish.options
+                )
+
+                assert.equal((await stat(written)).mode & 0o077, 0)
+            })
+        }
+    }
+)
+
+test("writeEvidenceFile_nameTaken_refusesAndLeavesEveryEntry", async (t) => {
+    for (const row of TAKEN_NAMES) {
+        await t.test(row.name, async (st) => {
+            const { root, evidenceDir } = await evidenceRoot(st)
+            const fileName = "flag-off-home.png"
+            if (
+                !(await row.plant(st, root, path.join(evidenceDir, fileName)))
+            ) {
+                return
+            }
+            const pinned = await pinEvidenceDirectory(evidenceDir)
+            const before = await entriesUnder(root)
+
+            const outcome = await asyncOutcomeOf(() =>
+                writeEvidenceFile(pinned, fileName, PNG_BYTES)
+            )
+
+            assert.deepEqual(
+                { outcome, entries: await entriesUnder(root) },
+                {
+                    outcome: { threw: "Error", message: nameTaken(fileName) },
+                    entries: before,
+                }
+            )
+        })
+    }
+})
+
+/**
+ * The options of `publish` with its `openFile` or `linkFile` call running
+ * `before` just before the real `open` or `link`, or `after` just after,
+ * each given the path that call creates.
+ */
+function hooked(publish, call, { before = null, after = null }) {
+    const real = call === "openFile" ? open : link
+    return {
+        ...publish.options,
+        [call]: async (...args) => {
+            const created = call === "openFile" ? args[0] : args[1]
+            if (before !== null) {
+                await before(created)
+            }
+            const result = await real(...args)
+            if (after !== null) {
+                await after(created)
+            }
+            return result
+        },
+    }
+}
+
+test("writeEvidenceFile_linkPlantedJustBeforeCreate_refusesAndCreatesNoTarget", async (t) => {
+    const fileName = "post-shutdown-home.png"
+    // The link appears once the writer has looked at the name: just before
+    // the open of the name itself, or just before the hard link that
+    // publishes the staging file.
+    const creates = [
+        { publish: EXCLUSIVE_OPEN, call: "openFile" },
+        { publish: LINKED_STAGING, call: "linkFile" },
+    ]
+    const links = [
+        { name: "danglingLink", outside: null },
+        { name: "linkToOutsideFile", outside: EARLIER_EVIDENCE },
+    ]
+    for (const { publish, call } of creates) {
+        for (const row of links) {
+            await t.test(
+                `${publish.name}_${row.name}`,
+                { skip: publish.skip },
+                async (st) => {
+                    const { root, evidenceDir } = await evidenceRoot(st)
+                    const target = path.join(root, "outside.png")
+                    const probe = path.join(root, "probe-link")
+                    if (!(await plantLink(st, target, probe))) {
+                        return
+                    }
+                    await rm(probe)
+                    if (row.outside !== null) {
+                        await writeFile(target, row.outside)
+                    }
+                    const options = hooked(publish, call, {
+                        before: (file) => symlink(target, file, "file"),
+                    })
+
+                    const outcome = await asyncOutcomeOf(async () =>
+                        writeEvidenceFile(
+                            await pinEvidenceDirectory(evidenceDir),
+                            fileName,
+                            PNG_BYTES,
+                            options
+                        )
+                    )
+
+                    // A dangling link's target stays absent, not empty.
+                    assert.deepEqual(
+                        { outcome, entries: await entriesUnder(root) },
+                        {
+                            outcome: {
+                                threw: "Error",
+                                message: nameTaken(fileName),
+                            },
+                            entries: {
+                                evidence: { directory: true },
+                                [path.join("evidence", fileName)]: {
+                                    link: target,
+                                },
+                                ...(row.outside === null
+                                    ? {}
+                                    : { "outside.png": { text: row.outside } }),
+                            },
+                        }
+                    )
+                }
+            )
+        }
+    }
+})
+
+test("writeEvidenceFile_nameReplacedAfterCreate_refusesAndCreatesNoTarget", async (t) => {
+    const fileName = "insights-empty.png"
+    const notCreated = (what) =>
+        `the evidence directory's ${what} is not the file this run created, so nothing was written to it`
+    const rows = [
+        {
+            name: "stagingFileReplacedByLink",
+            publish: LINKED_STAGING,
+            call: "openFile",
+            message: notCreated(`staging file for ${fileName}`),
+            linkLeft: false,
+        },
+        {
+            name: "linkedNameReplacedByLink",
+            publish: LINKED_STAGING,
+            call: "linkFile",
+            message: notCreated(fileName),
+            linkLeft: true,
+        },
+        {
+            name: "openedNameReplacedByLink",
+            publish: EXCLUSIVE_OPEN,
+            call: "openFile",
+            message: notCreated(fileName),
+            linkLeft: true,
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, { skip: row.publish.skip }, async (st) => {
+            const { root, evidenceDir } = await evidenceRoot(st)
+            const target = path.join(root, "outside.png")
+            const probe = path.join(root, "probe-link")
+            if (!(await plantLink(st, target, probe))) {
+                return
+            }
+            await rm(probe)
+            // The name the call just created becomes a dangling link.
+            const options = hooked(row.publish, row.call, {
+                after: async (file) => {
+                    await unlink(file)
+                    await symlink(target, file, "file")
+                },
+            })
+
+            const outcome = await asyncOutcomeOf(async () =>
+                writeEvidenceFile(
+                    await pinEvidenceDirectory(evidenceDir),
+                    fileName,
+                    PNG_BYTES,
+                    options
+                )
+            )
+
+            assert.deepEqual(
+                { outcome, entries: await entriesUnder(root) },
+                {
+                    outcome: { threw: "Error", message: row.message },
+                    entries: {
+                        evidence: { directory: true },
+                        ...(row.linkLeft
+                            ? {
+                                  [path.join("evidence", fileName)]: {
+                                      link: target,
+                                  },
+                              }
+                            : {}),
+                    },
+                }
+            )
+        })
+    }
+})
+
+test("writeEvidenceFile_directoryChangedAfterPinning_writesIntoNeither", async (t) => {
+    const rows = [
+        { change: "linkToOtherDirectory", files: {} },
+        { change: "linkToSameDirectory", files: {} },
+        { change: "otherDirectoryInPlace", files: {} },
+        { change: "directoryMovedAway", files: {} },
+        { change: "parentReplacedByFile", files: { parent: EARLIER_EVIDENCE } },
+    ]
+    for (const row of rows) {
+        await t.test(row.change, async (st) => {
+            const { root, evidenceDir, pinned } = await pinnedLayout(st)
+            await DIRECTORY_CHANGES[row.change](root, evidenceDir)
+
+            const outcome = await asyncOutcomeOf(() =>
+                writeEvidenceFile(pinned, FLAG_OFF_REPORT, REPORT_TEXT)
+            )
+
+            assert.deepEqual(
+                { outcome, files: await filesUnder(root) },
+                {
+                    outcome: { threw: "Error", message: DIRECTORY_CHANGED },
+                    files: row.files,
+                }
+            )
+        })
+    }
+})
+
+test("writeEvidenceFile_directoryRestoredAfterChange_staysRefused", async (t) => {
+    const { root, evidenceDir, pinned } = await pinnedLayout(t)
+    await DIRECTORY_CHANGES.linkToOtherDirectory(root, evidenceDir)
+    const whileLinked = await asyncOutcomeOf(() =>
+        writeEvidenceFile(pinned, "flag-off-home.png", PNG_BYTES)
+    )
+    // The link removed, not followed, and the pinned directory put back.
+    await rm(evidenceDir)
+    await rename(path.join(root, "moved"), evidenceDir)
+
+    const restored = await asyncOutcomeOf(() =>
+        writeEvidenceFile(pinned, FLAG_OFF_REPORT, REPORT_TEXT)
+    )
+
+    const refused = { threw: "Error", message: DIRECTORY_CHANGED }
+    assert.deepEqual(
+        {
+            whileLinked,
+            restored,
+            samePinnedDirectory:
+                (await lstat(evidenceDir, { bigint: true })).ino === pinned.ino,
+            files: await filesUnder(root),
+        },
+        {
+            whileLinked: refused,
+            restored: refused,
+            samePinnedDirectory: true,
+            files: {},
+        }
+    )
+})
+
+test("writeEvidenceFile_directorySwappedDuringWrite_writesNoBytesOutside", async (t) => {
+    const fileName = "flag-off-home.png"
+    // Windows refuses to move a directory while a file in it is open, as
+    // the staging file is from its open to the end of the write.
+    const whileStagingOpen =
+        process.platform === "win32" &&
+        "Windows refuses to move a directory that holds an open file"
+    const rows = [
+        {
+            // The staging file opens in `other` and is removed from there.
+            name: "beforeStagingOpen",
+            publish: LINKED_STAGING,
+            call: "openFile",
+            when: "before",
+            change: "linkToOtherDirectory",
+            files: {},
+        },
+        {
+            // The staging file stays in the pinned directory, moved away.
+            name: "beforeHardLink",
+            publish: LINKED_STAGING,
+            skip: whileStagingOpen,
+            call: "linkFile",
+            when: "before",
+            change: "linkToOtherDirectory",
+            files: {
+                [path.join("moved", `.${fileName}.<uuid>.partial`)]:
+                    REPORT_TEXT,
+            },
+        },
+        {
+            // Published in the pinned directory before the change.
+            name: "afterHardLink",
+            publish: LINKED_STAGING,
+            skip: whileStagingOpen,
+            call: "linkFile",
+            when: "after",
+            change: "linkToSameDirectory",
+            files: { [path.join("moved", fileName)]: REPORT_TEXT },
+        },
+        {
+            // The file opens in `other`, and no byte is written to it.
+            name: "beforeExclusiveOpen",
+            publish: EXCLUSIVE_OPEN,
+            call: "openFile",
+            when: "before",
+            change: "linkToOtherDirectory",
+            files: { [path.join("other", fileName)]: "" },
+        },
+    ]
+    for (const row of rows) {
+        const skip = row.skip || row.publish.skip
+        await t.test(row.name, { skip }, async (st) => {
+            const { root, evidenceDir, pinned } = await pinnedLayout(st)
+            const options = hooked(row.publish, row.call, {
+                [row.when]: () =>
+                    DIRECTORY_CHANGES[row.change](root, evidenceDir),
+            })
+
+            const outcome = await asyncOutcomeOf(() =>
+                writeEvidenceFile(pinned, fileName, REPORT_TEXT, options)
+            )
+
+            assert.deepEqual(
+                { outcome, files: await filesUnder(root) },
+                {
+                    outcome: { threw: "Error", message: DIRECTORY_CHANGED },
+                    files: row.files,
+                }
+            )
+        })
+    }
+})
+
+test(
+    "writeEvidenceFile_permissionDenied_throwsTheFailureAsItCame",
+    {
+        skip:
+            (process.platform === "win32" && "Windows keeps no file modes") ||
+            (process.getuid?.() === 0 && "root is never denied permission"),
+    },
+    async (t) => {
+        const fileName = "post-shutdown-home.png"
+        const rows = [
+            {
+                // The pinned path cannot be looked at: no verdict on it.
+                name: "directoryLookup",
+                deny: (root) => path.join(root, "parent"),
+                mode: 0o000,
+                when: "beforeWrite",
+                message: /^EACCES: permission denied, lstat /,
+                files: {},
+            },
+            {
+                // Published, but the staging name cannot be removed.
+                name: "stagingRemoval",
+                deny: (root) => path.join(root, "parent", "evidence"),
+                mode: 0o500,
+                when: "afterHardLink",
+                message: /^EACCES: permission denied, unlink /,
+                files: {
+                    [path.join("parent", "evidence", fileName)]: REPORT_TEXT,
+                    [path.join(
+                        "parent",
+                        "evidence",
+                        `.${fileName}.<uuid>.partial`
+                    )]: REPORT_TEXT,
+                },
+            },
+        ]
+        for (const row of rows) {
+            await t.test(row.name, async (st) => {
+                const { root, pinned } = await pinnedLayout(st)
+                const denied = row.deny(root)
+                const deny = () => chmod(denied, row.mode)
+                const options = hooked(LINKED_STAGING, "linkFile", {
+                    after: row.when === "afterHardLink" ? deny : null,
+                })
+
+                let outcome
+                try {
+                    if (row.when === "beforeWrite") {
+                        await deny()
+                    }
+                    outcome = await asyncOutcomeOf(() =>
+                        writeEvidenceFile(
+                            pinned,
+                            fileName,
+                            REPORT_TEXT,
+                            options
+                        )
+                    )
+                } finally {
+                    // Before the directory is listed or removed.
+                    await chmod(denied, 0o700)
+                }
+
+                // The message itself is shown when it does not match.
+                assert.deepEqual(
+                    {
+                        threw: outcome.threw,
+                        message: row.message.test(outcome.message ?? "")
+                            ? "matches"
+                            : outcome.message,
+                        files: await filesUnder(root),
+                    },
+                    { threw: "Error", message: "matches", files: row.files }
+                )
+            })
+        }
+    }
+)
+
+test("writeEvidenceFile_hardLinkRefused_failsWithoutWritingTheName", async (t) => {
+    const fileName = "insights-page.png"
+    const refused = `the evidence directory refused the hard link that publishes ${fileName} without following a link, so it was not written`
+    const rows = [
+        { code: "EPERM", message: refused },
+        { code: "ENOTSUP", message: refused },
+        { code: "EXDEV", message: refused },
+        { code: "EINVAL", message: refused },
+        // Any other failure is thrown as it came.
+        { code: "EIO", message: "EIO: the link failed" },
+    ]
+    for (const row of rows) {
+        await t.test(row.code, async (st) => {
+            const evidenceDir = await pinEvidenceDirectory(await tempDir(st))
+            const linkFile = async () => {
+                throw Object.assign(new Error(`${row.code}: the link failed`), {
+                    code: row.code,
+                })
+            }
+
+            const outcome = await asyncOutcomeOf(() =>
+                writeEvidenceFile(evidenceDir, fileName, PNG_BYTES, {
+                    ...LINKED_STAGING.options,
+                    linkFile,
+                })
+            )
+
+            assert.deepEqual(
+                { outcome, names: await readdir(evidenceDir.path) },
+                {
+                    outcome: { threw: "Error", message: row.message },
+                    names: [],
+                }
+            )
+        })
+    }
+})
+
+test("pinEvidenceDirectory_entryAtPath_pinsOnlyARealDirectory", async (t) => {
+    const rows = [
+        {
+            name: "directory_pinsItsPath",
+            make: async (root) => {
+                const real = path.join(root, "evidence")
+                await mkdir(real)
+                return { given: real, real }
+            },
+        },
+        {
+            name: "linkedDirectory_pinsTheDirectoryLinkedTo",
+            make: async (root) => {
+                const real = path.join(root, "evidence")
+                await mkdir(real)
+                const given = path.join(root, "linked")
+                await symlink(real, given, "junction")
+                return { given, real }
+            },
+        },
+        {
+            name: "file_throws",
+            make: async (root) => {
+                const given = path.join(root, "evidence")
+                await writeFile(given, EARLIER_EVIDENCE)
+                return { given, real: null }
+            },
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async (st) => {
+            const root = await realpath(await tempDir(st))
+            const { given, real } = await row.make(root)
+            const pinnable =
+                real === null ? null : await lstat(real, { bigint: true })
+
+            const outcome = await asyncOutcomeOf(() =>
+                pinEvidenceDirectory(given)
+            )
+
+            assert.deepEqual(
+                outcome,
+                pinnable === null
+                    ? {
+                          threw: "Error",
+                          message: "the evidence directory is not a directory",
+                      }
+                    : {
+                          returned: {
+                              path: real,
+                              dev: pinnable.dev,
+                              ino: pinnable.ino,
+                          },
+                      }
+            )
+        })
+    }
+})
+
+test("main_evidenceNameTaken_failsBeforeAnyCheckAndKeepsTheEntry", async (t) => {
+    const flagOn = {
+        evaluationIntervalSeconds: 30,
+        holder: RAW_HOLDER,
+        empty: EMPTY,
+        alerts: rawAlerts(),
+    }
+    const setupFailed = (fileName) => [
+        { name: "setup", status: "FAIL", reason: nameTaken(fileName) },
+    ]
+    const rows = [
+        {
+            name: "flagOffReportFile_failsSetupAndEvidence",
+            mode: "flag-off",
+            fixture: { holder: RAW_HOLDER },
+            taken: TAKEN_NAMES[0],
+            fileName: FLAG_OFF_REPORT,
+            stdout: [
+                `FAIL setup: ${nameTaken(FLAG_OFF_REPORT)}`,
+                `FAIL evidence: ${nameTaken(FLAG_OFF_REPORT)}`,
+            ],
+            reportChecks: null,
+        },
+        {
+            name: "flagOffScreenshotFile_failsSetupAndWritesReport",
+            mode: "flag-off",
+            fixture: { holder: RAW_HOLDER },
+            taken: TAKEN_NAMES[0],
+            fileName: "flag-off-home.png",
+            stdout: [`FAIL setup: ${nameTaken("flag-off-home.png")}`],
+            reportChecks: setupFailed("flag-off-home.png"),
+        },
+        {
+            name: "flagOnScreenshotDanglingLink_failsSetupAndWritesReport",
+            mode: "flag-on",
+            fixture: flagOn,
+            taken: TAKEN_NAMES[2],
+            fileName: "legacy-sidebar-668-off.png",
+            stdout: [`FAIL setup: ${nameTaken("legacy-sidebar-668-off.png")}`],
+            reportChecks: setupFailed("legacy-sidebar-668-off.png"),
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async (st) => {
+            const { root, evidenceDir } = await evidenceRoot(st)
+            const fixture = path.join(root, "fixture.json")
+            await writeFile(fixture, JSON.stringify(row.fixture))
+            const planted = path.join(evidenceDir, row.fileName)
+            if (!(await row.taken.plant(st, root, planted))) {
+                return
+            }
+            const before = await entriesUnder(root)
+            const report = path.join(
+                "evidence",
+                `portfolio-insights-page-check-${row.mode}.json`
+            )
+
+            // An origin nothing serves: a run that went on would fail there.
+            const run = runNode([
+                MODULE_PATH,
+                "--base-url",
+                "http://localhost:9",
+                "--mode",
+                row.mode,
+                "--fixture",
+                fixture,
+                "--evidence-dir",
+                evidenceDir,
+            ])
+            const after = await entriesUnder(root)
+            // The report the run wrote where its name was free; every other
+            // entry must be as it was.
+            const written =
+                before[report] === undefined ? after[report] : undefined
+            if (written !== undefined) {
+                delete after[report]
+            }
+
+            assert.deepEqual(
+                {
+                    status: run.status,
+                    stdout: run.stdout,
+                    entries: after,
+                    reportChecks:
+                        written === undefined
+                            ? null
+                            : JSON.parse(written.text).checks.map(
+                                  ({ name, status, reason }) => ({
+                                      name,
+                                      status,
+                                      reason,
+                                  })
+                              ),
+                },
+                {
+                    status: 1,
+                    stdout: row.stdout,
+                    entries: before,
+                    reportChecks: row.reportChecks,
+                }
+            )
+        })
+    }
+})
+
+test("main_evidenceDirIsAFile_failsSetupAndEvidenceAndKeepsTheFile", async (t) => {
+    const root = await tempDir(t)
+    const fixture = path.join(root, "fixture.json")
+    await writeFile(fixture, JSON.stringify({ holder: RAW_HOLDER }))
+    const evidenceDir = path.join(root, "evidence")
+    await writeFile(evidenceDir, EARLIER_EVIDENCE)
+    const before = await entriesUnder(root)
+    // The setup cannot create the directory, and the report write, which
+    // tries again for a directory the setup could not pin, cannot either.
+    const reason = `EEXIST: file already exists, mkdir '${evidenceDir}'`
+
+    const run = runNode([
+        MODULE_PATH,
+        "--base-url",
+        "http://localhost:9",
+        "--mode",
+        "flag-off",
+        "--fixture",
+        fixture,
+        "--evidence-dir",
+        evidenceDir,
+    ])
+
+    assert.deepEqual(
+        {
+            status: run.status,
+            stdout: run.stdout,
+            entries: await entriesUnder(root),
+        },
+        {
+            status: 1,
+            stdout: [`FAIL setup: ${reason}`, `FAIL evidence: ${reason}`],
+            entries: before,
+        }
+    )
 })

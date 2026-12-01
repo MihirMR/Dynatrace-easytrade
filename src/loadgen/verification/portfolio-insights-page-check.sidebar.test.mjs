@@ -19,9 +19,11 @@ import { test } from "node:test"
 import puppeteer from "puppeteer"
 
 import {
+    browserLaunchOptions,
     compareLegacySidebarLayouts,
     projectLegacySidebar,
     readLegacySidebar,
+    startDenyProxy,
 } from "./portfolio-insights-page-check.mjs"
 
 /**
@@ -577,11 +579,17 @@ test("readLegacySidebar_linkMarkup_readsWhetherEachLinkIsRendered", async (t) =>
             ),
         },
     ]
-    // The check's own launch options: Chrome refuses its sandbox as root.
-    const browser = await puppeteer.launch({
-        headless: true,
-        args: ["--no-sandbox"],
-    })
+    // The check's own launch options, its sandbox and deny proxy included.
+    const proxy = await startDenyProxy()
+    let browser
+    try {
+        browser = await puppeteer.launch(
+            browserLaunchOptions(new URL(PAGE_URL).origin, proxy.port)
+        )
+    } catch (error) {
+        await proxy.close()
+        throw error
+    }
     try {
         const page = await browser.newPage()
         // Every request is answered here, so no row reaches a network.
@@ -611,6 +619,10 @@ test("readLegacySidebar_linkMarkup_readsWhetherEachLinkIsRendered", async (t) =>
             })
         }
     } finally {
-        await browser.close()
+        try {
+            await browser.close()
+        } finally {
+            await proxy.close()
+        }
     }
 })

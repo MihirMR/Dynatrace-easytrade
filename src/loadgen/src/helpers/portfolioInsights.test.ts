@@ -21,12 +21,15 @@ import {
     OriginBoundSelector,
     OwnedAlertOutcome,
     PAGE_ACTION_TIMEOUT_MS,
+    PAGE_NOT_HELD_TO_ORIGIN,
     createAndDeleteOwnedAlert,
     gotoPortfolioInsightsPage,
+    holdPageToOrigin,
     isPortfolioInsightsEnabled,
     loginWithoutLoggingPassword,
     openPageAndRunOwnedAlert,
     ownedAlertFailure,
+    requirePageHeldToOrigin,
     withVisitLogger,
 } from "./portfolioInsights"
 
@@ -2951,6 +2954,14 @@ type FakeElementOptions = {
     held?: Partial<Record<ElementStage, Promise<unknown>>>
     /** stage -> the error the stage rejects with */
     failing?: Partial<Record<ElementStage, Error>>
+    /**
+     * what the element's frame answers as its page, such as one
+     * holdPageToOrigin holds, which a credential write requires; such a page
+     * has no mouse, so the element is only written into. By default the frame
+     * answers a page with only the mouse that clicks the element, which no
+     * hold holds.
+     */
+    page?: object
 }
 
 /**
@@ -2975,6 +2986,7 @@ class FakeElement {
     private readonly intersectsFromCheck: number
     private readonly held: Partial<Record<ElementStage, Promise<unknown>>>
     private readonly failing: Partial<Record<ElementStage, Error>>
+    private readonly page: object | undefined
     private checks = 0
     private markFocused: () => void = () => undefined
     private navigated: () => void = () => undefined
@@ -2985,6 +2997,7 @@ class FakeElement {
         this.intersectsFromCheck = options.intersectsFromCheck ?? 1
         this.held = options.held ?? {}
         this.failing = options.failing ?? {}
+        this.page = options.page
         this.field = new FakeField(
             (entry) => this.record(entry),
             options.document ?? fakeDocument(LOGIN_ORIGIN),
@@ -3052,12 +3065,13 @@ class FakeElement {
                 })
                 return this.answer("waitForNavigation", navigation)
             },
-            page: () => ({
-                mouse: {
-                    click: (x: number, y: number, options?: ClickOptions) =>
-                        this.click(x, y, options),
+            page: () =>
+                this.page ?? {
+                    mouse: {
+                        click: (x: number, y: number, options?: ClickOptions) =>
+                            this.click(x, y, options),
+                    },
                 },
-            }),
         }
     }
 
@@ -3134,16 +3148,26 @@ class FakeHandle implements IHandleWrapper {
 class FakeLoginPage {
     readonly trace: string[] = []
     readonly document = fakeDocument(LOGIN_ORIGIN)
-    readonly username = this.element("username", "")
-    readonly password = this.element("password", STALE_PASSWORD)
-    private readonly elements = new Map<string, FakeElement>([
-        [selectors.loginPage_username.value, this.username],
-        [selectors.loginPage_password.value, this.password],
-        [
-            selectors.loginPage_loginButton.value,
-            this.element("loginButton", ""),
-        ],
-    ])
+    readonly username: FakeElement
+    readonly password: FakeElement
+    private readonly elements: Map<string, FakeElement>
+
+    /**
+     * @param fieldPage the page the two fields' frames answer, such as one
+     * holdPageToOrigin holds; the login button keeps its own, which clicks it
+     */
+    constructor(fieldPage: object) {
+        this.username = this.element("username", "", fieldPage)
+        this.password = this.element("password", STALE_PASSWORD, fieldPage)
+        this.elements = new Map([
+            [selectors.loginPage_username.value, this.username],
+            [selectors.loginPage_password.value, this.password],
+            [
+                selectors.loginPage_loginButton.value,
+                this.element("loginButton", ""),
+            ],
+        ])
+    }
 
     /** The element of an XPath query, recorded as found. */
     find(query: string): FakeElement {
@@ -3163,12 +3187,13 @@ class FakeLoginPage {
         return this as unknown as Page
     }
 
-    private element(name: string, text: string): FakeElement {
+    private element(name: string, text: string, page?: object): FakeElement {
         return new FakeElement({
             name,
             trace: this.trace,
             document: this.document,
             text,
+            page,
         })
     }
 }
@@ -3256,7 +3281,7 @@ function writtenSteps(text: string, name?: string): string[] {
 }
 
 test("loginWithoutLoggingPassword_debugLogging_credentialsInNoEntry", async (t) => {
-    const page = new FakeLoginPage()
+    const page = new FakeLoginPage((await heldPage()).page)
     showDocument(t, page.document)
     const { logger, entries } = wholeEntryLogger()
     const pageActions = new PageActions(
@@ -3383,7 +3408,7 @@ const loginRedirectRows: {
 test("loginWithoutLoggingPassword_documentLeftOrigin_rejectsWithNothingFurtherWritten", async (t) => {
     for (const row of loginRedirectRows) {
         await t.test(row.name, async (st) => {
-            const page = new FakeLoginPage()
+            const page = new FakeLoginPage((await heldPage()).page)
             showDocument(st, page.document)
             const redirect = (): void => {
                 page.document.location.origin = ELSEWHERE_ORIGIN
@@ -3429,6 +3454,55 @@ test("loginWithoutLoggingPassword_documentLeftOrigin_rejectsWithNothingFurtherWr
             )
         })
     }
+})
+
+// The page's hold breaks once the username is written: the password field,
+// whose hold is checked right before its write, gets nothing, and nothing
+// after it runs, no login click included.
+test("loginWithoutLoggingPassword_holdBreaksBetweenFields_rejectsWithNoPasswordWritten", async (t) => {
+    const held = (await heldPage()).page
+    const page = new FakeLoginPage(held)
+    showDocument(t, page.document)
+    const inner = new LoginInnerActions(page, () => {
+        breakHoldOf(held)
+    })
+    const { logger, entries } = wholeEntryLogger()
+
+    const settled = await settledStep(
+        loginWithoutLoggingPassword(
+            new BoundedPageActions(inner, logger),
+            LOGIN_USER,
+            BASE_URL
+        )
+    )
+
+    assert.deepEqual(
+        {
+            settled,
+            trace: page.trace,
+            fields: [page.username.text(), page.password.text()],
+            exposed: [...entries, JSON.stringify(settled)].filter((text) =>
+                text.includes(LOGIN_USER.password)
+            ),
+        },
+        {
+            settled: {
+                name: "Error",
+                message: PAGE_NOT_HELD_TO_ORIGIN,
+                cause: undefined,
+            },
+            trace: [
+                USERNAME_FOUND,
+                ...writtenSteps(LOGIN_USER.username, "username"),
+                "shortDelay",
+                PASSWORD_FOUND,
+                "password focus",
+                "password isIntersectingViewport",
+            ],
+            fields: [LOGIN_USER.username, STALE_PASSWORD],
+            exposed: [],
+        }
+    )
 })
 
 /**
@@ -5833,6 +5907,8 @@ const boundedActionRows: {
     lastStage?: ElementStage
     /** what lastStage answers with */
     answer?: unknown
+    /** whether the action dispatches only in a page held to LOGIN_ORIGIN */
+    requiresHold?: true
 }[] = [
     {
         name: "click",
@@ -5928,14 +6004,16 @@ const boundedActionRows: {
         trace: writtenSteps(TYPED_VALUE),
         lastStage: "isIntersectingViewport",
         answer: true,
+        requiresHold: true,
     },
 ]
 
 test("BoundedPageActions_elementAction_dispatchesOnElementWithinDeadline", async (t) => {
     for (const row of boundedActionRows) {
         await t.test(row.name, async (st) => {
+            const page = row.requiresHold ? (await heldPage()).page : undefined
             st.mock.timers.enable({ apis: ["setTimeout"] })
-            const element = new FakeElement()
+            const element = new FakeElement({ page })
             showDocument(st, element.field.ownerDocument)
             const inner = new RecordingInnerActions(targetHandle(element))
             const { logger, records } = recordingLogger()
@@ -6733,6 +6811,7 @@ test("BoundedPageActions_enterCredential_writesOnlyIntoFieldOfDocumentAtOrigin",
                 document: doc,
                 text: STALE_PASSWORD,
                 failing: row.failing,
+                page: (await heldPage()).page,
             })
             row.prepare?.(element)
             showDocument(st, doc)
@@ -6775,6 +6854,105 @@ test("BoundedPageActions_enterCredential_writesOnlyIntoFieldOfDocumentAtOrigin",
                     trace: row.trace,
                     text: written ? TYPED_VALUE : STALE_PASSWORD,
                     disposed: !written,
+                    exposed: [],
+                }
+            )
+        })
+    }
+})
+
+// The hold is checked right before the write, so a page that is not held to
+// the origin, never or no longer, gets nothing written, even with its
+// document at that origin, and even when its hold breaks while the field
+// scrolls into view, after any check before the action.
+test("BoundedPageActions_enterCredential_pageNotHeldToOrigin_writesNothingAndThrowsPageNotHeld", async (t) => {
+    const rows: {
+        name: string
+        /** whether the field's page is held to ORIGIN before the action */
+        held: boolean
+        /** the origin enterCredential requires, and the document is at */
+        origin: string
+        /** when the field's page's hold breaks; unset when it never does */
+        breaks?: "beforeTheAction" | "duringTheViewportWait"
+    }[] = [
+        { name: "neverHeld", held: false, origin: LOGIN_ORIGIN },
+        { name: "heldToAnotherOrigin", held: true, origin: ELSEWHERE_ORIGIN },
+        {
+            name: "holdBrokeBeforeTheAction",
+            held: true,
+            origin: LOGIN_ORIGIN,
+            breaks: "beforeTheAction",
+        },
+        {
+            name: "holdBrokeDuringTheViewportWait",
+            held: true,
+            origin: LOGIN_ORIGIN,
+            breaks: "duringTheViewportWait",
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async (st) => {
+            const page = row.held
+                ? (await heldPage()).page
+                : new FakeGuardPage()
+            let scrolledIntoView: (inView: boolean) => void = () => undefined
+            const viewportCheck = new Promise<boolean>((resolve) => {
+                scrolledIntoView = resolve
+            })
+            const doc = fakeDocument(row.origin)
+            const element = new FakeElement({
+                document: doc,
+                text: STALE_PASSWORD,
+                page,
+                held:
+                    row.breaks === "duringTheViewportWait"
+                        ? { isIntersectingViewport: viewportCheck }
+                        : {},
+            })
+            showDocument(st, doc)
+            if (row.breaks === "beforeTheAction") {
+                breakHoldOf(page)
+            }
+            const { logger, entries } = wholeEntryLogger()
+            const bounded = new BoundedPageActions(
+                new RecordingInnerActions(targetHandle(element)),
+                logger
+            )
+
+            const pending = settledStep(
+                bounded.enterCredential(
+                    targetHandle(element),
+                    TYPED_VALUE,
+                    row.origin
+                )
+            )
+            if (row.breaks === "duringTheViewportWait") {
+                await element.focused
+                breakHoldOf(page)
+                scrolledIntoView(true)
+            }
+            const settled = await pending
+            await drained()
+
+            assert.deepEqual(
+                {
+                    settled,
+                    trace: element.trace,
+                    text: element.text(),
+                    disposed: element.disposed,
+                    exposed: [...entries, JSON.stringify(settled)].filter(
+                        (text) => text.includes(TYPED_VALUE)
+                    ),
+                },
+                {
+                    settled: {
+                        name: "Error",
+                        message: PAGE_NOT_HELD_TO_ORIGIN,
+                        cause: undefined,
+                    },
+                    trace: IN_VIEW,
+                    text: STALE_PASSWORD,
+                    disposed: true,
                     exposed: [],
                 }
             )
@@ -7083,4 +7261,1156 @@ test("createAndDeleteOwnedAlert_randomBounds_submitsNormalisedMarker", async (t)
             )
         })
     }
+})
+
+type GuardListener = (value: unknown) => void
+
+/** The listeners of a fake Puppeteer event source, in the order added. */
+class FakeEvents {
+    private readonly entries: {
+        event: string
+        listener: GuardListener
+        once: boolean
+    }[] = []
+
+    on(event: string, listener: GuardListener): this {
+        this.entries.push({ event, listener, once: false })
+        return this
+    }
+
+    once(event: string, listener: GuardListener): this {
+        this.entries.push({ event, listener, once: true })
+        return this
+    }
+
+    off(event: string, listener: GuardListener): this {
+        const index = this.entries.findIndex(
+            (entry) => entry.event === event && entry.listener === listener
+        )
+        if (index >= 0) {
+            this.entries.splice(index, 1)
+        }
+        return this
+    }
+
+    emit(event: string, value?: unknown): void {
+        for (const entry of this.entries.filter((e) => e.event === event)) {
+            if (entry.once) {
+                this.off(event, entry.listener)
+            }
+            entry.listener(value)
+        }
+    }
+
+    listenerCount(event: string): number {
+        return this.entries.filter((entry) => entry.event === event).length
+    }
+}
+
+/**
+ * A request as Puppeteer's interception pauses it, which records how it was
+ * resolved. Resolving it rejects with failure when one is given, or throws
+ * thrown as it is called; reading its resource type throws typeFailure.
+ */
+class FakeInterceptedRequest {
+    resolution: string | undefined
+    private handled: boolean
+    private readonly failure: Error | undefined
+    private readonly thrown: Error | undefined
+    private readonly typeFailure: Error | undefined
+
+    constructor(
+        private readonly address: string,
+        private readonly verb = "GET",
+        private readonly type = "fetch",
+        {
+            handled = false,
+            failure,
+            thrown,
+            typeFailure,
+        }: {
+            handled?: boolean
+            failure?: Error
+            thrown?: Error
+            typeFailure?: Error
+        } = {}
+    ) {
+        this.handled = handled
+        this.failure = failure
+        this.thrown = thrown
+        this.typeFailure = typeFailure
+    }
+
+    url(): string {
+        return this.address
+    }
+
+    method(): string {
+        return this.verb
+    }
+
+    resourceType(): string {
+        if (this.typeFailure !== undefined) {
+            throw this.typeFailure
+        }
+        return this.type
+    }
+
+    isInterceptResolutionHandled(): boolean {
+        return this.handled
+    }
+
+    continue(): Promise<void> {
+        return this.resolve("continue")
+    }
+
+    abort(errorCode?: string): Promise<void> {
+        return this.resolve(`abort ${errorCode}`)
+    }
+
+    private resolve(resolution: string): Promise<void> {
+        this.handled = true
+        this.resolution = resolution
+        if (this.thrown !== undefined) {
+            throw this.thrown
+        }
+        return this.failure === undefined
+            ? Promise.resolve()
+            : Promise.reject(this.failure)
+    }
+}
+
+/**
+ * A target in the guarded page's browser context. Reading its page rejects
+ * with pageFailure, closing that page rejects with closeFailure, and a page
+ * target that is pageless reads no page, when each is given.
+ */
+class FakeTarget {
+    closed = false
+
+    constructor(
+        private readonly kind: string,
+        private readonly pageFailure?: Error,
+        private readonly closeFailure?: Error,
+        private readonly pageless = false
+    ) {}
+
+    type(): string {
+        return this.kind
+    }
+
+    async page(): Promise<{ close(): Promise<void> } | null> {
+        if (this.pageFailure !== undefined) {
+            throw this.pageFailure
+        }
+        return this.kind === "page" && !this.pageless
+            ? {
+                  close: async () => {
+                      if (this.closeFailure !== undefined) {
+                          throw this.closeFailure
+                      }
+                      this.closed = true
+                  },
+              }
+            : null
+    }
+}
+
+/**
+ * The browser context of a guarded page, with the targets it holds. It
+ * counts each close, which rejects with closeFailure when one is set, or
+ * throws closeThrows as it is called.
+ */
+class FakeGuardContext {
+    readonly held: FakeTarget[] = []
+    closes = 0
+    closeFailure: Error | undefined
+    closeThrows: Error | undefined
+
+    constructor(readonly id: string | undefined) {}
+
+    targets(): FakeTarget[] {
+        return this.held
+    }
+
+    close(): Promise<void> {
+        this.closes++
+        if (this.closeThrows !== undefined) {
+            throw this.closeThrows
+        }
+        return this.closeFailure === undefined
+            ? Promise.resolve()
+            : Promise.reject(this.closeFailure)
+    }
+}
+
+/** The id of the guarded page's browser context. */
+const GUARD_CONTEXT_ID = "guard-context"
+/** The id of the guarded page's own target. */
+const GUARD_PAGE_TARGET_ID = "guard-page"
+
+/**
+ * The browser connection of a guarded page: it records each command sent on
+ * it, and answers a Target.closeTarget with closeFailure when one is set, by
+ * a rejection, or throws it as the command is sent when closeThrows is set.
+ */
+class FakeGuardConnection extends FakeEvents {
+    readonly sent: string[] = []
+    closeFailure: Error | undefined
+    closeThrows: Error | undefined
+
+    send(method: string, params: { targetId?: string } = {}): Promise<object> {
+        this.sent.push(`${method} ${params.targetId}`)
+        if (this.closeThrows !== undefined) {
+            throw this.closeThrows
+        }
+        return this.closeFailure === undefined
+            ? Promise.resolve({ success: true })
+            : Promise.reject(this.closeFailure)
+    }
+
+    /** Reports a target as the browser does once it is created. */
+    created(type: string, targetId: string, browserContextId?: string): void {
+        this.emit("Target.targetCreated", {
+            targetInfo: { targetId, type, browserContextId },
+        })
+    }
+}
+
+/**
+ * A page holdPageToOrigin can hold: it records each interception and
+ * service worker setting, and each call on the CDP session it opens, and
+ * fails the calls named in failing. A page in the default browser context
+ * has no context id, and a session that is not connected has no connection.
+ */
+class FakeGuardPage extends FakeEvents {
+    readonly calls: string[] = []
+    readonly context: FakeGuardContext
+    readonly connection = new FakeGuardConnection()
+    readonly ownTarget = new FakeTarget("page")
+    closed = false
+    private readonly failing: Map<string, Error>
+    private readonly connected: boolean
+
+    constructor({
+        failing = new Map(),
+        defaultContext = false,
+        connected = true,
+    }: {
+        failing?: Map<string, Error>
+        defaultContext?: boolean
+        connected?: boolean
+    } = {}) {
+        super()
+        this.failing = failing
+        this.connected = connected
+        this.context = new FakeGuardContext(
+            defaultContext ? undefined : GUARD_CONTEXT_ID
+        )
+        this.context.held.push(this.ownTarget)
+    }
+
+    browserContext(): FakeGuardContext {
+        return this.context
+    }
+
+    target(): FakeTarget {
+        return this.ownTarget
+    }
+
+    isClosed(): boolean {
+        return this.closed
+    }
+
+    async createCDPSession(): Promise<{
+        connection(): FakeGuardConnection | undefined
+        send(method: string): Promise<object>
+        detach(): Promise<void>
+    }> {
+        this.record("createCDPSession")
+        return {
+            connection: () => (this.connected ? this.connection : undefined),
+            send: async (method: string) => {
+                this.record(method)
+                return { targetInfo: { targetId: GUARD_PAGE_TARGET_ID } }
+            },
+            detach: async () => {
+                this.record("detach")
+            },
+        }
+    }
+
+    async setBypassServiceWorker(bypass: boolean): Promise<void> {
+        this.record(`setBypassServiceWorker ${bypass}`)
+    }
+
+    async setRequestInterception(enabled: boolean): Promise<void> {
+        this.record(`setRequestInterception ${enabled}`)
+    }
+
+    /** Closes the page as Puppeteer does, with its close event. */
+    close(): void {
+        this.closed = true
+        this.emit("close")
+    }
+
+    asPage(): Page {
+        return this as unknown as Page
+    }
+
+    private record(call: string): void {
+        this.calls.push(call)
+        const failure = this.failing.get(call)
+        if (failure !== undefined) {
+            throw failure
+        }
+    }
+}
+
+const ORIGIN = BASE_URL.origin
+const BLOCKED_OFF_ORIGIN = (method: string, type: string): string =>
+    `warn: Blocked [${method}] [${type}] request off the EasyTrade origin`
+
+/** The level and message of each record, as the visit log prints them. */
+function lines(records: LogRecord[]): string[] {
+    return records.map((record) => `${record.level}: ${record.message}`)
+}
+
+/** A page held to ORIGIN, with the records its hold logs. */
+async function heldPage(): Promise<{
+    page: FakeGuardPage
+    records: LogRecord[]
+}> {
+    const page = new FakeGuardPage()
+    const { logger, records } = recordingLogger()
+    await holdPageToOrigin(page.asPage(), ORIGIN, logger)
+    return { page, records }
+}
+
+/** The line a hold logs as it breaks, as the visit log prints it. */
+const HOLD_BROKEN =
+    "warn: Portfolio insights page hold broken; closing its browser context"
+
+/**
+ * Breaks the hold of page at once, as a request off the origin whose abort
+ * throws does.
+ */
+function breakHoldOf(page: FakeGuardPage): void {
+    page.emit(
+        "request",
+        new FakeInterceptedRequest("http://elsewhere.test/", "GET", "fetch", {
+            thrown: new Error("Request Interception is not enabled!"),
+        })
+    )
+}
+
+test("holdPageToOrigin_request_continuesOnlyTheOriginAndData", async (t) => {
+    const rows: {
+        scenario: string
+        request: FakeInterceptedRequest
+        resolution: string | undefined
+        logged: string[]
+    }[] = [
+        {
+            scenario: "sameOriginDocument",
+            request: new FakeInterceptedRequest(
+                "http://easytrade.test/home",
+                "GET",
+                "document"
+            ),
+            resolution: "continue",
+            logged: [],
+        },
+        {
+            scenario: "sameOriginApiPost",
+            request: new FakeInterceptedRequest(
+                "http://easytrade.test/broker-service/v1/alerts/",
+                "POST",
+                "fetch"
+            ),
+            resolution: "continue",
+            logged: [],
+        },
+        {
+            scenario: "dataUrl",
+            request: new FakeInterceptedRequest(
+                "data:image/png;base64,AAAA",
+                "GET",
+                "image"
+            ),
+            resolution: "continue",
+            logged: [],
+        },
+        {
+            scenario: "otherHostCarryingASecret",
+            request: new FakeInterceptedRequest(
+                `http://${SECRET}.example.test/collect?p=${SECRET}`,
+                "POST",
+                "fetch"
+            ),
+            resolution: "abort blockedbyclient",
+            logged: [BLOCKED_OFF_ORIGIN("POST", "fetch")],
+        },
+        {
+            scenario: "otherPort",
+            request: new FakeInterceptedRequest(
+                "http://easytrade.test:8080/",
+                "GET",
+                "image"
+            ),
+            resolution: "abort blockedbyclient",
+            logged: [BLOCKED_OFF_ORIGIN("GET", "image")],
+        },
+        {
+            scenario: "otherScheme",
+            request: new FakeInterceptedRequest(
+                "https://easytrade.test/",
+                "GET",
+                "document"
+            ),
+            resolution: "abort blockedbyclient",
+            logged: [BLOCKED_OFF_ORIGIN("GET", "document")],
+        },
+        {
+            scenario: "opaqueOrigin",
+            request: new FakeInterceptedRequest(
+                "about:blank",
+                "GET",
+                "document"
+            ),
+            resolution: "abort blockedbyclient",
+            logged: [BLOCKED_OFF_ORIGIN("GET", "document")],
+        },
+        {
+            scenario: "unparsableUrl",
+            request: new FakeInterceptedRequest("not a url", "GET", "other"),
+            resolution: "abort blockedbyclient",
+            logged: [BLOCKED_OFF_ORIGIN("GET", "other")],
+        },
+        {
+            scenario: "methodAndTypeOfNoKnownForm",
+            request: new FakeInterceptedRequest(
+                `http://elsewhere.test/${SECRET}`,
+                `X-${SECRET}`,
+                `type ${SECRET}`
+            ),
+            resolution: "abort blockedbyclient",
+            logged: [BLOCKED_OFF_ORIGIN("non-standard", "other")],
+        },
+        {
+            scenario: "alreadyHandled",
+            request: new FakeInterceptedRequest(
+                "http://elsewhere.test/",
+                "GET",
+                "fetch",
+                { handled: true }
+            ),
+            resolution: undefined,
+            logged: [],
+        },
+    ]
+    for (const { scenario, request, resolution, logged } of rows) {
+        await t.test(scenario, async () => {
+            const { page, records } = await heldPage()
+
+            page.emit("request", request)
+
+            assert.deepEqual(
+                {
+                    resolution: request.resolution,
+                    logged: lines(records),
+                    exposed: lines(records).filter((line) =>
+                        line.includes(SECRET)
+                    ),
+                },
+                { resolution, logged, exposed: [] }
+            )
+        })
+    }
+})
+
+// A continue that fails sends nothing off the origin, since the request stays
+// paused or its page is going away, so the hold stays in place.
+test("holdPageToOrigin_continueFails_logsItsErrorAtDebugAndStaysHeld", async (t) => {
+    const failure = new Error("Request is already handled!")
+    const rows: {
+        name: string
+        url: string
+        options: { failure?: Error; thrown?: Error }
+    }[] = [
+        {
+            name: "originRequestContinueRejects",
+            url: "http://easytrade.test/home",
+            options: { failure },
+        },
+        {
+            name: "originRequestContinueThrows",
+            url: "http://easytrade.test/home",
+            options: { thrown: failure },
+        },
+        {
+            name: "dataUrlContinueRejects",
+            url: "data:image/png;base64,AAAA",
+            options: { failure },
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async () => {
+            const { page, records } = await heldPage()
+            const request = new FakeInterceptedRequest(
+                row.url,
+                "GET",
+                "document",
+                row.options
+            )
+
+            assert.doesNotThrow(() => page.emit("request", request))
+            await drained()
+
+            assert.deepEqual(
+                {
+                    records: records.map(({ level, message, error }) => ({
+                        level,
+                        message,
+                        error,
+                    })),
+                    resolution: request.resolution,
+                    contextCloses: page.context.closes,
+                },
+                {
+                    records: [
+                        {
+                            level: "debug",
+                            message:
+                                "Intercepted request not resolved: error [Error]",
+                            error: failure,
+                        },
+                    ],
+                    resolution: "continue",
+                    contextCloses: 0,
+                }
+            )
+            assert.doesNotThrow(() =>
+                requirePageHeldToOrigin(page.asPage(), ORIGIN)
+            )
+        })
+    }
+})
+
+test("holdPageToOrigin_install_readsItsTargetBypassesServiceWorkersInterceptsAndClosesOpenPages", async () => {
+    const page = new FakeGuardPage()
+    const otherPage = new FakeTarget("page")
+    const worker = new FakeTarget("service_worker")
+    page.context.held.push(otherPage, worker)
+    const { logger, records } = recordingLogger()
+
+    await holdPageToOrigin(page.asPage(), ORIGIN, logger)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.deepEqual(
+        {
+            calls: page.calls,
+            closed: {
+                own: page.ownTarget.closed,
+                other: otherPage.closed,
+                worker: worker.closed,
+            },
+            listening: page.connection.listenerCount("Target.targetCreated"),
+            logged: lines(records),
+        },
+        {
+            calls: [
+                "createCDPSession",
+                "Target.getTargetInfo",
+                "detach",
+                "setBypassServiceWorker true",
+                "setRequestInterception true",
+            ],
+            closed: { own: false, other: true, worker: false },
+            listening: 1,
+            logged: [
+                "warn: Closing a [page] target opened beside the portfolio insights page",
+            ],
+        }
+    )
+    assert.doesNotThrow(() => requirePageHeldToOrigin(page.asPage(), ORIGIN))
+})
+
+// Whatever the browser reports anywhere else, the hold closes only a tab,
+// page or shared worker of its own context, and never its own page.
+test("holdPageToOrigin_targetCreated_closesOnlyTabsPagesAndSharedWorkersOfItsContext", async (t) => {
+    type Row = {
+        scenario: string
+        type: string
+        targetId: string
+        browserContextId: string | undefined
+        closed: boolean
+    }
+    const inContext = (
+        scenario: string,
+        type: string,
+        closed: boolean
+    ): Row => ({
+        scenario,
+        type,
+        targetId: `opened-${type}`,
+        browserContextId: GUARD_CONTEXT_ID,
+        closed,
+    })
+    const rows: Row[] = [
+        inContext("tab", "tab", true),
+        inContext("page", "page", true),
+        inContext("sharedWorker", "shared_worker", true),
+        inContext("dedicatedWorker", "worker", false),
+        inContext("serviceWorker", "service_worker", false),
+        inContext("frame", "iframe", false),
+        {
+            scenario: "ownPage",
+            type: "page",
+            targetId: GUARD_PAGE_TARGET_ID,
+            browserContextId: GUARD_CONTEXT_ID,
+            closed: false,
+        },
+        {
+            scenario: "tabOfAnotherContext",
+            type: "tab",
+            targetId: "other-visit-tab",
+            browserContextId: "other-visit-context",
+            closed: false,
+        },
+        {
+            scenario: "tabOfTheDefaultContext",
+            type: "tab",
+            targetId: "default-tab",
+            browserContextId: undefined,
+            closed: false,
+        },
+    ]
+    for (const { scenario, type, targetId, browserContextId, closed } of rows) {
+        await t.test(scenario, async () => {
+            const { page, records } = await heldPage()
+
+            page.connection.created(type, targetId, browserContextId)
+            await new Promise((resolve) => setImmediate(resolve))
+
+            assert.deepEqual(
+                { sent: page.connection.sent, logged: lines(records) },
+                closed
+                    ? {
+                          sent: [`Target.closeTarget ${targetId}`],
+                          logged: [
+                              `warn: Closing a [${type}] target opened beside the portfolio insights page`,
+                          ],
+                      }
+                    : { sent: [], logged: [] }
+            )
+        })
+    }
+})
+
+/** A request off the origin whose URL carries SECRET. */
+const OFF_ORIGIN_URL = `http://${SECRET}.example.test/collect?p=${SECRET}`
+
+// Each failure may leave a target running beside the page, or a request off
+// the origin unaborted, so the hold breaks: the page is held no more, its
+// browser context is closed once, and one line, naming no URL, carries the
+// failure. The listener that met the failure throws nothing.
+test("holdPageToOrigin_closeOrAbortFails_breaksTheHoldAndClosesItsContextOnce", async (t) => {
+    const failure = new Error("Protocol error: Target closed")
+    const pagelessFailure =
+        "Page target opened beside the portfolio insights page has no page to close"
+    const closingPage =
+        "warn: Closing a [page] target opened beside the portfolio insights page"
+    const closingTab =
+        "warn: Closing a [tab] target opened beside the portfolio insights page"
+    const reportPopup = (page: FakeGuardPage): void => {
+        page.connection.created("tab", "popup", GUARD_CONTEXT_ID)
+    }
+    const sendOffOrigin =
+        (options: { failure?: Error; thrown?: Error; typeFailure?: Error }) =>
+        (page: FakeGuardPage): void => {
+            page.emit(
+                "request",
+                new FakeInterceptedRequest(
+                    OFF_ORIGIN_URL,
+                    "POST",
+                    "fetch",
+                    options
+                )
+            )
+        }
+    const rows: {
+        name: string
+        /** prepares the page before the hold is installed */
+        open?: (page: FakeGuardPage) => void
+        /** what the browser reports once the hold is in place */
+        report?: (page: FakeGuardPage) => void
+        /** the lines before the break's own */
+        before: string[]
+        /** the error the break's line carries, or that error's message */
+        error: Error | string
+    }[] = [
+        {
+            name: "openPageUnreadable",
+            open: (page) => {
+                page.context.held.push(new FakeTarget("page", failure))
+            },
+            before: [closingPage],
+            error: failure,
+        },
+        {
+            name: "openPageCloseRejects",
+            open: (page) => {
+                page.context.held.push(
+                    new FakeTarget("page", undefined, failure)
+                )
+            },
+            before: [closingPage],
+            error: failure,
+        },
+        {
+            name: "openPageTargetPageless",
+            open: (page) => {
+                page.context.held.push(
+                    new FakeTarget("page", undefined, undefined, true)
+                )
+            },
+            before: [closingPage],
+            error: pagelessFailure,
+        },
+        {
+            name: "createdTargetCloseRejects",
+            open: (page) => {
+                page.connection.closeFailure = failure
+            },
+            report: reportPopup,
+            before: [closingTab],
+            error: failure,
+        },
+        {
+            name: "createdTargetCloseThrows",
+            open: (page) => {
+                page.connection.closeThrows = failure
+            },
+            report: reportPopup,
+            before: [closingTab],
+            error: failure,
+        },
+        {
+            name: "abortRejects",
+            report: sendOffOrigin({ failure }),
+            before: [BLOCKED_OFF_ORIGIN("POST", "fetch")],
+            error: failure,
+        },
+        {
+            name: "abortThrows",
+            report: sendOffOrigin({ thrown: failure }),
+            before: [],
+            error: failure,
+        },
+        {
+            name: "listenerThrowsAfterTheAbort",
+            report: sendOffOrigin({ typeFailure: failure }),
+            before: [],
+            error: failure,
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async () => {
+            const page = new FakeGuardPage()
+            row.open?.(page)
+            const { logger, records } = recordingLogger()
+
+            await holdPageToOrigin(page.asPage(), ORIGIN, logger)
+            assert.doesNotThrow(() => row.report?.(page))
+            await drained()
+
+            const broken = records.find(
+                (record) => `${record.level}: ${record.message}` === HOLD_BROKEN
+            )
+            assert.deepEqual(
+                {
+                    logged: lines(records),
+                    error:
+                        typeof row.error === "string" &&
+                        broken?.error instanceof Error
+                            ? broken.error.message
+                            : broken?.error,
+                    metadata: broken?.metadata,
+                    exposed: lines(records).filter((line) =>
+                        line.includes(SECRET)
+                    ),
+                    contextCloses: page.context.closes,
+                    held: (() => {
+                        try {
+                            requirePageHeldToOrigin(page.asPage(), ORIGIN)
+                            return "held"
+                        } catch (error) {
+                            return error instanceof Error
+                                ? error.message
+                                : "thrown"
+                        }
+                    })(),
+                },
+                {
+                    logged: [...row.before, HOLD_BROKEN],
+                    error: row.error,
+                    metadata: ["error"],
+                    exposed: [],
+                    contextCloses: 1,
+                    held: PAGE_NOT_HELD_TO_ORIGIN,
+                }
+            )
+        })
+    }
+})
+
+// Every later failure finds the hold broken already: no second line and no
+// second close, while the listeners go on aborting and closing.
+test("holdPageToOrigin_failsAgainAfterTheBreak_breaksOnlyOnce", async () => {
+    const failure = new Error("Request is already handled!")
+    const { page, records } = await heldPage()
+    page.connection.closeFailure = failure
+    const unabortable = (): FakeInterceptedRequest =>
+        new FakeInterceptedRequest(OFF_ORIGIN_URL, "GET", "image", { failure })
+
+    page.emit("request", unabortable())
+    await drained()
+    page.emit("request", unabortable())
+    page.connection.created("tab", "popup", GUARD_CONTEXT_ID)
+    await drained()
+
+    assert.deepEqual(
+        { logged: lines(records), contextCloses: page.context.closes },
+        {
+            logged: [
+                BLOCKED_OFF_ORIGIN("GET", "image"),
+                HOLD_BROKEN,
+                BLOCKED_OFF_ORIGIN("GET", "image"),
+                "warn: Closing a [tab] target opened beside the portfolio insights page",
+            ],
+            contextCloses: 1,
+        }
+    )
+})
+
+// A context that cannot be closed is logged at debug with its error, and
+// nothing is thrown into Puppeteer's dispatch; the hold stays broken.
+test("holdPageToOrigin_brokenHoldContextNotClosable_logsItsErrorAtDebug", async (t) => {
+    const closeFailure = new Error("Protocol error: Target closed")
+    const rows: {
+        name: string
+        fail: (context: FakeGuardContext) => void
+    }[] = [
+        {
+            name: "contextCloseRejects",
+            fail: (context) => {
+                context.closeFailure = closeFailure
+            },
+        },
+        {
+            name: "contextCloseThrows",
+            fail: (context) => {
+                context.closeThrows = closeFailure
+            },
+        },
+    ]
+    for (const row of rows) {
+        await t.test(row.name, async () => {
+            const { page, records } = await heldPage()
+            row.fail(page.context)
+
+            assert.doesNotThrow(() => breakHoldOf(page))
+            await drained()
+
+            assert.deepEqual(
+                records.map(({ level, message, error }) => ({
+                    line: `${level}: ${message}`,
+                    closeError: error === closeFailure,
+                })),
+                [
+                    { line: HOLD_BROKEN, closeError: false },
+                    {
+                        line: "debug: Browser context of a broken portfolio insights page hold not closed: error [Error]",
+                        closeError: true,
+                    },
+                ]
+            )
+            assert.throws(
+                () => requirePageHeldToOrigin(page.asPage(), ORIGIN),
+                { message: PAGE_NOT_HELD_TO_ORIGIN }
+            )
+        })
+    }
+})
+
+test("holdPageToOrigin_sessionNotDetached_logsItsErrorAtDebugAndHolds", async () => {
+    const failure = new Error("Session already detached")
+    const page = new FakeGuardPage({ failing: new Map([["detach", failure]]) })
+    const { logger, records } = recordingLogger()
+
+    await holdPageToOrigin(page.asPage(), ORIGIN, logger)
+
+    assert.deepEqual(
+        records.map(({ level, message, error }) => ({ level, message, error })),
+        [
+            {
+                level: "debug",
+                message: "Page session not detached: error [Error]",
+                error: failure,
+            },
+        ]
+    )
+    assert.doesNotThrow(() => requirePageHeldToOrigin(page.asPage(), ORIGIN))
+})
+
+test("holdPageToOrigin_installFails_throwsWithInterceptionOffAndNoListener", async (t) => {
+    const failure = new Error("Protocol error (Fetch.enable): Target closed")
+    const cleanupFailure = new Error("Protocol error (Fetch.disable)")
+    const ownTargetRead = ["createCDPSession", "Target.getTargetInfo", "detach"]
+    const rows: {
+        scenario: string
+        options: { failing?: Map<string, Error>; connected?: boolean }
+        rejection: Error | { message: string }
+        calls: string[]
+        debug: { message: string; error: Error }[]
+    }[] = [
+        {
+            scenario: "sessionCannotOpen",
+            options: { failing: new Map([["createCDPSession", failure]]) },
+            rejection: failure,
+            calls: ["createCDPSession"],
+            debug: [],
+        },
+        {
+            scenario: "ownTargetUnreadable",
+            options: { failing: new Map([["Target.getTargetInfo", failure]]) },
+            rejection: failure,
+            calls: ownTargetRead,
+            debug: [],
+        },
+        {
+            scenario: "sessionNotConnected",
+            options: { connected: false },
+            rejection: { message: PAGE_NOT_HELD_TO_ORIGIN },
+            calls: ["createCDPSession", "detach"],
+            debug: [],
+        },
+        {
+            scenario: "serviceWorkerBypassFails",
+            options: {
+                failing: new Map([["setBypassServiceWorker true", failure]]),
+            },
+            rejection: failure,
+            calls: [
+                ...ownTargetRead,
+                "setBypassServiceWorker true",
+                "setRequestInterception false",
+            ],
+            debug: [],
+        },
+        {
+            scenario: "interceptionFails",
+            options: {
+                failing: new Map([["setRequestInterception true", failure]]),
+            },
+            rejection: failure,
+            calls: [
+                ...ownTargetRead,
+                "setBypassServiceWorker true",
+                "setRequestInterception true",
+                "setRequestInterception false",
+            ],
+            debug: [],
+        },
+        {
+            scenario: "interceptionAndItsCleanupFail",
+            options: {
+                failing: new Map([
+                    ["setRequestInterception true", failure],
+                    ["setRequestInterception false", cleanupFailure],
+                ]),
+            },
+            rejection: failure,
+            calls: [
+                ...ownTargetRead,
+                "setBypassServiceWorker true",
+                "setRequestInterception true",
+                "setRequestInterception false",
+            ],
+            debug: [
+                {
+                    message:
+                        "Request interception not turned off after a failed hold: error [Error]",
+                    error: cleanupFailure,
+                },
+            ],
+        },
+    ]
+    for (const { scenario, options, rejection, calls, debug } of rows) {
+        await t.test(scenario, async () => {
+            const page = new FakeGuardPage(options)
+            const { logger, records } = recordingLogger()
+
+            await assert.rejects(
+                holdPageToOrigin(page.asPage(), ORIGIN, logger),
+                rejection
+            )
+
+            assert.deepEqual(
+                {
+                    calls: page.calls,
+                    listeners: {
+                        request: page.listenerCount("request"),
+                        close: page.listenerCount("close"),
+                        targetCreated: page.connection.listenerCount(
+                            "Target.targetCreated"
+                        ),
+                    },
+                    debug: records.map(({ message, error }) => ({
+                        message,
+                        error,
+                    })),
+                },
+                {
+                    calls,
+                    listeners: { request: 0, close: 0, targetCreated: 0 },
+                    debug,
+                }
+            )
+            assert.throws(
+                () => requirePageHeldToOrigin(page.asPage(), ORIGIN),
+                { message: PAGE_NOT_HELD_TO_ORIGIN }
+            )
+        })
+    }
+})
+
+test("holdPageToOrigin_originOrContextNotHoldable_throwsBeforeTouchingThePage", async (t) => {
+    for (const [scenario, origin, defaultContext] of [
+        ["notHttp", "ftp://easytrade.test", false],
+        ["withPath", "http://easytrade.test/", false],
+        ["withCredentials", `http://user:${SECRET}@easytrade.test`, false],
+        ["notAUrl", "easytrade.test", false],
+        ["opaque", "null", false],
+        ["defaultBrowserContext", ORIGIN, true],
+    ] as const) {
+        await t.test(scenario, async () => {
+            const page = new FakeGuardPage({ defaultContext })
+            const { logger, records } = recordingLogger()
+
+            await assert.rejects(
+                holdPageToOrigin(page.asPage(), origin, logger),
+                { message: PAGE_NOT_HELD_TO_ORIGIN }
+            )
+
+            assert.deepEqual(
+                {
+                    calls: page.calls,
+                    listeners: page.listenerCount("request"),
+                    records,
+                },
+                { calls: [], listeners: 0, records: [] }
+            )
+        })
+    }
+})
+
+test("requirePageHeldToOrigin_holdState_refusesUnlessHeldOpenToThatOrigin", async (t) => {
+    const rows: {
+        scenario: string
+        page: () => Promise<FakeGuardPage>
+        origin: string
+        held: boolean
+    }[] = [
+        {
+            scenario: "heldToTheOrigin",
+            page: async () => (await heldPage()).page,
+            origin: ORIGIN,
+            held: true,
+        },
+        {
+            scenario: "neverHeld",
+            page: async () => new FakeGuardPage(),
+            origin: ORIGIN,
+            held: false,
+        },
+        {
+            scenario: "heldToAnotherOrigin",
+            page: async () => (await heldPage()).page,
+            origin: "http://elsewhere.test",
+            held: false,
+        },
+        {
+            scenario: "closedAfterTheHold",
+            page: async () => {
+                const { page } = await heldPage()
+                page.close()
+                return page
+            },
+            origin: ORIGIN,
+            held: false,
+        },
+        {
+            scenario: "holdBroken",
+            page: async () => {
+                const { page } = await heldPage()
+                breakHoldOf(page)
+                return page
+            },
+            origin: ORIGIN,
+            held: false,
+        },
+        // A broken hold stays broken, even once the page is held again.
+        {
+            scenario: "heldAgainAfterItsHoldBroke",
+            page: async () => {
+                const { page } = await heldPage()
+                breakHoldOf(page)
+                await holdPageToOrigin(
+                    page.asPage(),
+                    ORIGIN,
+                    recordingLogger().logger
+                )
+                return page
+            },
+            origin: ORIGIN,
+            held: false,
+        },
+    ]
+    for (const { scenario, page: open, origin, held } of rows) {
+        await t.test(scenario, async () => {
+            const page = await open()
+
+            const outcome = (() => {
+                try {
+                    requirePageHeldToOrigin(page.asPage(), origin)
+                    return "held"
+                } catch (error) {
+                    return error instanceof Error ? error.message : "thrown"
+                }
+            })()
+
+            assert.equal(outcome, held ? "held" : PAGE_NOT_HELD_TO_ORIGIN)
+        })
+    }
+})
+
+test("holdPageToOrigin_pageClosed_releasesEveryListener", async () => {
+    const { page } = await heldPage()
+
+    page.close()
+    page.connection.created("tab", "popup", GUARD_CONTEXT_ID)
+
+    assert.deepEqual(
+        {
+            request: page.listenerCount("request"),
+            close: page.listenerCount("close"),
+            targetCreated: page.connection.listenerCount(
+                "Target.targetCreated"
+            ),
+            sent: page.connection.sent,
+        },
+        { request: 0, close: 0, targetCreated: 0, sent: [] }
+    )
 })

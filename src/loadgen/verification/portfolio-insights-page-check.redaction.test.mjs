@@ -1131,39 +1131,234 @@ test("triggeredArmings_invalidFields_skipsOrDescribesThem", () => {
     )
 })
 
-test("recordRequest_traceHeaders_keepsEscapedBoundedTraceHeadersOnly", () => {
-    const report = { traceHeaders: [] }
-    const dynatrace = `FW4;1\n${"x".repeat(300)}`
-    const session = {
+const REQUEST_ORIGIN = "http://127.0.0.1"
+const INSIGHTS_PREFIX = "/broker-service/v1/portfolio/insights/"
+const INSIGHTS_URL = `${REQUEST_ORIGIN}${INSIGHTS_PREFIX}${ACCOUNT_ID}`
+const INSIGHTS_ROUTE = `${INSIGHTS_PREFIX}{accountId}`
+const TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
+const TRACEPARENT = `00-${TRACE_ID}-b7ad6b7169203331-01`
+const VALID_TRACEPARENT = { present: true, valid: true, traceId: TRACE_ID }
+const INVALID_TRACEPARENT = { present: true, valid: false, traceId: null }
+/** Both trace headers, as a request that must leave no trace entry sends them. */
+const SENT_TRACE_HEADERS = { traceparent: TRACEPARENT, "x-dynatrace": SECRET }
+/** Text the trace evidence must never repeat. */
+const UNREPEATED = [SECRET, ACCOUNT_ID, EMPTY_ACCOUNT_ID]
+
+/** A session as `openSession` opens it on `REQUEST_ORIGIN`, without its page. */
+function requestSession() {
+    return {
         label: "holder",
+        account: { accountId: ACCOUNT_ID },
+        origin: REQUEST_ORIGIN,
         notificationRequests: [],
         featureRequests: [],
     }
-    recordRequest(session, report, {
-        url: () =>
-            `http://127.0.0.1/broker-service/v1/portfolio/insights/${ACCOUNT_ID}`,
-        method: () => "GET",
-        headers: () => ({
-            traceparent:
-                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
-            "x-dynatrace": dynatrace,
-            cookie: SECRET,
-        }),
+}
+
+/** A Puppeteer HTTPRequest stand-in for a GET of `url` with `headers`. */
+function pageRequest(url, headers) {
+    return { url: () => url, method: () => "GET", headers: () => headers }
+}
+
+/** Whether `value`, serialised, repeats any of `UNREPEATED`, in any case. */
+function repeatsUnrepeated(value) {
+    const text = JSON.stringify(value).toLowerCase()
+    return UNREPEATED.some((item) => text.includes(item.toLowerCase()))
+}
+
+const TRACE_HEADER_EVIDENCE = [
+    {
+        scenario: "validTraceparent",
+        headers: { traceparent: TRACEPARENT, cookie: SECRET },
+        expected: { traceparent: VALID_TRACEPARENT },
+    },
+    {
+        scenario: "traceparentCarryingSecret",
+        headers: { traceparent: `00-${SECRET}-b7ad6b7169203331-01` },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "oversizedTraceparent",
+        headers: { traceparent: `${TRACEPARENT}${"0".repeat(300)}` },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "traceparentWithLineBreak",
+        headers: { traceparent: `${TRACEPARENT}\n${SECRET}` },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "allZeroTraceId",
+        headers: { traceparent: `00-${"0".repeat(32)}-b7ad6b7169203331-01` },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "allZeroParentId",
+        headers: { traceparent: `00-${TRACE_ID}-${"0".repeat(16)}-01` },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "uppercaseTraceparent",
+        headers: { traceparent: TRACEPARENT.toUpperCase() },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "otherVersionTraceparent",
+        headers: { traceparent: `01-${TRACE_ID}-b7ad6b7169203331-01` },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "emptyTraceparent",
+        headers: { traceparent: "" },
+        expected: { traceparent: INVALID_TRACEPARENT },
+    },
+    {
+        scenario: "dynatraceCarryingSecret",
+        headers: { "x-dynatrace": `FW4;1;${SECRET}` },
+        expected: { "x-dynatrace": { present: true } },
+    },
+    {
+        scenario: "bothTraceHeaders",
+        headers: { traceparent: TRACEPARENT, "x-dynatrace": SECRET },
+        expected: {
+            traceparent: VALID_TRACEPARENT,
+            "x-dynatrace": { present: true },
+        },
+    },
+    {
+        scenario: "noTraceHeader",
+        headers: { cookie: SECRET },
+        expected: {},
+    },
+    {
+        scenario: "otherAccountsInsights",
+        url: `${REQUEST_ORIGIN}${INSIGHTS_PREFIX}${EMPTY_ACCOUNT_ID}`,
+        headers: { traceparent: TRACEPARENT },
+        ownAccount: false,
+        expected: { traceparent: VALID_TRACEPARENT },
+    },
+    {
+        scenario: "uppercaseAccountId",
+        url: `${REQUEST_ORIGIN}${INSIGHTS_PREFIX}${ACCOUNT_ID.toUpperCase()}`,
+        headers: { traceparent: TRACEPARENT },
+        expected: { traceparent: VALID_TRACEPARENT },
+    },
+]
+
+for (const {
+    scenario,
+    url = INSIGHTS_URL,
+    headers,
+    ownAccount = true,
+    expected,
+} of TRACE_HEADER_EVIDENCE) {
+    test(`recordRequest_${scenario}_keepsRouteTemplateAndProjectedTraceHeaders`, () => {
+        const report = { traceHeaders: [] }
+
+        recordRequest(requestSession(), report, pageRequest(url, headers))
+
+        const entries = report.traceHeaders.map(({ at, ...entry }) => {
+            assert.ok(!Number.isNaN(Date.parse(at)), at)
+            return entry
+        })
+        assert.deepEqual(
+            { entries, repeats: repeatsUnrepeated(report) },
+            {
+                entries: [
+                    {
+                        account: "holder",
+                        route: INSIGHTS_ROUTE,
+                        ownAccount,
+                        headers: expected,
+                    },
+                ],
+                repeats: false,
+            }
+        )
     })
-    const [{ account, path, headers }] = report.traceHeaders
-    assert.deepEqual(
-        { account, path, headers },
-        {
-            account: "holder",
-            path: `/broker-service/v1/portfolio/insights/${ACCOUNT_ID}`,
-            headers: {
-                traceparent:
-                    "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
-                "x-dynatrace": `${dynatrace.replace("\n", "\\u000a").slice(0, 255)}…`,
+}
+
+const OFF_ROUTE_INSIGHTS_REQUESTS = [
+    { scenario: "extraSegment", url: `${INSIGHTS_URL}/${SECRET}` },
+    { scenario: "trailingSlash", url: `${INSIGHTS_URL}/` },
+    { scenario: "query", url: `${INSIGHTS_URL}?token=${SECRET}` },
+    { scenario: "emptyQuery", url: `${INSIGHTS_URL}?` },
+    { scenario: "fragment", url: `${INSIGHTS_URL}#${SECRET}` },
+    {
+        scenario: "credentials",
+        url: INSIGHTS_URL.replace("//", `//${SECRET}@`),
+    },
+    {
+        scenario: "idNotUuid",
+        url: `${REQUEST_ORIGIN}${INSIGHTS_PREFIX}${SECRET}`,
+    },
+    { scenario: "prefixOnly", url: `${REQUEST_ORIGIN}${INSIGHTS_PREFIX}` },
+]
+
+for (const { scenario, url } of OFF_ROUTE_INSIGHTS_REQUESTS) {
+    test(`recordRequest_${scenario}_recordsNoTraceHeaders`, () => {
+        const report = { traceHeaders: [] }
+        const session = requestSession()
+
+        recordRequest(session, report, pageRequest(url, SENT_TRACE_HEADERS))
+
+        assert.deepEqual(
+            {
+                traceHeaders: report.traceHeaders,
+                featureRequests: session.featureRequests.map(
+                    ({ method, route }) => ({ method, route })
+                ),
+                repeats: repeatsUnrepeated([report, session.featureRequests]),
             },
-        }
-    )
-})
+            {
+                traceHeaders: [],
+                featureRequests: [{ method: "GET", route: INSIGHTS_ROUTE }],
+                repeats: false,
+            }
+        )
+    })
+}
+
+const OTHER_ORIGIN_REQUESTS = [
+    {
+        scenario: "otherHostInsights",
+        url: INSIGHTS_URL.replace(REQUEST_ORIGIN, "http://localhost"),
+    },
+    {
+        scenario: "otherPortInsights",
+        url: INSIGHTS_URL.replace(REQUEST_ORIGIN, "http://127.0.0.1:8080"),
+    },
+    {
+        scenario: "otherSchemeInsights",
+        url: INSIGHTS_URL.replace(REQUEST_ORIGIN, "https://127.0.0.1"),
+    },
+    {
+        scenario: "otherOriginNotificationPoll",
+        url: `http://localhost/broker-service/v1/alerts/notifications?accountId=${ACCOUNT_ID}&unacknowledged=true`,
+    },
+    {
+        scenario: "otherOriginAlertWrite",
+        url: `http://localhost/broker-service/v1/alerts/${ALERT_ID}`,
+    },
+]
+
+for (const { scenario, url } of OTHER_ORIGIN_REQUESTS) {
+    test(`recordRequest_${scenario}_recordsNothing`, () => {
+        const report = { traceHeaders: [] }
+        const session = requestSession()
+
+        recordRequest(session, report, pageRequest(url, SENT_TRACE_HEADERS))
+
+        assert.deepEqual(
+            {
+                traceHeaders: report.traceHeaders,
+                featureRequests: session.featureRequests,
+                notificationRequests: session.notificationRequests,
+            },
+            { traceHeaders: [], featureRequests: [], notificationRequests: [] }
+        )
+    })
+}
 
 test("login_errorToastsShown_countsThemWithoutText", async () => {
     const page = {

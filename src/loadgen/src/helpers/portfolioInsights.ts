@@ -11,12 +11,15 @@ import {
 } from "@demoability/loadgen-core/lib/selectors"
 import {
     ClickOptions,
+    Connection,
     ElementHandle,
     EvaluateFunc,
     Frame,
     HTTPRequest,
     HTTPResponse,
     Page,
+    Protocol,
+    Target,
 } from "puppeteer"
 import { Logger, createLogger } from "winston"
 import { selectors } from "../selectors"
@@ -567,7 +570,16 @@ export const DOCUMENT_ORIGIN_UNVERIFIED =
  * page, so no navigation or focus change can come between the check and the
  * write. A field in a document anywhere else gets nothing written, and the
  * login throws DOCUMENT_ORIGIN_UNVERIFIED before any later step: a refusal at
- * the username leaves the password field unwritten.
+ * the username leaves the password field unwritten. holdPageToOrigin, which
+ * the visit's setup installs, keeps the page's requests at the url's origin,
+ * and each field is written only while that hold still holds: right before
+ * each write, enterCredential refuses a page whose hold broke, or was never
+ * installed, and the login throws PAGE_NOT_HELD_TO_ORIGIN, the same way
+ * before any later step. A hold that breaks once they are written closes the
+ * page's browser context, so the login, or the visit step after it, fails.
+ * The hold does not confine a WebSocket handshake, a speculation-rules
+ * prefetch or prerender, a service worker's own requests, WebRTC traffic or a
+ * DNS lookup (see holdPageToOrigin).
  *
  * @param pageActions the visit's bounded page actions; their deadline also
  * bounds the login button's navigation
@@ -586,6 +598,325 @@ export async function loginWithoutLoggingPassword(
     await pageActions.enterCredential(password, user.password, url.origin)
     await pageActions.shortDelay()
     await pageActions.navigate(selectors.loginPage_loginButton)
+}
+
+/**
+ * What the visit throws when its page cannot be, or is not, held to the
+ * configured origin. It names no part of either origin: the configured URL
+ * can carry a secret.
+ */
+export const PAGE_NOT_HELD_TO_ORIGIN =
+    "Browser page not held to the configured EasyTrade origin; portfolio insights visit not run"
+
+/** The only form of method a blocked request is logged by. */
+const LOGGED_METHOD_PATTERN = /^[A-Z]{1,16}$/
+/** The only form of resource type a blocked request is logged by. */
+const LOGGED_RESOURCE_TYPE_PATTERN = /^[a-z]{1,32}$/
+
+/** The origin each page holdPageToOrigin holds is held to, while it is open. */
+const heldPages = new WeakMap<Page, string>()
+
+/**
+ * The pages whose hold broke. None counts as held again for the rest of its
+ * life, so requirePageHeldToOrigin refuses each of them from the break on.
+ */
+const brokenPages = new WeakSet<Page>()
+
+/**
+ * The kinds of target the hold closes when one appears in the held page's
+ * browser context: a tab, the page in it, or a shared worker. Each sends its
+ * requests outside the held page's interception.
+ */
+const CLOSED_TARGET_TYPES: ReadonlySet<string> = new Set([
+    "tab",
+    "page",
+    "shared_worker",
+])
+
+/** Whether origin is the serialised origin of an http or https URL. */
+function isHttpOrigin(origin: string): boolean {
+    try {
+        const url = new URL(origin)
+        return (
+            (url.protocol === "http:" || url.protocol === "https:") &&
+            url.origin === origin
+        )
+    } catch {
+        return false
+    }
+}
+
+/**
+ * Whether a page held to origin may send a request for url: one for origin,
+ * or for a data: URL, which never leaves the browser.
+ */
+function isRequestOnOrigin(url: string, origin: string): boolean {
+    if (url.startsWith("data:")) {
+        return true
+    }
+    try {
+        return new URL(url).origin === origin
+    } catch {
+        return false
+    }
+}
+
+/** A blocked request, by its method and resource type only. */
+function describeBlockedRequest(request: HTTPRequest): string {
+    const method = request.method()
+    const type = request.resourceType()
+    const methodText = LOGGED_METHOD_PATTERN.test(method)
+        ? method
+        : "non-standard"
+    const typeText = LOGGED_RESOURCE_TYPE_PATTERN.test(type) ? type : "other"
+    return `[${methodText}] [${typeText}]`
+}
+
+/**
+ * The connection to the browser that page's session runs on, and the id of
+ * page's own target. Throws, with nothing left attached, when either cannot
+ * be read.
+ */
+async function readOwnTarget(
+    page: Page,
+    logger: Logger
+): Promise<{ connection: Connection; targetId: string }> {
+    const session = await page.createCDPSession()
+    try {
+        const connection = session.connection()
+        if (connection === undefined) {
+            throw new Error(PAGE_NOT_HELD_TO_ORIGIN)
+        }
+        const { targetInfo } = await session.send("Target.getTargetInfo")
+        return { connection, targetId: targetInfo.targetId }
+    } finally {
+        await session.detach().catch((error: unknown) => {
+            logger.debug(
+                `Page session not detached: error [${errorName(error)}]`,
+                { error }
+            )
+        })
+    }
+}
+
+/**
+ * Holds page to origin, the configured EasyTrade origin, for the rest of its
+ * life, so the credentials the visit types into it reach no other site
+ * through its requests. Request interception, which covers the page's frames
+ * and dedicated workers, continues each request for origin, or for a data:
+ * URL, and aborts any other, logged at warn by its method and resource type
+ * only, never its URL: once a credential is typed, the page can put it into
+ * any part of an address. Service workers are bypassed, so none answers a
+ * request in the page's stead. A tab, page or shared worker that appears in
+ * the page's browser context, which the visit has to itself, is closed, since
+ * its requests pass outside this interception: one created later as soon as
+ * the browser reports it, while it still waits for Puppeteer to let it run,
+ * and a page already open.
+ *
+ * The hold fails closed. It breaks, once per page, when a request off the
+ * origin may have escaped its abort, because the abort rejected or threw or
+ * the listener threw for that request, and when a tab, page or shared worker
+ * beside the page may still run, because its close, of one reported later or
+ * of a page already open, rejected or threw. The page then stops counting as
+ * held, so requirePageHeldToOrigin and BoundedPageActions.enterCredential
+ * refuse it from then on. Its browser context, which the visit has to itself,
+ * is closed, so every target in it stops and the visit's next page action
+ * fails; a close that fails is logged at debug with its error. And one warn
+ * line, `Portfolio insights page hold broken; closing its browser context`,
+ * carries the error, naming no URL or origin. A continue that fails, for a
+ * request at the origin or for a data: URL, does not break the hold: the
+ * request it leaves paused, or whose page is going away, sends nothing
+ * elsewhere, so the failure is only logged at debug. No listener throws, since
+ * an error thrown in one would break Puppeteer's dispatch.
+ *
+ * Request interception never sees a WebSocket handshake, a speculation-rules
+ * prefetch or prerender, a service worker's own requests, WebRTC traffic or a
+ * DNS lookup, so the hold cannot confine those: only a proxy set where the
+ * browser or its context is created can.
+ *
+ * Throws when it cannot be installed, leaving interception off and no
+ * listener behind, so the visit fails before any navigation. A page in the
+ * browser's default context cannot be held: its targets cannot be told from
+ * those of other visits.
+ *
+ * @param page the visit's page
+ * @param origin the configured EasyTrade origin, as URL.origin serialises it
+ * @param logger the visit's logger
+ */
+export async function holdPageToOrigin(
+    page: Page,
+    origin: string,
+    logger: Logger
+): Promise<void> {
+    if (!isHttpOrigin(origin)) {
+        throw new Error(PAGE_NOT_HELD_TO_ORIGIN)
+    }
+    const context = page.browserContext()
+    const contextId = context.id
+    if (contextId === undefined) {
+        throw new Error(PAGE_NOT_HELD_TO_ORIGIN)
+    }
+    const { connection, targetId: ownTargetId } = await readOwnTarget(
+        page,
+        logger
+    )
+    // Started, not awaited: the break runs inside Puppeteer's dispatch.
+    const closeContext = (): void => {
+        let closing: Promise<void>
+        try {
+            closing = context.close()
+        } catch (error) {
+            closing = Promise.reject(error)
+        }
+        closing.catch((error: unknown) => {
+            logger.debug(
+                `Browser context of a broken portfolio insights page hold not closed: error [${errorName(error)}]`,
+                { error }
+            )
+        })
+    }
+    // Once per page: the context is closed before the line is written, so a
+    // logger that throws cannot leave it open.
+    const breakHold = (error: unknown): void => {
+        if (brokenPages.has(page)) {
+            return
+        }
+        brokenPages.add(page)
+        heldPages.delete(page)
+        closeContext()
+        logger.warn(
+            "Portfolio insights page hold broken; closing its browser context",
+            { error }
+        )
+    }
+    const closeOtherTarget = ({
+        targetInfo,
+    }: Protocol.Target.TargetCreatedEvent): void => {
+        try {
+            if (
+                targetInfo.browserContextId !== contextId ||
+                targetInfo.targetId === ownTargetId ||
+                !CLOSED_TARGET_TYPES.has(targetInfo.type)
+            ) {
+                return
+            }
+            logger.warn(
+                `Closing a [${targetInfo.type}] target opened beside the portfolio insights page`
+            )
+            connection
+                .send("Target.closeTarget", { targetId: targetInfo.targetId })
+                .catch(breakHold)
+        } catch (error) {
+            // An error thrown here would break Puppeteer's message dispatch,
+            // and the target it reports may be left running.
+            breakHold(error)
+        }
+    }
+    const resolutionFailed = (error: unknown): void => {
+        logger.debug(
+            `Intercepted request not resolved: error [${errorName(error)}]`,
+            { error }
+        )
+    }
+    const onRequest = (request: HTTPRequest): void => {
+        let offOrigin = false
+        try {
+            if (request.isInterceptResolutionHandled()) {
+                return
+            }
+            if (isRequestOnOrigin(request.url(), origin)) {
+                request.continue().catch(resolutionFailed)
+                return
+            }
+            offOrigin = true
+            request.abort("blockedbyclient").catch(breakHold)
+            logger.warn(
+                `Blocked ${describeBlockedRequest(request)} request off the EasyTrade origin`
+            )
+        } catch (error) {
+            // An error thrown here would break Puppeteer's event dispatch. A
+            // request off the origin may then be left unaborted, so it breaks
+            // the hold; any other is left paused, so it sends nothing.
+            if (offOrigin) {
+                breakHold(error)
+            } else {
+                resolutionFailed(error)
+            }
+        }
+    }
+    const closeOpenPage = (target: Target): void => {
+        try {
+            if (target === page.target() || target.type() !== "page") {
+                return
+            }
+            logger.warn(
+                "Closing a [page] target opened beside the portfolio insights page"
+            )
+            target
+                .page()
+                .then((other) => {
+                    if (other === null) {
+                        throw new Error(
+                            "Page target opened beside the portfolio insights page has no page to close"
+                        )
+                    }
+                    return other.close()
+                })
+                .catch(breakHold)
+        } catch (error) {
+            breakHold(error)
+        }
+    }
+    const release = (): void => {
+        heldPages.delete(page)
+        page.off("request", onRequest)
+        connection.off("Target.targetCreated", closeOtherTarget)
+    }
+    // The listeners come first: once interception is on, every request
+    // waits for one. The browser reports a new target before Puppeteer lets
+    // it run, so the other closes it before its first request.
+    page.on("request", onRequest)
+    connection.on("Target.targetCreated", closeOtherTarget)
+    page.once("close", release)
+    try {
+        await page.setBypassServiceWorker(true)
+        await page.setRequestInterception(true)
+    } catch (error) {
+        // Interception may be on: turning it off releases what it paused
+        // before the listener that resolves it goes.
+        try {
+            await page.setRequestInterception(false)
+        } catch (cleanupError) {
+            logger.debug(
+                `Request interception not turned off after a failed hold: error [${errorName(cleanupError)}]`,
+                { error: cleanupError }
+            )
+        }
+        page.off("close", release)
+        release()
+        throw error
+    }
+    for (const target of context.targets()) {
+        closeOpenPage(target)
+    }
+    heldPages.set(page, origin)
+}
+
+/**
+ * Throws PAGE_NOT_HELD_TO_ORIGIN unless holdPageToOrigin holds page, still
+ * open, to origin, and that page's hold has never broken.
+ *
+ * @param page the visit's page
+ * @param origin the configured EasyTrade origin
+ */
+export function requirePageHeldToOrigin(page: Page, origin: string): void {
+    if (
+        page.isClosed() ||
+        brokenPages.has(page) ||
+        heldPages.get(page) !== origin
+    ) {
+        throw new Error(PAGE_NOT_HELD_TO_ORIGIN)
+    }
 }
 
 /**
@@ -906,17 +1237,25 @@ export class BoundedPageActions implements IPageActions {
 
     /**
      * Writes a credential into the field, as inputHandle writes a value, but
-     * only while the field is connected to a document at origin. The check and
-     * the write are one synchronous step in the page, through
-     * writeValueInPage, so no navigation or focus change can come between
-     * them, and the credential never reaches the page's keyboard or a log.
+     * only while the field is connected to a document at origin, in a page
+     * holdPageToOrigin still holds to origin. The document check and the
+     * write are one synchronous step in the page, through writeValueInPage,
+     * so no navigation or focus change can come between them, and the
+     * credential never reaches the page's keyboard or a log. The hold is
+     * checked, through requirePageHeldToOrigin on the field's page, right
+     * before the write starts, in the same synchronous run, so a page whose
+     * hold broke at any point before, after the visit's own check included,
+     * gets nothing written.
      *
-     * Throws DOCUMENT_ORIGIN_UNVERIFIED, having written nothing, when the
-     * field's document is anywhere else; when origin is the opaque "null",
-     * which every about:blank or data: document shares; and when a stage
-     * fails, as the write does once a navigation destroyed the field's
-     * document. At the deadline it fails with its TimeoutError, like any
-     * action, and the stage it abandoned is logged by its error's name only.
+     * Throws PAGE_NOT_HELD_TO_ORIGIN, having written nothing, when the
+     * field's page is not held to origin: never held, held to another origin,
+     * closed, or its hold broken. Throws DOCUMENT_ORIGIN_UNVERIFIED, having
+     * written nothing, when the field's document is anywhere else; when
+     * origin is the opaque "null", which every about:blank or data: document
+     * shares; and when a stage fails, as the write does once a navigation
+     * destroyed the field's document. At the deadline it fails with its
+     * TimeoutError, like any action, and the stage it abandoned is logged by
+     * its error's name only.
      *
      * @param handle the field
      * @param value the credential
@@ -935,22 +1274,33 @@ export class BoundedPageActions implements IPageActions {
             if (origin === "null") {
                 throw new Error(DOCUMENT_ORIGIN_UNVERIFIED)
             }
-            let written: boolean
+            // A stage's error is replaced by the fixed one, not propagated or
+            // logged whole as .claude/rules/typescript.md asks: Puppeteer
+            // quotes the frame's URL in its errors once the frame is
+            // detached, and that URL is the untrusted document's.
+            const unverified = (error: unknown): unknown =>
+                stages.isTimeout(error)
+                    ? error
+                    : new Error(DOCUMENT_ORIGIN_UNVERIFIED)
+            let page: Page
             try {
                 await this.waitInViewport(stages, element, VIEWPORT_POLL_MS)
+                page = element.frame.page()
                 stages.gate()
+            } catch (error) {
+                throw unverified(error)
+            }
+            // In the same synchronous run as the start of the write, so a
+            // hold that broke at any point before it, after the visit's own
+            // check included, gets nothing written.
+            requirePageHeldToOrigin(page, origin)
+            let written: boolean
+            try {
                 written = await stages.within(
                     element.evaluate(writeValueInPage, value, origin)
                 )
             } catch (error) {
-                if (stages.isTimeout(error)) {
-                    throw error
-                }
-                // Replaced by the fixed error, not propagated or logged whole
-                // as .claude/rules/typescript.md asks: Puppeteer quotes the
-                // frame's URL in its errors once the frame is detached, and
-                // that URL is the untrusted document's.
-                throw new Error(DOCUMENT_ORIGIN_UNVERIFIED)
+                throw unverified(error)
             }
             if (!written) {
                 throw new Error(DOCUMENT_ORIGIN_UNVERIFIED)

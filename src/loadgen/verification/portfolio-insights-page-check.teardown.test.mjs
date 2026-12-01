@@ -1,7 +1,9 @@
 // Unit tests of the bounded browser teardown of
 // portfolio-insights-page-check.mjs: `teardownBrowser`, which closes the
 // browser the run launched and escalates for that browser's own process
-// only, and `killBrowserProcess`, which kills that process as Puppeteer does.
+// only, `killBrowserProcess`, which kills that process as Puppeteer does,
+// and `closeProxyServer` and `closeDenyProxy`, which close the deny proxy
+// within its deadline and record a close that fails.
 //
 // Time is controlled, never slept: `performance.now()` reads a test clock and
 // `setTimeout` runs on node:test's mock timers, which `advance` moves
@@ -17,6 +19,8 @@ import { EventEmitter } from "node:events"
 import { test } from "node:test"
 
 import {
+    closeDenyProxy,
+    closeProxyServer,
     killBrowserProcess,
     teardownBrowser,
 } from "./portfolio-insights-page-check.mjs"
@@ -575,6 +579,152 @@ test("killBrowserProcess_platformAndOutcome_signalsOnlyTheOwnedPid", async (t) =
                     childKills: child.kills,
                 },
                 expected(controller.signal)
+            )
+        })
+    }
+})
+
+/**
+ * A stand-in for the deny proxy's server whose close answers `closeError`,
+ * or never answers when `closes` is false, and that records every call.
+ */
+function fakeProxyServer({ closes = true, closeError } = {}) {
+    return {
+        closes: 0,
+        closedAll: 0,
+        unrefs: 0,
+        close(callback) {
+            this.closes += 1
+            if (closes) {
+                setImmediate(() => callback(closeError))
+            }
+        },
+        closeAllConnections() {
+            this.closedAll += 1
+        },
+        unref() {
+            this.unrefs += 1
+        },
+    }
+}
+
+test("closeProxyServer_closeOutcome_endsEveryConnectionAndAnswersTheClose", async (t) => {
+    const failure = new Error("the listening socket was already gone")
+    const rows = [
+        { scenario: "closes", closeError: undefined, state: "fulfilled" },
+        { scenario: "closeFails", closeError: failure, state: "rejected" },
+    ]
+    for (const { scenario, closeError, state } of rows) {
+        await t.test(scenario, async () => {
+            const server = fakeProxyServer({ closeError })
+            const sockets = new Set([fakeStream(), fakeStream()])
+
+            const outcome = await closeProxyServer(
+                server,
+                sockets,
+                CLOSE_TIMEOUT_MS
+            ).then(
+                () => ({ state: "fulfilled" }),
+                (error) => ({ state: "rejected", error })
+            )
+
+            assert.deepEqual(outcome, {
+                state,
+                ...(closeError === undefined ? {} : { error: closeError }),
+            })
+            assert.deepEqual(
+                {
+                    closes: server.closes,
+                    closedAll: server.closedAll,
+                    unrefs: server.unrefs,
+                    destroyed: [...sockets].map((socket) => socket.destroyed),
+                },
+                { closes: 1, closedAll: 1, unrefs: 0, destroyed: [true, true] }
+            )
+        })
+    }
+})
+
+test("closeProxyServer_closeNeverEnds_rejectsAtItsDeadlineAndUnrefs", async (t) => {
+    const clock = await controlClock(t)
+    const server = fakeProxyServer({ closes: false })
+
+    const outcome = track(closeProxyServer(server, new Set(), CLOSE_TIMEOUT_MS))
+    await clock.advance(CLOSE_TIMEOUT_MS - 1)
+    const before = { state: outcome.state, unrefs: server.unrefs }
+    await clock.advance(1)
+
+    assert.deepEqual(before, { state: "pending", unrefs: 0 })
+    assert.deepEqual(
+        {
+            state: outcome.state,
+            message: outcome.value?.message,
+            at: outcome.at,
+            unrefs: server.unrefs,
+        },
+        {
+            state: "rejected",
+            message: `the deny proxy did not close within ${CLOSE_TIMEOUT_MS} ms`,
+            at: CLOSE_TIMEOUT_MS,
+            unrefs: 1,
+        }
+    )
+})
+
+test("closeDenyProxy_closeOutcome_recordsOnlyAFailedClose", async (t) => {
+    const reason =
+        "the deny proxy did not close: the deny proxy did not close within 10000 ms"
+    const rows = [
+        { scenario: "noProxyStarted", proxy: null, answer: true },
+        {
+            scenario: "closes",
+            proxy: { close: async () => undefined },
+            answer: true,
+        },
+        {
+            scenario: "closeFails",
+            proxy: {
+                close: async () => {
+                    throw new Error(
+                        "the deny proxy did not close within 10000 ms"
+                    )
+                },
+            },
+            answer: false,
+            checks: [{ name: "teardown", status: "FAIL", reason, details: {} }],
+            stdout: [`FAIL teardown: ${reason}`],
+            stderr: ["Error: the deny proxy did not close within 10000 ms"],
+        },
+    ]
+    for (const {
+        scenario,
+        proxy,
+        answer,
+        checks = [],
+        stdout = [],
+        stderr = [],
+    } of rows) {
+        await t.test(scenario, async (st) => {
+            const output = captureConsole(st)
+            const report = { checks: [] }
+
+            const closed = await closeDenyProxy(report, proxy)
+
+            assert.deepEqual(
+                {
+                    closed,
+                    checks: report.checks.map(
+                        ({ name, status, reason, details }) => ({
+                            name,
+                            status,
+                            reason,
+                            details,
+                        })
+                    ),
+                    stdout: output.stdout(),
+                    stderr: output.stderr(),
+                },
+                { closed: answer, checks, stdout, stderr }
             )
         })
     }

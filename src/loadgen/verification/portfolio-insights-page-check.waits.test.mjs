@@ -7,7 +7,9 @@
 // event loop does when it runs a timer late. The live-shutdown cases move the
 // clock from a loopback flag-service stub and a page stand-in instead, and
 // no outcome waits on a real timer; those that run on to the direct visit
-// also move the mock timers with the clock once the stub has answered.
+// also move the mock timers with the clock once the stub has answered, then
+// await the check with the clock held still, as no mock timer moves the file
+// I/O of its screenshot on; each subtest's `timeout` bounds that wait.
 //
 // Run from src/loadgen, with the other verification suites, as
 //
@@ -15,7 +17,10 @@
 //
 // `npm test` runs only the compiled `build/` suites.
 import assert from "node:assert/strict"
+import { mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:http"
+import os from "node:os"
+import { join } from "node:path"
 import { test } from "node:test"
 
 import {
@@ -23,6 +28,7 @@ import {
     checkLiveShutdown,
     clickWhenClear,
     observeAbsence,
+    pinEvidenceDirectory,
     probePage,
     readFeatureIds,
     recordResponse,
@@ -1325,6 +1331,24 @@ async function slowFlagService(t, clock, putMs, perReadMs) {
 }
 
 /**
+ * A directory of the test's own for the screenshots the check writes,
+ * removed when the test ends, so no test writes into src/loadgen; pinned as
+ * the run pins its evidence directory.
+ */
+async function evidenceDirFor(t) {
+    const dir = await mkdtemp(join(os.tmpdir(), "pi-page-check-waits-"))
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    return pinEvidenceDirectory(dir)
+}
+
+/**
+ * Bounds, in real time, a subtest that awaits real file I/O once its
+ * simulated time is spent: a check that never settles then fails its
+ * subtest instead of stalling the run. A passing run never waits for it.
+ */
+const EVIDENCE_IO_TIMEOUT_MS = 60_000
+
+/**
  * The holder's page on /insights of `origin`. Each read of the shutdown
  * state answers `observedAfterMs` after the PUT started, by `clock`, and
  * finds the shutdown done, on /home, unless it `stalls`: then it moves the
@@ -1400,7 +1424,8 @@ function shutdownHolder(
             }
             path = "/home"
         },
-        screenshot: async () => {},
+        // Puppeteer's answer when given no path: the image's bytes.
+        screenshot: async () => Uint8Array.of(0x89, 0x50, 0x4e, 0x47),
         close: async () => {
             holder.page.closes += 1
             rejectStalled?.(new Error("Target closed"))
@@ -1465,7 +1490,7 @@ test("checkLiveShutdown_directVisitAfterQuietWindow_needsLoaderFalseRead", async
         },
     ]
     for (const { name, loaderFlag, ...expected } of rows) {
-        await t.test(name, async (t) => {
+        await t.test(name, { timeout: EVIDENCE_IO_TIMEOUT_MS }, async (t) => {
             const clock = { now: PUT_STARTS_AT, perReadMs: 0 }
             t.mock.method(performance, "now", () => clock.now)
             t.mock.timers.enable({ apis: ["setTimeout"] })
@@ -1475,17 +1500,17 @@ test("checkLiveShutdown_directVisitAfterQuietWindow_needsLoaderFalseRead", async
                 quiet: true,
                 loaderFlag,
             })
+            const evidenceDir = await evidenceDirFor(t)
             const report = { screenshots: [] }
             const details = {}
 
-            const outcome = track(
-                checkLiveShutdown([], details, {
-                    report,
-                    holder,
-                    baseUrl,
-                    evidenceDir: "",
-                })
-            )
+            const check = checkLiveShutdown([], details, {
+                report,
+                holder,
+                baseUrl,
+                evidenceDir,
+            })
+            const outcome = track(check)
             // The PUT runs on real sockets, so time moves only once it has
             // answered; then the clock and the mock timers move together
             // through the quiet window and the direct visit's settle window.
@@ -1504,6 +1529,11 @@ test("checkLiveShutdown_directVisitAfterQuietWindow_needsLoaderFalseRead", async
                 t.mock.timers.tick(10)
                 await settle()
             }
+            // The screenshot after the direct visit is written with real file
+            // I/O, which no tick moves on: the check itself is awaited, the
+            // clock held still. `track` reacts first, so `outcome` holds the
+            // settlement.
+            await Promise.allSettled([check])
 
             assert.deepEqual(
                 {
@@ -1519,6 +1549,9 @@ test("checkLiveShutdown_directVisitAfterQuietWindow_needsLoaderFalseRead", async
                     ...expected,
                     requests: [`PUT ${FLAG_PATH} {"enabled":false}`],
                     quietForMs: 20_000,
+                    screenshots: expected.screenshots.map((fileName) =>
+                        join(evidenceDir.path, fileName)
+                    ),
                     listening: 0,
                 }
             )
@@ -1627,6 +1660,7 @@ test("checkLiveShutdown_slowFlagPut_countsPutTimeAgainstWindow", async (t) => {
                 perReadMs
             )
             const holder = shutdownHolder(clock, observedAfterMs, stalls)
+            const evidenceDir = await evidenceDirFor(t)
             const details = {}
 
             await assert.rejects(
@@ -1634,7 +1668,7 @@ test("checkLiveShutdown_slowFlagPut_countsPutTimeAgainstWindow", async (t) => {
                     report: {},
                     holder,
                     baseUrl,
-                    evidenceDir: "",
+                    evidenceDir,
                 }),
                 error
             )

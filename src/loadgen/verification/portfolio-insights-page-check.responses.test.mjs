@@ -10,7 +10,9 @@
 // Time is controlled, never slept: `performance.now()` reads a test clock and
 // `setTimeout` runs on node:test's mock timers, which the clock moves on
 // together. The direct-request cases use loopback stubs on ports the system
-// picks.
+// picks. The flag-off link cases that write their screenshot into a real
+// directory then await the check with the clock held still, as no mock timer
+// moves file I/O on; each subtest's `timeout` bounds that wait.
 //
 // Run from src/loadgen, with the other verification suites, as
 //
@@ -18,7 +20,10 @@
 //
 // `npm test` runs only the compiled `build/` suites.
 import assert from "node:assert/strict"
+import { mkdtemp, rm } from "node:fs/promises"
 import { createServer } from "node:http"
+import os from "node:os"
+import path from "node:path"
 import { test } from "node:test"
 
 import {
@@ -32,6 +37,7 @@ import {
     NotificationReadError,
     notificationEntries,
     pageFlagAnswers,
+    pinEvidenceDirectory,
     readFeatureIds,
     readNotifications,
     recordFeatureElement,
@@ -69,11 +75,22 @@ function track(promise) {
 }
 
 /**
+ * Bounds, in real time, a subtest that awaits real file I/O once its
+ * simulated time is spent: a check that never settles then fails its
+ * subtest instead of stalling the run. A passing run never waits for it.
+ */
+const EVIDENCE_IO_TIMEOUT_MS = 60_000
+
+/**
  * Puts `performance.now()` and `setTimeout` under the test's control and
  * returns a driver that moves both on, `stepMs` at a time, until a promise
- * settles or `limitMs` have passed.
+ * settles or `limitMs` have passed. When the check `writesEvidence`, its
+ * screenshot goes into a real directory with real file I/O, which no tick
+ * of the mock timers moves on and a busy disk finishes after any number of
+ * event-loop turns: the driver then also awaits the check itself, the clock
+ * held still, and the subtest bounds it with `EVIDENCE_IO_TIMEOUT_MS`.
  */
-function controlClock(t) {
+function controlClock(t, { writesEvidence = false } = {}) {
     let now = 0
     t.mock.method(performance, "now", () => now)
     t.mock.timers.enable({ apis: ["setTimeout"] })
@@ -88,6 +105,10 @@ function controlClock(t) {
             now += stepMs
             t.mock.timers.tick(stepMs)
             await settle()
+        }
+        if (writesEvidence) {
+            // `track` reacts first, so `outcome` holds the settlement.
+            await Promise.allSettled([promise])
         }
         return { ...outcome, elapsedMs: now }
     }
@@ -1029,10 +1050,24 @@ async function flagOffHolder(flags, linkFromRead = Infinity) {
                 holder.reads >= linkFromRead
             )
         },
-        screenshot: async () => {},
+        // Puppeteer's answer when given no path: the image's bytes.
+        screenshot: async () => Uint8Array.of(0x89, 0x50, 0x4e, 0x47),
         close: async () => {},
     }
     return holder
+}
+
+/**
+ * A directory of the test's own for the screenshots the check writes,
+ * removed when the test ends, so no test writes into src/loadgen; pinned as
+ * the run pins its evidence directory.
+ */
+async function evidenceDirFor(t) {
+    const dir = await mkdtemp(
+        path.join(os.tmpdir(), "pi-page-check-responses-")
+    )
+    t.after(() => rm(dir, { recursive: true, force: true }))
+    return pinEvidenceDirectory(dir)
 }
 
 const LOGIN = { seq: 0, at: Date.now(), what: "the login started" }
@@ -1085,9 +1120,10 @@ test("checkNavLinkAbsent_flagAnswers_needsValidFalseOnly", async (t) => {
         },
     ]
     for (const { name, flags, problems: expected } of rows) {
-        await t.test(name, async (t) => {
-            const run = controlClock(t)
+        await t.test(name, { timeout: EVIDENCE_IO_TIMEOUT_MS }, async (t) => {
+            const run = controlClock(t, { writesEvidence: true })
             const holder = await flagOffHolder(flags)
+            const evidenceDir = await evidenceDirFor(t)
             const report = { screenshots: [] }
             const problems = []
             const details = {}
@@ -1096,7 +1132,7 @@ test("checkNavLinkAbsent_flagAnswers_needsValidFalseOnly", async (t) => {
                 checkNavLinkAbsent(problems, details, {
                     report,
                     holder,
-                    evidenceDir: "",
+                    evidenceDir,
                     since: LOGIN,
                 }),
                 10_000
@@ -1116,7 +1152,9 @@ test("checkNavLinkAbsent_flagAnswers_needsValidFalseOnly", async (t) => {
                     state: "fulfilled",
                     problems: expected,
                     answers: flags.length,
-                    screenshots: ["flag-off-home.png"],
+                    screenshots: [
+                        path.join(evidenceDir.path, "flag-off-home.png"),
+                    ],
                     leaks: false,
                 }
             )
@@ -1130,6 +1168,7 @@ test("checkNavLinkAbsent_linkRendersAfterAnswer_failsWithinWindow", async (t) =>
     const run = controlClock(t)
     // The first read races the frontend's render; the third sees the link.
     const holder = await flagOffHolder([FLAG_TRUE], 3)
+    const evidenceDir = await evidenceDirFor(t)
     const problems = []
 
     const outcome = await run(
@@ -1139,7 +1178,7 @@ test("checkNavLinkAbsent_linkRendersAfterAnswer_failsWithinWindow", async (t) =>
             {
                 report: { screenshots: [] },
                 holder,
-                evidenceDir: "",
+                evidenceDir,
                 since: LOGIN,
             }
         ),
@@ -1165,31 +1204,36 @@ test("checkNavLinkAbsent_linkRendersAfterAnswer_failsWithinWindow", async (t) =>
     )
 })
 
-test("checkNavLinkAbsent_linkShownMomentarily_failsThoughAbsentAtEveryRead", async (t) => {
-    const run = controlClock(t)
-    const holder = await flagOffHolder([FLAG_FALSE])
-    recordFeatureElement(holder, { id: "nav-portfolio-insights" })
-    const problems = []
-    const details = {}
+test(
+    "checkNavLinkAbsent_linkShownMomentarily_failsThoughAbsentAtEveryRead",
+    { timeout: EVIDENCE_IO_TIMEOUT_MS },
+    async (t) => {
+        const run = controlClock(t, { writesEvidence: true })
+        const holder = await flagOffHolder([FLAG_FALSE])
+        recordFeatureElement(holder, { id: "nav-portfolio-insights" })
+        const evidenceDir = await evidenceDirFor(t)
+        const problems = []
+        const details = {}
 
-    const outcome = await run(
-        checkNavLinkAbsent(problems, details, {
-            report: { screenshots: [] },
-            holder,
-            evidenceDir: "",
-            since: LOGIN,
-        }),
-        10_000
-    )
+        const outcome = await run(
+            checkNavLinkAbsent(problems, details, {
+                report: { screenshots: [] },
+                holder,
+                evidenceDir,
+                since: LOGIN,
+            }),
+            10_000
+        )
 
-    assert.equal(outcome.state, "fulfilled")
-    assert.equal(problems.length, 1)
-    assert.match(
-        problems[0],
-        /^#nav-portfolio-insights appeared -?\d+ ms after the login started$/
-    )
-    assert.equal(details.linkAppearedAfterMs.length, 1)
-})
+        assert.equal(outcome.state, "fulfilled")
+        assert.equal(problems.length, 1)
+        assert.match(
+            problems[0],
+            /^#nav-portfolio-insights appeared -?\d+ ms after the login started$/
+        )
+        assert.equal(details.linkAppearedAfterMs.length, 1)
+    }
+)
 
 test("checkNavLinkAbsent_noFlagResponse_timesOut", async (t) => {
     const run = controlClock(t)
@@ -1199,6 +1243,7 @@ test("checkNavLinkAbsent_noFlagResponse_timesOut", async (t) => {
         ...fakeResponse({ url: FLAG_URL }),
         json: () => new Promise(() => {}),
     })
+    const evidenceDir = await evidenceDirFor(t)
     const problems = []
 
     const outcome = await run(
@@ -1208,7 +1253,7 @@ test("checkNavLinkAbsent_noFlagResponse_timesOut", async (t) => {
             {
                 report: { screenshots: [] },
                 holder,
-                evidenceDir: "",
+                evidenceDir,
                 since: LOGIN,
             }
         ),

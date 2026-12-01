@@ -943,8 +943,10 @@ else SENT=; (
   `localhost` form of `DB_URL`, since the dev `db` publishes 1433 and 5432;
 - `bash scripts/portfolio-insights/e2e.sh --base-url "$BASE" --compose-file "$FILE" --project "$NAME"`,
   after installing `src/loadgen` for its browser check as
-  [its README](src/loadgen/README.md#local-usage) describes. `perf.sh` and `loadgen-check.sh`
-  take the same options; run one script at a time. Each script first checks that `--base-url`
+  [its README](src/loadgen/README.md#local-usage) describes. The browser check runs Chrome
+  with its sandbox, so it must run as a non-root user (a run as root fails its setup), and
+  holds Chrome to the app's host and port through its own local deny proxy. `perf.sh` and
+  `loadgen-check.sh` take the same options; run one script at a time. Each script first checks that `--base-url`
   is served by the reverse proxy of `--project`, and stops before any change otherwise.
 
 **Teardown**, before the next target:

@@ -10,10 +10,12 @@ import { logout } from "../helpers/logout"
 import {
     BoundedPageActions,
     errorName,
+    holdPageToOrigin,
     isPortfolioInsightsEnabled,
     loginWithoutLoggingPassword,
     openPageAndRunOwnedAlert,
     ownedAlertFailure,
+    requirePageHeldToOrigin,
     withVisitLogger,
 } from "../helpers/portfolioInsights"
 import { VisitName } from "./types"
@@ -69,6 +71,10 @@ export class PortfolioInsightsAlertVisit implements IVisit {
             `Setting up page for user [${this.user.username}|${this.user.ip4}]`
         )
         await pageActions.setupPage(async (page: Page) => {
+            // Before anything else uses the page: from here on the hold
+            // aborts each request it sends off the configured origin, or
+            // setup fails here.
+            await holdPageToOrigin(page, this.url.origin, logger)
             await pageSetup(page, this.user, this.url)
         })
     }
@@ -87,6 +93,12 @@ export class PortfolioInsightsAlertVisit implements IVisit {
             return
         }
 
+        // The credentials go only to a page setup holds to this origin, so
+        // without that hold the visit neither opens the page nor logs in.
+        await pageActions.setupPage(async (page: Page) => {
+            requirePageHeldToOrigin(page, this.url.origin)
+        })
+
         // Every element action from here on ends at its deadline and
         // dispatches no click, selection or write after it, so a control that
         // never scrolls into view cannot hold the visit or the cleanup and
@@ -98,8 +110,10 @@ export class PortfolioInsightsAlertVisit implements IVisit {
 
         // The login writes each credential only into a field whose document
         // is at this origin, checked in the same step in the page as the
-        // write, so a redirect elsewhere fails the visit with nothing written,
-        // before there is a session to close.
+        // write, and only while the page is still held to it, checked right
+        // before each write, so a redirect elsewhere or a hold that broke
+        // fails the visit with nothing written, before there is a session to
+        // close.
         logger.info(`Logging in as user [${this.user.username}]`)
         await loginWithoutLoggingPassword(boundedActions, this.user, this.url)
 
@@ -137,6 +151,14 @@ export class PortfolioInsightsAlertVisit implements IVisit {
         if (failure !== undefined) {
             throw failure.error
         }
+
+        // A hold that broke during the visit closed the page's browser
+        // context, so the next page action failed; but the session end
+        // swallows its own errors, so a break after the logout would leave
+        // the visit counted a success. The hold is checked once more.
+        await pageActions.setupPage(async (page: Page) => {
+            requirePageHeldToOrigin(page, this.url.origin)
+        })
     }
 
     /**

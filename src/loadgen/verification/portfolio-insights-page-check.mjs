@@ -55,16 +55,30 @@
  * form, escaped and bounded, and otherwise described by kind and size, error
  * messages are escaped and bounded, and the evidence keeps validated fields
  * only: the parsed fields of each Toast matched to a fixture arming, the
- * alert, type, direction and time of each other fixture-alert Toast, and
- * every remaining Toast counted by variant.
+ * alert, type, direction and time of each other fixture-alert Toast,
+ * every remaining Toast counted by variant, and the trace headers of each
+ * insights request as `recordRequest` projects them.
  *
  * Output: one `PASS <check>` or `FAIL <check>: <reason>` line per check, and
  * `portfolio-insights-page-check-<mode>.json` plus screenshots in the
- * evidence directory.
+ * evidence directory, each written as a new file. An existing file or link
+ * at one of those names is never replaced or followed, and the run fails.
+ * The directory is resolved to its real path once, before any check; once
+ * that path no longer names it, nothing more is written, and the run fails.
  *
- * Every wait ends at its deadline. A page that leaves a read unanswered then
- * is closed, which ends the read at once; that check and every later check
- * on the same page fail.
+ * Every wait ends at its deadline, and the page of a read it leaves
+ * unanswered then starts closing, as `probePage` describes.
+ *
+ * Browser: Chrome runs headless with its sandbox, as a non-root user. A run
+ * as root fails its setup before Chrome starts, as the sandbox does not run
+ * as root and the check never turns it off; so does a Chrome that cannot
+ * start sandboxed. For its whole life the browser reaches only the app's own
+ * host and port: every other request goes to the check's deny proxy on
+ * 127.0.0.1, which refuses it and keeps only its kind, no other host name
+ * resolves, and WebRTC sends no UDP. Before any credential is typed, the
+ * setup confirms that requests to another host and to another port reach
+ * the proxy, and fails, with no login, when it cannot. `login` still holds
+ * the login page and form to the app, as it describes.
  *
  * Exit codes: 0 when every check passed, or for `--help`; 1 when a check or
  * the setup failed; 2 on a usage or fixture error.
@@ -76,7 +90,19 @@
  *     node --test "verification/*.test.mjs"
  */
 import { execFile } from "node:child_process"
-import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { randomUUID } from "node:crypto"
+import { constants as fsConstants } from "node:fs"
+import {
+    link,
+    lstat,
+    mkdir,
+    open,
+    readFile,
+    realpath,
+    unlink,
+} from "node:fs/promises"
+import { createServer } from "node:http"
+import { createServer as createNetServer } from "node:net"
 import path from "node:path"
 import process from "node:process"
 import { parseArgs } from "node:util"
@@ -100,7 +126,12 @@ Options, all required except --help:
                       writes, as described under Fixture.
   --evidence-dir DIR  The directory, created when missing, that receives
                       portfolio-insights-page-check-<mode>.json and the
-                      screenshots.
+                      screenshots, each written as a new file. An existing
+                      file or link at one of those names is never replaced
+                      or followed, and the run fails. The directory is
+                      resolved once, before any check; once its path no
+                      longer names it, nothing more is written, and the
+                      run fails.
   -h, --help          Prints this help and exits 0 without reading the
                       fixture or contacting the app, whatever the other
                       options hold. An unknown option, a positional argument
@@ -144,6 +175,12 @@ Fixture, a JSON object:
 
 Output: one "PASS <check>" or "FAIL <check>: <reason>" line per check.
 Passwords are never printed or written.
+
+Browser: headless Chrome with its sandbox, which needs a non-root user; run
+as root, the setup fails, as the check never turns the sandbox off. The
+browser reaches only the app's host and port: every other request goes to
+the check's deny proxy on 127.0.0.1, which refuses it. The setup confirms
+this before the login and fails when it cannot.
 
 Exit codes:
   0  Every check passed, or --help.
@@ -216,11 +253,17 @@ const THRESHOLD_TOLERANCE = 1e-8
 /** The only form of page path the Toast evidence repeats. */
 const TOAST_PATH_PATTERN = /^\/[A-Za-z0-9/_-]{0,64}$/
 
-const TRACE_HEADERS = ["traceparent", "x-dynatrace"]
 const TRACE_CORRELATION_NOTE =
-    "Browser-to-broker trace correlation needs a deployment monitored by OneAgent with RUM injected into the frontend. traceHeaders records what the browser sent on each insights request and is not asserted."
-/** Longest trace header value, in characters, the evidence keeps. */
-const MAX_TRACE_HEADER_CHARS = 256
+    "Browser-to-broker trace correlation needs a deployment monitored by OneAgent with RUM injected into the frontend. traceHeaders lists each insights request the page sent to the app and the trace headers it carried: a valid W3C traceparent by its trace id, any other traceparent as invalid, and x-dynatrace by its presence only. It is not asserted."
+/** The insights route as the trace evidence names it: it repeats no id. */
+const INSIGHTS_ROUTE = `${INSIGHTS_PATH_PREFIX}{accountId}`
+/**
+ * A W3C Trace Context `traceparent` of version 00: trace id, parent id and
+ * flags in lowercase hex, and nothing else.
+ */
+const TRACEPARENT_PATTERN = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/
+/** An all-zero trace or parent id, which W3C Trace Context makes invalid. */
+const ZERO_ID_PATTERN = /^0+$/
 
 /** The variants `ToastContext` gives a Toast, as its `toast-<variant>` class. */
 const TOAST_VARIANTS = ["success", "error", "info"]
@@ -360,7 +403,8 @@ const POLL_INTERVAL_MS = 250
  * Bound of every single DevTools protocol call, such as a `page.evaluate`
  * probe. A selector wait holds one call open for up to its own timeout, at
  * most `PAGE_TIMEOUT_MS`, so the bound must exceed that. A probe call still
- * running when its wait times out ends sooner: `probePage` closes its page.
+ * running when its wait times out can end sooner: `probePage` then starts
+ * closing its page, and the call rejects once that close completes.
  */
 const PROTOCOL_TIMEOUT_MS = 2 * PAGE_TIMEOUT_MS
 /**
@@ -371,6 +415,56 @@ const PROTOCOL_TIMEOUT_MS = 2 * PAGE_TIMEOUT_MS
 const BROWSER_CLOSE_TIMEOUT_MS = 15_000
 /** Deadline for the browser process to be killed and seen to exit. */
 const BROWSER_KILL_TIMEOUT_MS = 10_000
+/**
+ * The address the browser reaches the check's deny proxy on. Chrome applies
+ * its host resolver rules to IP literals as well, so this address is
+ * excluded from them beside the app's host, or the browser could not reach
+ * the proxy.
+ */
+const DENY_PROXY_HOST = "127.0.0.1"
+/**
+ * The IPv6 loopback address the deny proxy also holds its port on, where
+ * Chrome first sends a request for `localhost` that leaves the proxy aside.
+ * Chrome is never pointed at it, so no resolver rule excludes it.
+ */
+const DENY_PROXY_IPV6_HOST = "::1"
+/**
+ * The errors of a listen on DENY_PROXY_IPV6_HOST that mean the host has no
+ * such address, so nothing at all can listen there.
+ */
+const NO_IPV6_LOOPBACK_CODES = new Set(["EADDRNOTAVAIL", "EAFNOSUPPORT"])
+/** Ports the deny proxy tries before it gives up holding one on both hosts. */
+const DENY_PROXY_LISTEN_ATTEMPTS = 8
+/** Deadline for the deny proxy to close once the browser is gone. */
+const DENY_PROXY_CLOSE_TIMEOUT_MS = 10_000
+/** Deadline for every probe of the isolation self-test to reach the proxy. */
+const ISOLATION_TIMEOUT_MS = 20_000
+/** The body of the 403 the deny proxy answers every proxied request with. */
+const DENIED_BODY =
+    "Refused by the page check's deny proxy: the browser reaches only the app.\n"
+/** What the deny proxy answers a CONNECT with, before it closes the socket. */
+const CONNECT_DENIED =
+    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+/** A request target in absolute form, which a client sends only a proxy. */
+const ABSOLUTE_TARGET_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i
+/**
+ * The forms of app host the launch options pass to Chrome: a DNS name or
+ * IPv4 address, or an IPv6 address in brackets, as `URL` serialises them.
+ * Anything else, such as a `;` or `,` that would add a proxy bypass or
+ * resolver rule of its own, is refused.
+ */
+const LAUNCH_HOST_PATTERN = /^(\[[0-9a-f:.]+\]|[a-z0-9_.-]+)$/
+/** Chrome's switches that turn its sandbox, or a layer of it, off. */
+export const SANDBOX_DISABLING_FLAGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-namespace-sandbox",
+    "--disable-seccomp-filter-sandbox",
+    "--disable-gpu-sandbox",
+]
+/** The setup error of a run as root. */
+const ROOT_REFUSAL =
+    "the check is running as root, where Chrome's sandbox does not run, and it never disables the sandbox: run it as a non-root user"
 
 /** A bad command line or fixture; the run stops with exit code 2. */
 class UsageError extends Error {
@@ -532,7 +626,9 @@ export async function waitFor(
 /**
  * Polls `violation(signal)` every `intervalMs` for `windowMs` and throws as
  * soon as it answers the description of something that must not happen in
- * that window. A violation is reported whenever its answer arrives.
+ * that window. A violation is reported only if its answer comes before the
+ * deadline below has ended the observation; one that comes later is
+ * dropped, and that deadline's `WaitTimeoutError` stands.
  *
  * It resolves only on a clean answer from a probe that started at or after
  * the end of the window, so the whole window was observed. By the monotonic
@@ -588,10 +684,12 @@ export async function observeAbsence(
  * Runs `probe()`, a read that awaits `page`, as the probe of a wait whose
  * `signal` aborts when the wait times out. `page.evaluate` takes no signal,
  * so a call still pending then would keep the page busy until
- * PROTOCOL_TIMEOUT_MS. The page is closed at the abort instead, which ends
- * every pending call on it at once: a stalled page is closed, and the later
- * checks that use it fail. A probe that settles first leaves the page open,
- * and an already aborted `signal` throws its reason before any call.
+ * PROTOCOL_TIMEOUT_MS. The abort starts closing the page instead, without
+ * awaiting the close, as the wait has already timed out. Once the close
+ * completes, calls still pending on the page reject and the later checks
+ * that use it fail; a close that fails is logged. A probe that settles first
+ * leaves the page open, and an already aborted `signal` throws its reason
+ * before any call.
  */
 export async function probePage(page, signal, probe) {
     signal.throwIfAborted()
@@ -1451,13 +1549,66 @@ function featureRoute(pathname) {
 }
 
 /**
- * Records every feature request the page sends, by method and route only,
- * when the page asks for notifications, and the trace headers of each
- * insights request as observed data only. A header value is escaped and cut
- * to `MAX_TRACE_HEADER_CHARS`, which a W3C or Dynatrace value never needs.
+ * The account id, in lowercase, of a request for exactly the insights
+ * route: the prefix and one UUID, with no further segment, query, fragment
+ * or credentials. `null` for any other URL.
+ */
+function insightsAccountOf(url) {
+    if (
+        url.href !== `${url.origin}${url.pathname}` ||
+        !url.pathname.startsWith(INSIGHTS_PATH_PREFIX)
+    ) {
+        return null
+    }
+    const accountId = url.pathname.slice(INSIGHTS_PATH_PREFIX.length)
+    return UUID_PATTERN.test(accountId) ? accountId.toLowerCase() : null
+}
+
+/**
+ * What the evidence keeps of a `traceparent` the page sent: its trace id
+ * when the value matches `TRACEPARENT_PATTERN` and neither its trace id nor
+ * its parent id is all zeros, else only that it was present and invalid.
+ * The value is page input, so it is never kept as sent.
+ */
+function traceparentEvidence(value) {
+    const match =
+        typeof value === "string" ? TRACEPARENT_PATTERN.exec(value) : null
+    const valid =
+        match !== null &&
+        !ZERO_ID_PATTERN.test(match[1]) &&
+        !ZERO_ID_PATTERN.test(match[2])
+    return { present: true, valid, traceId: valid ? match[1] : null }
+}
+
+/**
+ * The trace headers an insights request carried, as the evidence keeps
+ * them: `traceparent` as `traceparentEvidence` projects it, and the opaque
+ * `x-dynatrace` by its presence only. An absent header has no entry.
+ */
+function traceHeaderEvidence(headers) {
+    const evidence = {}
+    if (headers.traceparent !== undefined) {
+        evidence.traceparent = traceparentEvidence(headers.traceparent)
+    }
+    if (headers["x-dynatrace"] !== undefined) {
+        evidence["x-dynatrace"] = { present: true }
+    }
+    return evidence
+}
+
+/**
+ * Records a request the page sends to the session's `origin`, and nothing
+ * of one to any other origin: every feature request by method and route
+ * only, each notification poll, and the trace headers of each request for
+ * exactly the insights route as observed data only (`traceHeaderEvidence`).
+ * A trace entry names the route as `INSIGHTS_ROUTE` and says whether its id
+ * is the session account's own; it never repeats the path.
  */
 export function recordRequest(session, report, request) {
     const url = new URL(request.url())
+    if (url.origin !== session.origin) {
+        return
+    }
     const route = featureRoute(url.pathname)
     if (route !== null) {
         const method = request.method()
@@ -1473,23 +1624,16 @@ export function recordRequest(session, report, request) {
             seq: nextSequence(),
             at: Date.now(),
         })
-    } else if (url.pathname.startsWith(INSIGHTS_PATH_PREFIX)) {
-        const headers = request.headers()
+        return
+    }
+    const accountId = insightsAccountOf(url)
+    if (accountId !== null) {
         report.traceHeaders.push({
             account: session.label,
-            path: url.pathname,
+            route: INSIGHTS_ROUTE,
+            ownAccount: accountId === session.account.accountId,
             at: new Date().toISOString(),
-            headers: Object.fromEntries(
-                TRACE_HEADERS.filter((name) => headers[name] !== undefined).map(
-                    (name) => [
-                        name,
-                        boundText(
-                            escapeControl(headers[name]),
-                            MAX_TRACE_HEADER_CHARS
-                        ),
-                    ]
-                )
-            ),
+            headers: traceHeaderEvidence(request.headers()),
         })
     }
 }
@@ -1605,9 +1749,10 @@ export function recordFeatureElement(session, entry) {
  * accounts, and instruments the page before its first navigation. Every
  * Toast is kept in `session.toasts` for the checks; the evidence receives
  * only what `summariseToasts` keeps of them. `origin`, the app's, is the only
- * one whose responses `recordResponse` accepts. `featureElements` and
- * `featureRequests` keep every feature element the page's documents show
- * and every feature request the page sends.
+ * one whose responses `recordResponse` accepts and whose requests
+ * `recordRequest` records. `featureElements` and `featureRequests` keep
+ * every feature element the page's documents show and every feature request
+ * the page sends to `origin`.
  */
 async function openSession(browser, report, label, account, origin) {
     const context = await browser.createBrowserContext()
@@ -1680,13 +1825,65 @@ function toastVariant(className) {
     return "unknown"
 }
 
-async function launchBrowser(state) {
-    const { default: puppeteer } = await import("puppeteer")
-    // The check can run as root on a disposable host, where Chrome refuses
-    // to start with its sandbox.
-    state.browser = await puppeteer.launch({
+/**
+ * Throws the setup error of a run as root, `uid` 0: Chrome's sandbox does
+ * not run as root, and the check never turns it off. A platform without
+ * user ids, such as Windows, gives `undefined`, which is never refused.
+ */
+export function requireNonRootUser(uid = process.getuid?.()) {
+    if (uid === 0) {
+        throw new Error(ROOT_REFUSAL)
+    }
+}
+
+/**
+ * The options the check launches Chrome with, for the app at `baseUrl`, an
+ * http or https origin, and the deny proxy listening on `proxyPort`. Pure:
+ * it only builds them, and throws on an input it cannot pass to Chrome.
+ *
+ * Chrome keeps its sandbox: no option turns it off. Every request but one
+ * for the app's own host and port goes through the deny proxy, which
+ * refuses it: the bypass list first removes Chrome's implicit bypass of
+ * loopback addresses, so another port on the app's host, or any other
+ * loopback address, is proxied too, and a default port is named, as Chrome
+ * matches a URL's effective port. Every host name but the app's, and every
+ * address but the proxy's, fails to resolve, so nothing that would leave
+ * the proxy aside finds a peer, and WebRTC sends no UDP outside the proxy.
+ */
+export function browserLaunchOptions(baseUrl, proxyPort) {
+    const url = new URL(baseUrl)
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new TypeError(
+            `the app's URL must be http or https, not ${boundText(url.protocol, 32)}`
+        )
+    }
+    if (!LAUNCH_HOST_PATTERN.test(url.hostname)) {
+        throw new TypeError(
+            "the app's host is neither a DNS name nor an IP address, so it cannot be passed to Chrome"
+        )
+    }
+    if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) {
+        throw new RangeError(
+            `the deny proxy's port must be an integer from 1 to 65535, not ${describeValue(proxyPort)}`
+        )
+    }
+    const port =
+        url.port !== "" ? url.port : url.protocol === "https:" ? "443" : "80"
+    // The bypass list takes an IPv6 address in brackets, as URL keeps it;
+    // the resolver rules match the bare address.
+    const bareHost = url.hostname.replace(/^\[(.*)\]$/, "$1")
+    const resolvable = [...new Set([DENY_PROXY_HOST, bareHost])]
+    return {
         headless: true,
-        args: ["--no-sandbox"],
+        args: [
+            `--proxy-server=http://${DENY_PROXY_HOST}:${proxyPort}`,
+            `--proxy-bypass-list=<-loopback>;${url.hostname}:${port}`,
+            `--host-resolver-rules=${[
+                "MAP * ~NOTFOUND",
+                ...resolvable.map((host) => `EXCLUDE ${host}`),
+            ].join(" , ")}`,
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+        ],
         // Puppeteer's default leaves a stalled call open for 180 s; this
         // bound stays above every single-call deadline the check sets.
         protocolTimeout: PROTOCOL_TIMEOUT_MS,
@@ -1694,8 +1891,395 @@ async function launchBrowser(state) {
         // browser inside the launch with no bound on its exit. Every session
         // opens its own page, so only `teardownBrowser` ever closes it.
         waitForInitialPage: false,
+    }
+}
+
+/**
+ * Throws unless the process of `browser`, the one this run launched,
+ * started without any of `SANDBOX_DISABLING_FLAGS`.
+ */
+export function requireSandboxedProcess(browser) {
+    const child = browser.process()
+    if (child === null) {
+        throw new Error(
+            "the browser has no process whose flags the check can confirm"
+        )
+    }
+    const disabling = child.spawnargs.filter((arg) =>
+        SANDBOX_DISABLING_FLAGS.includes(String(arg).split("=", 1)[0])
+    )
+    if (disabling.length > 0) {
+        throw new Error(
+            `the browser started with ${disabling.join(", ")}, which turn its sandbox off`
+        )
+    }
+}
+
+/**
+ * Closes the deny proxy's `server`, each of `listeners`, the servers that
+ * hand their connections to it, and every connection still open on them,
+ * the CONNECT and upgrade sockets in `sockets` included, within
+ * `timeoutMs`. Past that it stops holding node open and rejects, as it does
+ * when a close fails.
+ */
+export async function closeProxyServer(
+    server,
+    sockets,
+    timeoutMs,
+    listeners = []
+) {
+    const servers = [server, ...listeners]
+    const closed = Promise.all(
+        servers.map(
+            (each) =>
+                new Promise((resolve, reject) => {
+                    each.close((error) => (error ? reject(error) : resolve()))
+                })
+        )
+    )
+    server.closeAllConnections()
+    for (const socket of sockets) {
+        socket.destroy()
+    }
+    const answer = await answerBy(
+        () => closed,
+        undefined,
+        performance.now() + timeoutMs
+    )
+    if (answer.late) {
+        for (const each of servers) {
+            each.unref()
+        }
+        throw new Error(`the deny proxy did not close within ${timeoutMs} ms`)
+    }
+    if (answer.failed) {
+        throw answer.error
+    }
+}
+
+/**
+ * Listens `server` on `port` of `host`. Settles once it listens, and
+ * rejects with the error of a listen that fails.
+ */
+function listenOn(server, port, host) {
+    return new Promise((resolve, reject) => {
+        const failed = (error) => {
+            server.off("error", failed)
+            server.off("listening", listening)
+            reject(error)
+        }
+        const listening = () => {
+            server.off("error", failed)
+            resolve()
+        }
+        server.once("error", failed)
+        server.once("listening", listening)
+        try {
+            server.listen(port, host)
+        } catch (error) {
+            failed(error)
+        }
     })
+}
+
+/**
+ * Listens the deny proxy's `server` on DENY_PROXY_HOST, at the next of
+ * `ports` or else a port the system picks, then `ipv6`, the server that
+ * hands its connections to `server`, on `ipv6Host` at the same port.
+ * Answers the listeners it holds beside `server`: `[ipv6]`, or none on a
+ * host without `ipv6Host`, where nothing can listen. A port another holds
+ * on `ipv6Host`, or reserves (EADDRINUSE, EACCES), or any other failed
+ * listen ends the attempt: `server` closes, with every connection in
+ * `sockets`, and the next attempt takes another port. After
+ * DENY_PROXY_LISTEN_ATTEMPTS it rejects, with the last failure as cause.
+ */
+async function listenDenyProxy(server, sockets, ipv6, { ports, ipv6Host }) {
+    let failure
+    for (let attempt = 0; attempt < DENY_PROXY_LISTEN_ATTEMPTS; attempt += 1) {
+        try {
+            await listenOn(server, ports[attempt] ?? 0, DENY_PROXY_HOST)
+        } catch (error) {
+            failure = error
+            continue
+        }
+        try {
+            await listenOn(ipv6, server.address().port, ipv6Host)
+            return [ipv6]
+        } catch (error) {
+            if (NO_IPV6_LOOPBACK_CODES.has(errorCode(error))) {
+                return []
+            }
+            failure = error
+        }
+        await closeProxyServer(server, sockets, DENY_PROXY_CLOSE_TIMEOUT_MS)
+    }
+    throw new Error(
+        `the deny proxy found no port it could hold on both ${DENY_PROXY_HOST} and ${ipv6Host} in ${DENY_PROXY_LISTEN_ATTEMPTS} attempts: ${errorMessage(failure)}`,
+        { cause: failure }
+    )
+}
+
+/**
+ * Starts the deny proxy that the browser sends every request off the app
+ * to, on DENY_PROXY_HOST and a port the system picks, which it also holds
+ * on DENY_PROXY_IPV6_HOST, as `listenDenyProxy` describes: a request sent
+ * past the proxy to its port, on either address `localhost` names, lands
+ * on the proxy all the same. It answers every proxied request with a 403,
+ * answers every CONNECT, the tunnel of an https request or a WebSocket,
+ * with a 403 and closes it, and destroys every upgrade and every connection
+ * that does not speak HTTP. Of each attempt it counts the kind in `denied`
+ * and keeps nothing else, never its address: a page can put the
+ * credentials it was typed into any part of one.
+ *
+ * `expect(token)` and `reached(token)` serve the isolation self-test: a
+ * token it expects counts as reached once a request target in absolute
+ * form, which only a proxied request carries, or a CONNECT authority holds
+ * it. A request sent to the proxy as to a server, in origin form, is
+ * refused and counted like any other, and never reaches a token. `close()`
+ * ends it on both addresses within DENY_PROXY_CLOSE_TIMEOUT_MS. `ports`,
+ * the ports its attempts try before the system picks, and `ipv6Host`, the
+ * address it holds beside DENY_PROXY_HOST, are for tests.
+ */
+export async function startDenyProxy({
+    ports = [],
+    ipv6Host = DENY_PROXY_IPV6_HOST,
+} = {}) {
+    const server = createServer()
+    // Each connection to the IPv6 loopback address is handed to `server`,
+    // which answers and counts it as one of its own.
+    const ipv6 = createNetServer((socket) => server.emit("connection", socket))
+    const sockets = new Set()
+    const denied = { request: 0, connect: 0, upgrade: 0, clientError: 0 }
+    const tokens = new Map()
+    const note = (target) => {
+        for (const token of tokens.keys()) {
+            if (target.includes(token)) {
+                tokens.set(token, true)
+            }
+        }
+    }
+    // A socket the proxy hands over is its own to end. A reset of one it is
+    // refusing changes nothing, so the error only ends it at once.
+    const own = (socket) => socket.on("error", () => socket.destroy())
+    server.on("connection", (socket) => {
+        sockets.add(socket)
+        socket.once("close", () => sockets.delete(socket))
+    })
+    server.on("request", (request, response) => {
+        denied.request += 1
+        if (ABSOLUTE_TARGET_PATTERN.test(request.url)) {
+            note(request.url)
+        }
+        request.resume()
+        response.writeHead(403, {
+            "Content-Type": "text/plain; charset=utf-8",
+            "Content-Length": Buffer.byteLength(DENIED_BODY),
+            Connection: "close",
+        })
+        response.end(DENIED_BODY)
+    })
+    server.on("connect", (request, socket) => {
+        denied.connect += 1
+        note(request.url)
+        own(socket)
+        socket.end(CONNECT_DENIED)
+    })
+    server.on("upgrade", (_request, socket) => {
+        denied.upgrade += 1
+        own(socket)
+        socket.destroy()
+    })
+    server.on("clientError", (_error, socket) => {
+        denied.clientError += 1
+        socket.destroy()
+    })
+    const listeners = await listenDenyProxy(server, sockets, ipv6, {
+        ports,
+        ipv6Host,
+    })
+    // Without a listener, a later error of a server, such as a failed
+    // accept, would end the run; it refuses nothing less, so it is printed.
+    for (const each of [server, ...listeners]) {
+        each.on("error", (error) => console.error(describeError(error)))
+    }
+    return {
+        port: server.address().port,
+        denied,
+        expect: (token) => {
+            tokens.set(token, false)
+        },
+        reached: (token) => tokens.get(token) === true,
+        close: () =>
+            closeProxyServer(
+                server,
+                sockets,
+                DENY_PROXY_CLOSE_TIMEOUT_MS,
+                listeners
+            ),
+    }
+}
+
+/**
+ * The app hosts, as `URL` gives them, on which the check owns a port other
+ * than the app's: `localhost`, whose addresses are 127.0.0.1 and ::1, and
+ * `[::1]`. The deny proxy holds its port on both addresses.
+ */
+const OWNED_APP_HOSTS = new Set(["localhost", `[${DENY_PROXY_IPV6_HOST}]`])
+
+/**
+ * The probes of the isolation self-test for the app at `baseUrl` and the
+ * deny proxy on `proxyPort`: URLs that must each reach the proxy, each with
+ * the token of `nonce` that marks its request line and the kind a failure
+ * names. They cover another host name, over http and over https, whose
+ * tunnel is a CONNECT, and another port than the app's, on a loopback
+ * address and on the app's own host.
+ *
+ * A browser that sends a probe past the proxy reaches nothing the check
+ * does not own: the `.invalid` names resolve nowhere, and the other port is
+ * the proxy's own, held on 127.0.0.1 and, where the host has it, on ::1,
+ * where the probe arrives in origin form and does not count. So the probe
+ * of the app's host is sent only for `localhost` or `[::1]`. Another port
+ * on any other host, a remote name or another address, is not the check's
+ * to own, so a direct request there could reach a service that answers it.
+ * That host gets no probe of its own: the launch options' bypass list names
+ * only the app's host and port, so its other ports go to the proxy by the
+ * rule that sends the loopback probe there.
+ */
+export function isolationProbes(baseUrl, proxyPort, nonce) {
+    const url = new URL(baseUrl)
+    // No suffix begins another, so one probe's request never marks another
+    // probe's token as reached.
+    const token = (suffix) => `pi-egress-${nonce}-${suffix}`
+    const probes = [
+        {
+            kind: "a request to another host over http",
+            token: token("web"),
+            url: `http://${token("web")}.invalid/`,
+        },
+        {
+            kind: "a request to another host over https",
+            token: token("tls"),
+            url: `https://${token("tls")}.invalid/`,
+        },
+        {
+            kind: `a request to another port on ${DENY_PROXY_HOST}`,
+            token: token("loopback"),
+            url: `http://${DENY_PROXY_HOST}:${proxyPort}/${token("loopback")}`,
+        },
+    ]
+    if (OWNED_APP_HOSTS.has(url.hostname)) {
+        probes.push({
+            kind: "a request to another port on the app's host",
+            token: token("app-port"),
+            url: `http://${url.hostname}:${proxyPort}/${token("app-port")}`,
+        })
+    }
+    return probes
+}
+
+/**
+ * Confirms, before any credential is typed, that `browser` is held to the
+ * app at `baseUrl`: a page of its own, in a browser context of its own,
+ * navigates to each of `isolationProbes`, and each must reach `proxy`
+ * within `timeoutMs`. A navigation that fails proves nothing by itself, as
+ * the proxy's refusal of a tunnel fails it too: only the proxy decides.
+ * A browser that is not held sends the probes past the proxy, where they
+ * find no peer or the proxy itself as a server, so no other listener gets
+ * one, and the self-test fails. Throws the setup error naming each probe
+ * that did not reach it, and the error of its navigation. The context is
+ * closed whatever happens.
+ */
+export async function verifyEgressIsolation(
+    browser,
+    proxy,
+    baseUrl,
+    { timeoutMs = ISOLATION_TIMEOUT_MS, nonce = randomUUID() } = {}
+) {
+    const probes = isolationProbes(baseUrl, proxy.port, nonce)
+    for (const probe of probes) {
+        proxy.expect(probe.token)
+    }
+    const deadline = performance.now() + timeoutMs
+    const missed = []
+    const context = await browser.createBrowserContext()
+    try {
+        const page = await context.newPage()
+        for (const probe of probes) {
+            const remainingMs = Math.ceil(deadline - performance.now())
+            let failure = null
+            if (remainingMs > 0) {
+                try {
+                    await page.goto(probe.url, {
+                        timeout: remainingMs,
+                        waitUntil: "domcontentloaded",
+                    })
+                } catch (error) {
+                    failure = error
+                }
+            }
+            if (!proxy.reached(probe.token)) {
+                missed.push(
+                    failure === null
+                        ? probe.kind
+                        : `${probe.kind} (its navigation failed: ${errorMessage(failure)})`
+                )
+            }
+        }
+    } finally {
+        await context.close()
+    }
+    if (missed.length > 0) {
+        throw new Error(
+            `egress isolation could not be verified: ${missed.join("; ")} did not reach the check's deny proxy within ${timeoutMs} ms`
+        )
+    }
+}
+
+/**
+ * Launches the run's browser into `state`, contained to the app at
+ * `baseUrl`. A run as root is refused before anything starts. Then the
+ * deny proxy starts, Chrome launches with its sandbox and
+ * `browserLaunchOptions`, its process must carry no flag that turns the
+ * sandbox off, and the containment is verified before any page of the app
+ * opens. Any error, Chrome's own when it cannot start sandboxed included,
+ * propagates as the setup failure, and `main` closes what was started.
+ */
+export async function launchBrowser(state, baseUrl) {
+    requireNonRootUser()
+    const { default: puppeteer } = await import("puppeteer")
+    state.proxy = await startDenyProxy()
+    state.browser = await puppeteer.launch(
+        browserLaunchOptions(baseUrl, state.proxy.port)
+    )
+    requireSandboxedProcess(state.browser)
+    await verifyEgressIsolation(state.browser, state.proxy, baseUrl)
     return state.browser
+}
+
+/**
+ * Closes `proxy`, the run's deny proxy, once its browser is gone, and does
+ * nothing when it is `null`. A close that fails, or does not end in time,
+ * is printed and recorded as a `teardown` FAIL. Answers whether it closed.
+ * Never throws.
+ */
+export async function closeDenyProxy(report, proxy) {
+    if (proxy === null) {
+        return true
+    }
+    try {
+        await proxy.close()
+        return true
+    } catch (error) {
+        console.error(describeError(error))
+        recordCheck(
+            report,
+            "teardown",
+            false,
+            `the deny proxy did not close: ${errorMessage(error)}`,
+            {}
+        )
+        return false
+    }
 }
 
 /** The fields the login fills in, then the button that sends them. */
@@ -2349,6 +2933,318 @@ export async function clickWhenClear(page, selector, timeoutMs) {
     await page.click(selector)
 }
 
+/**
+ * The flags an evidence file is created with: write-only, and created by
+ * this open or not at all, so an existing entry at the name is refused
+ * rather than truncated. Where the platform defines `O_NOFOLLOW`
+ * (`EVIDENCE_NO_FOLLOW_FLAG`), it is added and the file is created at its
+ * own name, a link there refused. Windows defines none, and there an
+ * exclusive create through a dangling link would create the link's target,
+ * so `writeEvidenceFile` creates the file at a staging name and publishes it
+ * by a hard link instead.
+ */
+const EVIDENCE_OPEN_FLAGS =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL
+/** `O_NOFOLLOW` where the platform defines it, otherwise `null`. */
+const EVIDENCE_NO_FOLLOW_FLAG = fsConstants.O_NOFOLLOW ?? null
+/** Readable and writable by its owner only, where the system keeps modes. */
+const EVIDENCE_FILE_MODE = 0o600
+/**
+ * What `link` fails with where the file system refuses a hard link, which
+ * publishing an evidence file without following a link needs.
+ */
+const LINK_REFUSED_CODES = new Set(["EPERM", "ENOTSUP", "EXDEV", "EINVAL"])
+
+/** The report a run of `mode` writes to the evidence directory. */
+function reportFileName(mode) {
+    return `portfolio-insights-page-check-${mode}.json`
+}
+
+/**
+ * Every file a run of `mode` writes to the evidence directory: the names its
+ * checks take their screenshots under, then its report.
+ */
+function evidenceFileNames(mode) {
+    const screenshots =
+        mode === "flag-on"
+            ? [
+                  "insights-page.png",
+                  "insights-empty.png",
+                  `legacy-sidebar-${CONTINUITY_SCREENSHOT_WIDTH}-on.png`,
+                  `legacy-sidebar-${CONTINUITY_SCREENSHOT_WIDTH}-off.png`,
+                  "post-shutdown-home.png",
+              ]
+            : ["flag-off-home.png"]
+    return [...screenshots, reportFileName(mode)]
+}
+
+/** The error for an evidence name that already has an entry of any kind. */
+function evidenceNameTaken(fileName, cause) {
+    return new Error(
+        `the evidence directory already holds ${fileName}, which is never replaced`,
+        { cause }
+    )
+}
+
+/**
+ * Throws `evidenceNameTaken` for the first of `fileNames` that has an entry
+ * in `evidenceDir`: a file, a directory or a link, dangling or not, which is
+ * looked at and never followed. Any other failure to look is thrown as it
+ * came.
+ */
+async function refuseExistingEvidence(evidenceDir, fileNames) {
+    for (const fileName of fileNames) {
+        try {
+            await lstat(path.join(evidenceDir, fileName))
+        } catch (error) {
+            if (error?.code === "ENOENT") {
+                continue
+            }
+            throw error
+        }
+        throw evidenceNameTaken(fileName)
+    }
+}
+
+/** The pinned evidence directories found changed, which take no more writes. */
+const changedEvidenceDirectories = new WeakSet()
+
+/** The error for an evidence directory that is no longer the one pinned. */
+function evidenceDirectoryChanged(cause) {
+    return new Error(
+        "the evidence directory changed during the run, so nothing more is written to it",
+        { cause }
+    )
+}
+
+/**
+ * Pins the existing directory `dir` for a run's evidence: its real path,
+ * with every link on the way resolved, and the device and inode of the
+ * directory there. Every evidence write goes to that path, and only while
+ * the path still names that directory (`checkEvidenceDirectory`). Throws
+ * when the real path names no directory; any other failure is thrown as it
+ * came.
+ */
+export async function pinEvidenceDirectory(dir) {
+    const real = await realpath(dir)
+    const stats = await lstat(real, { bigint: true })
+    if (!stats.isDirectory()) {
+        throw new Error("the evidence directory is not a directory")
+    }
+    return Object.freeze({ path: real, dev: stats.dev, ino: stats.ino })
+}
+
+/**
+ * Returns while the path of the pinned `evidenceDir` still names, without
+ * following a link, the directory pinned there. Otherwise, gone, a link or
+ * another directory, the directory counts as changed for the rest of the run
+ * and the call throws `evidenceDirectoryChanged` with `cause`, as it does
+ * for every later call. Any other failure to look is thrown as it came.
+ */
+async function checkEvidenceDirectory(evidenceDir, cause) {
+    if (!changedEvidenceDirectories.has(evidenceDir)) {
+        let stats = null
+        try {
+            stats = await lstat(evidenceDir.path, { bigint: true })
+        } catch (error) {
+            if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") {
+                throw error
+            }
+        }
+        if (
+            stats?.isDirectory() &&
+            stats.dev === evidenceDir.dev &&
+            stats.ino === evidenceDir.ino
+        ) {
+            return
+        }
+        changedEvidenceDirectories.add(evidenceDir)
+    }
+    throw evidenceDirectoryChanged(cause)
+}
+
+/**
+ * Throws unless `name`, looked at without following a link, is the file
+ * `handle` has open; `what` names it in the error.
+ */
+async function expectOpenedFile(handle, name, what) {
+    const [opened, named] = await Promise.all([
+        handle.stat({ bigint: true }),
+        lstat(name, { bigint: true }),
+    ])
+    if (
+        named.isSymbolicLink() ||
+        named.dev !== opened.dev ||
+        named.ino !== opened.ino
+    ) {
+        throw new Error(
+            `the evidence directory's ${what} is not the file this run created, so nothing was written to it`
+        )
+    }
+}
+
+/**
+ * Creates and fills `file` at its own name, by an open that `noFollowFlag`
+ * makes refuse a link there.
+ */
+async function createUnfollowed(
+    evidenceDir,
+    file,
+    fileName,
+    data,
+    { openFile, noFollowFlag }
+) {
+    let handle
+    try {
+        handle = await openFile(
+            file,
+            EVIDENCE_OPEN_FLAGS | noFollowFlag,
+            EVIDENCE_FILE_MODE
+        )
+    } catch (error) {
+        throw error?.code === "EEXIST"
+            ? evidenceNameTaken(fileName, error)
+            : error
+    }
+    try {
+        await checkEvidenceDirectory(evidenceDir)
+        await expectOpenedFile(handle, file, fileName)
+        await handle.writeFile(data)
+    } finally {
+        await handle.close()
+    }
+}
+
+/** Removes the staging name `staging`, unless it is already gone. */
+async function removeStagingName(staging) {
+    try {
+        await unlink(staging)
+    } catch (error) {
+        if (error?.code !== "ENOENT") {
+            throw error
+        }
+    }
+}
+
+/**
+ * Creates and fills a staging file nobody can know the name of beforehand,
+ * then publishes it as `file` by a hard link, which never follows a link at
+ * `file` and fails with `EEXIST` for any entry there.
+ */
+async function publishByLink(
+    evidenceDir,
+    file,
+    fileName,
+    data,
+    { openFile, linkFile }
+) {
+    const staging = path.join(
+        evidenceDir.path,
+        `.${fileName}.${randomUUID()}.partial`
+    )
+    const handle = await openFile(
+        staging,
+        EVIDENCE_OPEN_FLAGS,
+        EVIDENCE_FILE_MODE
+    )
+    try {
+        await checkEvidenceDirectory(evidenceDir)
+        await expectOpenedFile(handle, staging, `staging file for ${fileName}`)
+        await handle.writeFile(data)
+        await checkEvidenceDirectory(evidenceDir)
+        try {
+            await linkFile(staging, file)
+        } catch (error) {
+            if (error?.code === "EEXIST") {
+                throw evidenceNameTaken(fileName, error)
+            }
+            if (LINK_REFUSED_CODES.has(error?.code)) {
+                throw new Error(
+                    `the evidence directory refused the hard link that publishes ${fileName} without following a link, so it was not written`,
+                    { cause: error }
+                )
+            }
+            throw error
+        }
+        await checkEvidenceDirectory(evidenceDir)
+        await expectOpenedFile(handle, file, fileName)
+    } finally {
+        try {
+            await handle.close()
+        } finally {
+            await removeStagingName(staging)
+        }
+    }
+}
+
+/**
+ * Writes `data` to `fileName` in the pinned `evidenceDir`
+ * (`pinEvidenceDirectory`) as a new file, owner-only where the system keeps
+ * modes, and returns its path. An entry already at the name, a link
+ * included, dangling or not, is never replaced, truncated or followed, and
+ * no link's target is created: the call throws `evidenceNameTaken`.
+ *
+ * Where the open refuses a link at the name (`O_NOFOLLOW`), the file is
+ * created at its name. Elsewhere, as on Windows, it is created and filled at
+ * `.<fileName>.<uuid>.partial`, a name nobody can plant a link at before it
+ * exists, and published by a hard link to its name. Where the file system
+ * refuses the hard link, the call throws without writing the name; it never
+ * falls back to a create that could follow a link. The staging name is
+ * removed whatever happens.
+ *
+ * Before the first create, after each create and before the hard link, the
+ * pinned path must still name the pinned directory, no link, and each name
+ * created must be the file this run opened, before any byte is written to
+ * it; otherwise the call throws, with `evidenceDirectoryChanged` once the
+ * directory changed, as every later write does. These checks look by path,
+ * as Node opens nothing relative to a directory handle: a directory swapped
+ * in the instant between a check and the next step can still receive one
+ * new, empty file, a directory moved away can keep the staging file, and a
+ * directory swapped back and forth within one write is beyond them. The
+ * handle is closed whatever happens, and any other failure is thrown as it
+ * came. `openFile`, `linkFile` and `noFollowFlag` stand in for `open`,
+ * `link` and `EVIDENCE_NO_FOLLOW_FLAG` in the unit tests, where a
+ * `noFollowFlag` of `null` takes the hard-link path on any system.
+ */
+export async function writeEvidenceFile(
+    evidenceDir,
+    fileName,
+    data,
+    {
+        openFile = open,
+        linkFile = link,
+        noFollowFlag = EVIDENCE_NO_FOLLOW_FLAG,
+    } = {}
+) {
+    const file = path.join(evidenceDir.path, fileName)
+    await checkEvidenceDirectory(evidenceDir)
+    await refuseExistingEvidence(evidenceDir.path, [fileName])
+    try {
+        if (noFollowFlag === null) {
+            await publishByLink(evidenceDir, file, fileName, data, {
+                openFile,
+                linkFile,
+            })
+        } else {
+            await createUnfollowed(evidenceDir, file, fileName, data, {
+                openFile,
+                noFollowFlag,
+            })
+        }
+    } catch (error) {
+        // A directory swapped during the write shows as a name gone or not
+        // this run's file: such a failure is reported as the change it is.
+        await checkEvidenceDirectory(evidenceDir, error)
+        throw error
+    }
+    return file
+}
+
+/**
+ * Writes a full-page screenshot of `page` as `fileName` to the pinned
+ * `evidenceDir` (`pinEvidenceDirectory`) and adds its path to the report,
+ * or adds why it could not to `problems`.
+ */
 async function captureScreenshot(
     report,
     page,
@@ -2356,10 +3252,13 @@ async function captureScreenshot(
     fileName,
     problems
 ) {
-    const file = path.join(evidenceDir, fileName)
     try {
-        await page.screenshot({ path: file, fullPage: true })
-        report.screenshots.push(file)
+        // The bytes only: given a path, Puppeteer would replace a file there
+        // or write through a link at it.
+        const bytes = await page.screenshot({ fullPage: true })
+        report.screenshots.push(
+            await writeEvidenceFile(evidenceDir, fileName, bytes)
+        )
     } catch (error) {
         console.error(describeError(error))
         problems.push(`screenshot ${fileName} failed: ${errorMessage(error)}`)
@@ -5094,7 +5993,7 @@ async function runFlagOff(report, state, { baseUrl, evidenceDir }, fixture) {
     if (!flagReady) {
         return
     }
-    const browser = await launchBrowser(state)
+    const browser = await launchBrowser(state, baseUrl)
     const holder = await openSession(
         browser,
         report,
@@ -5133,7 +6032,7 @@ async function runFlagOn(report, state, { baseUrl, evidenceDir }, fixture) {
     if (!flagReady) {
         return
     }
-    const browser = await launchBrowser(state)
+    const browser = await launchBrowser(state, baseUrl)
     const holder = await openSession(
         browser,
         report,
@@ -5535,14 +6434,26 @@ async function main() {
         traceCorrelation: "unverified",
         traceCorrelationNote: TRACE_CORRELATION_NOTE,
     }
-    const state = { browser: null, sessions: [] }
+    const state = { browser: null, proxy: null, sessions: [] }
     let failed = false
+    // Every evidence write of the run goes to this directory, by its real
+    // path, and only while that path still names it.
+    let pinnedEvidenceDir = null
     try {
         await mkdir(evidenceDir, { recursive: true })
+        pinnedEvidenceDir = await pinEvidenceDirectory(evidenceDir)
+        // Before the browser starts or the flag is touched: a run that
+        // cannot write its evidence fails now rather than at its end.
+        // `writeEvidenceFile` still refuses a name taken during the run.
+        await refuseExistingEvidence(
+            pinnedEvidenceDir.path,
+            evidenceFileNames(mode)
+        )
+        const run = { ...options, evidenceDir: pinnedEvidenceDir }
         if (mode === "flag-on") {
-            await runFlagOn(report, state, options, fixture)
+            await runFlagOn(report, state, run, fixture)
         } else {
-            await runFlagOff(report, state, options, fixture)
+            await runFlagOff(report, state, run, fixture)
         }
     } catch (error) {
         console.error(describeError(error))
@@ -5551,17 +6462,21 @@ async function main() {
         // Bounded, and recorded in the report as a `teardown` FAIL when the
         // browser does not close in time.
         await teardownBrowser(report, state.browser)
+        // Only once the browser is gone: until then the proxy is what keeps
+        // it from any address but the app's.
+        await closeDenyProxy(report, state.proxy)
         Object.assign(report, summariseToasts(state.sessions, fixture.alerts))
         report.notifications = summariseNotifications(state.sessions)
         report.bodyErrors = summariseBodyErrors(state.sessions)
         report.finishedAt = new Date().toISOString()
         try {
-            await mkdir(evidenceDir, { recursive: true })
-            await writeFile(
-                path.join(
-                    evidenceDir,
-                    `portfolio-insights-page-check-${mode}.json`
-                ),
+            if (pinnedEvidenceDir === null) {
+                await mkdir(evidenceDir, { recursive: true })
+                pinnedEvidenceDir = await pinEvidenceDirectory(evidenceDir)
+            }
+            await writeEvidenceFile(
+                pinnedEvidenceDir,
+                reportFileName(mode),
                 `${JSON.stringify(report, null, 4)}\n`
             )
         } catch (error) {
