@@ -3391,6 +3391,68 @@ func TestNewAlertRepository_unreachableDatabase_noConnectionDetails(t *testing.T
 	})
 }
 
+// The broker keeps its own copies of the alert budget, AlertService.MaxAlertsPerAccount 100 and
+// MaxStoredAlerts 10_000, and its 400 answer says "maximum of 100 alerts". The budget tests above
+// set their own limits, so the db-adapter's shipped values, and their wiring into the repository
+// that NewAlertRepository and the server's backend build, are pinned here as literals. No statement
+// runs, so no database is needed
+func TestNewAlertRepository_defaultBudget_shippedLimits(t *testing.T) {
+	// pgx merges ambient PG* defaults into the connection string below, and an inherited PGSERVICE
+	// makes it read a service file, so they are blanked before it is built
+	clearPostgresEnv(t)
+	// DisableAutomaticPing keeps gorm.Open from connecting and no statement runs, so pgx only
+	// parses the connection string. Its host is a socket directory no test creates
+	db, err := gorm.Open(postgres.Open("host=/nonexistent dbname=alertdb sslmode=disable"), &gorm.Config{
+		NamingStrategy:       dbNamer{},
+		DisableAutomaticPing: true,
+	})
+	if err != nil {
+		t.Fatalf("gorm.Open: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("DB: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := sqlDB.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	budgetOf := func(t *testing.T, repo repository.AlertRepository) (int64, int64) {
+		t.Helper()
+		alertRepo, ok := repo.(*AlertRepository)
+		if !ok {
+			t.Fatalf("alert repository = %T, want *AlertRepository", repo)
+		}
+		return alertRepo.maxPerAccount, alertRepo.maxStored
+	}
+	// One row per place the shipped budget is set: the constants, and the repository that
+	// NewAlertRepository and the server's backend each build
+	cases := []struct {
+		name   string
+		budget func(t *testing.T) (perAccount, stored int64)
+	}{
+		{"constants", func(*testing.T) (int64, int64) {
+			return repository.MaxAlertsPerAccount, repository.MaxStoredAlerts
+		}},
+		{"NewAlertRepository", func(t *testing.T) (int64, int64) {
+			return budgetOf(t, NewAlertRepository(db))
+		}},
+		{"newSQLBackend", func(t *testing.T) (int64, int64) {
+			return budgetOf(t, newSQLBackend(db).Alert())
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			perAccount, stored := tc.budget(t)
+
+			if perAccount != 100 || stored != 10000 {
+				t.Errorf("budget = (%d per account, %d stored), want (100, 10000)", perAccount, stored)
+			}
+		})
+	}
+}
+
 // leakMarker is the password in the connection strings below, so a test can tell whether any output
 // repeats it
 const leakMarker = "Pw4LeakCheck"
