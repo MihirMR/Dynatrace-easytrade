@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using EasyTrade.BrokerService.Helpers;
@@ -48,6 +49,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         private const string FlagServiceAddress = "http://flags.test";
         private const string ExpectedFlagUri =
             "http://flags.test/v1/flags/portfolio-insights-enabled";
+
+        // Stands for one raw 0xFF byte in an answer template; no UTF-8 text contains that byte.
+        private const string InvalidByteMarker = "<FF>";
 
         // Bounds every read, so a regression that hangs fails its test instead of the run.
         private static readonly TimeSpan ReadBound = TimeSpan.FromSeconds(10);
@@ -240,6 +244,72 @@ namespace EasyTrade.BrokerService.Test.UnitTests
         [InlineData("""{"id":null,"enabled":true}""", false, "unexpected_flag_id")]
         [InlineData("""{"enabled":true}""", false, "unexpected_flag_id")]
         [InlineData("null", false, "JsonException")]
+        // A repeated or case-variant id or enabled member makes the answer unreadable, whichever
+        // value it carries and whether or not it is escaped.
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":false,"enabled":true}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":false,"\u0065nabled":true}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":false,"Enabled":true}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","Enabled":true}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","ENABLED":true}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"ID":"portfolio-insights-enabled","enabled":true}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"other-feature","id":"portfolio-insights-enabled","enabled":true}""",
+            false,
+            "JsonException"
+        )]
+        // Still enabled: the answer as feature-flag-service serializes it, a case-variant member
+        // that decides nothing, decision members below the top level, a leading byte order mark.
+        [InlineData(
+            """
+                {"id":"portfolio-insights-enabled","enabled":true,"name":"Portfolio insights",
+                "description":"Simulated demo feature","isModifiable":true,"tag":"feature",
+                "enabledAt":"2026-12-02T00:00:00Z"}
+                """,
+            true,
+            ""
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"Tag":"feature"}""",
+            true,
+            ""
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"x":{"Enabled":0,"enabled":0}}""",
+            true,
+            ""
+        )]
+        [InlineData("\uFEFF{\"id\":\"portfolio-insights-enabled\",\"enabled\":true}", true, "")]
+        // A member name that is not valid text, here an escaped lone surrogate, makes the answer
+        // unreadable before anything binds.
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"\ud800":1}""",
+            false,
+            "JsonException"
+        )]
         public async Task IsEnabled_FlagServiceAnswer_ShouldEnableOnlyForRequestedFlag(
             string answerBody,
             bool expectedEnabled,
@@ -252,6 +322,78 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             RecordingLogSink sink = new();
             PortfolioInsightsFeature feature = new(
                 new PluginProvider(BuildConnector(factory)),
+                new RecordingLogger<PortfolioInsightsFeature>(sink)
+            );
+
+            // Act
+            bool enabled = await feature
+                .IsEnabledAsync(CancellationToken.None)
+                .WaitAsync(ReadBound);
+
+            // Assert
+            Assert.Equal(
+                (expectedEnabled, expectedWarningReasons),
+                (enabled, UnreadableReasons(sink))
+            );
+        }
+
+        // The answer is sent as bytes, each <FF> a raw 0xFF byte, so it can carry text that is
+        // not valid UTF-8. Such text, or an escaped lone surrogate, makes the canonical enabled
+        // answer unreadable in any member at any depth, whether or not binding reads it. Valid
+        // text, raw multibyte UTF-8 and an escaped surrogate pair included, leaves it enabled.
+        [Theory]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"name":"<FF>"}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"Tag":"<FF>"}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"<FF>":1}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"x":{"y":"<FF>"}}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"x":[1,"<FF>"]}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"x":{"\ud800":1}}""",
+            false,
+            "JsonException"
+        )]
+        [InlineData(
+            """{"id":"portfolio-insights-enabled","enabled":true,"name":"Portfolio insights"}""",
+            true,
+            ""
+        )]
+        [InlineData(
+            "{\"id\":\"portfolio-insights-enabled\",\"enabled\":true,"
+                + "\"Tag\":\"\u00E9\\ud83d\\udcc8\"}",
+            true,
+            ""
+        )]
+        public async Task IsEnabled_FlagServiceAnswerBytes_ShouldDisableMalformedText(
+            string answerTemplate,
+            bool expectedEnabled,
+            string expectedWarningReasons
+        )
+        {
+            // Arrange
+            using ByteAnswerHandler flagService = new(AnswerBytes(answerTemplate));
+            RecordingLogSink sink = new();
+            PortfolioInsightsFeature feature = new(
+                new PluginProvider(BuildConnector(flagService)),
                 new RecordingLogger<PortfolioInsightsFeature>(sink)
             );
 
@@ -321,6 +463,22 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             "Portfolio-Insights-Enabled",
             HttpStatusCode.OK,
             """{"id":"Portfolio-Insights-Enabled","enabled":true}""",
+            false,
+            true
+        )]
+        // Such a read keeps the web defaults: a member binds in any letter case, and the last of
+        // a repeated member wins.
+        [InlineData(
+            Constants.DbNotResponding,
+            HttpStatusCode.OK,
+            """{"id":"db_not_responding","Enabled":true}""",
+            false,
+            true
+        )]
+        [InlineData(
+            Constants.DbNotResponding,
+            HttpStatusCode.OK,
+            """{"id":"db_not_responding","enabled":false,"enabled":true}""",
             false,
             true
         )]
@@ -1148,11 +1306,9 @@ namespace EasyTrade.BrokerService.Test.UnitTests
             );
         }
 
-        // The production connector over the recording factory, addressed by in-memory
-        // configuration rather than an environment variable.
-        private static FeatureFlagServiceConnector BuildConnector(
-            RecordingHttpClientFactory factory
-        )
+        // The production connector over a test factory, addressed by in-memory configuration
+        // rather than an environment variable.
+        private static FeatureFlagServiceConnector BuildConnector(IHttpClientFactory factory)
         {
             IConfiguration configuration = new ConfigurationBuilder()
                 .AddInMemoryCollection(
@@ -1185,6 +1341,19 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 ",",
                 UnreadableWarnings(sink).Select(entry => entry.GetField("reason"))
             );
+        }
+
+        // Encodes an answer template as UTF-8, with each marker replaced by a raw 0xFF byte.
+        private static byte[] AnswerBytes(string template)
+        {
+            string[] parts = template.Split(InvalidByteMarker);
+            List<byte> bytes = [.. Encoding.UTF8.GetBytes(parts[0])];
+            foreach (string part in parts.Skip(1))
+            {
+                bytes.Add(0xFF);
+                bytes.AddRange(Encoding.UTF8.GetBytes(part));
+            }
+            return [.. bytes];
         }
 
         // Runs the production gate over a flag read that only the token the gate passes can end,
@@ -1521,6 +1690,36 @@ namespace EasyTrade.BrokerService.Test.UnitTests
                 {
                     _callFinished.TrySetResult();
                 }
+            }
+        }
+
+        /// <summary>
+        /// Answers every request with 200 and fixed bytes as <c>application/json</c>, which lets
+        /// a test send the real connector a body that is not valid UTF-8, as no string body can.
+        /// It is also the factory of the clients that send through it.
+        /// </summary>
+        private sealed class ByteAnswerHandler(byte[] body) : HttpMessageHandler, IHttpClientFactory
+        {
+            public HttpClient CreateClient(string name)
+            {
+                // The connector disposes its client after every call; the handler outlives it.
+                return new HttpClient(this, disposeHandler: false);
+            }
+
+            protected override Task<HttpResponseMessage> SendAsync(
+                HttpRequestMessage request,
+                CancellationToken cancellationToken
+            )
+            {
+                ByteArrayContent content = new(body);
+                content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+                return Task.FromResult(
+                    new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        RequestMessage = request,
+                        Content = content,
+                    }
+                );
             }
         }
 
