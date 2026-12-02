@@ -227,7 +227,7 @@ export function PortfolioInsights() {
     // While the figures load with no estimate yet, the page shows neither
     // the placeholder nor the alerts panel below it, so each first paints
     // where it stays: nothing follows the page, so the panel's arrival moves
-    // nothing.
+    // nothing. The loading message shows in this state too.
     const estimating = awaitingFigures && reservedRows === undefined
 
     // The rows of the summary on screen, remembered for the account it shows
@@ -252,17 +252,25 @@ export function PortfolioInsights() {
             return null
         }
         // One block keeps the page stack's spacing in every state. The status
-        // region in it stays mounted, empty unless the placeholder shows, and
-        // takes no space: then it lies over the placeholder, which holds the
-        // loaded summary's place with one-line allocation rows, as tall as
-        // the loaded rows, whose cells never wrap. While the estimate is
-        // unknown the block holds the empty region alone.
+        // region in it stays mounted, holds the loading message while the
+        // figures load and is empty otherwise, and takes no space: it lies
+        // over the block, with the message at the block's end, over the
+        // placeholder, which holds the loaded summary's place with one-line
+        // allocation rows, as tall as the loaded rows, whose cells never
+        // wrap. While the estimate is unknown the block holds the region
+        // alone, and the message starts at its top and extends below it.
+        // The message is a new node in each of those two places, keyed by
+        // the state, so it is inserted where it shows rather than moved
+        // there, which the browser would count as a layout shift.
         return (
             <div className="insights-summary-block">
                 <div id="insights-status" role="status">
-                    {insights.isPending && !estimating && (
+                    {insights.isPending && (
                         <AfterMount>
-                            <p id="insights-loading">
+                            <p
+                                id="insights-loading"
+                                key={estimating ? "estimating" : "reserved"}
+                            >
                                 Loading portfolio insights…
                             </p>
                         </AfterMount>

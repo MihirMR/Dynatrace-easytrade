@@ -1016,19 +1016,24 @@ dialog::backdrop {
     position: relative;
 }
 
-/* The loading message takes no space: it lies over the end of the block, the placeholder's last empty table row or its empty state, so the block is as tall while loading as the summary the placeholder reserves */
+/* The status region takes no space: it covers the whole block, so its start never moves whatever the block holds, and the block is as tall while loading as the summary the placeholder reserves */
 /* It paints above the placeholder, whose size container is a stacking context later in the page */
-/* It is never a scroll anchor: it moves to the block's end when the figures arrive, and the browser would scroll by that distance to follow it */
+/* It takes no pointer events, so the summary it covers once loaded keeps its clicks, hover, selection and scrolling */
+/* It is never a scroll anchor: the loading message in it changes place as the block's content changes, and the browser would scroll by that distance to follow it */
 #insights-status {
     position: absolute;
-    inset-inline: 0;
-    inset-block-end: 0;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
     z-index: 1;
     overflow-anchor: none;
+    pointer-events: none;
 }
 
 /* Set as a .data-table body cell, so the message fills the row it lies over and fits inside the empty state's block */
+/* Its auto start margin puts it at the block's end, over the placeholder's last empty table row or its empty state; in the empty block of an unknown estimate the margin is 0, so it starts at the block's top and extends below it, where nothing follows */
 #insights-loading {
+    margin-block-start: auto;
     padding: var(--space-3);
     font-size: var(--text-sm);
 }

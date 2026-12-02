@@ -45,7 +45,8 @@ import { FormatterWrapper, ToastWrapper } from "../providers"
 // placeholder reserves, up to 100, from the row counts the page showed
 // earlier in the session, which a logout forgets and no storage keeps, the
 // cached instruments or, with neither, the instruments once they settle,
-// before which it shows neither the placeholder nor the alerts panel; error,
+// before which it shows the loading message but neither the placeholder nor
+// the alerts panel, and then a new message node in place of the first; error,
 // which keeps a reserved footprint hidden under its message; disclaimer; and
 // the view event, sent once per mount for the first result that is current
 // for the request that produced it: after an in-place account change, only
@@ -453,6 +454,14 @@ function reservedFootprint(): ReservedFootprint | null {
 }
 
 /**
+ * Waits until the loading placeholder shows, as it does once the page has a
+ * row estimate; the loading message already shows before that.
+ */
+async function waitForPlaceholder(): Promise<void> {
+    await waitFor(() => expect(reservedFootprint()).not.toBeNull())
+}
+
+/**
  * The stub's figures with `rows` allocations of their own, so the page shows
  * that many allocation rows; with none, the account holds nothing.
  */
@@ -619,15 +628,15 @@ describe("PortfolioInsights page", () => {
         expect(unexpected).toEqual([])
     })
 
-    it("portfolioInsightsPage_loading_showsLoadingMessage", async () => {
+    it("portfolioInsightsPage_loading_showsLoadingMessage", () => {
         stub = stubFetch({
             [INSIGHTS_KEY]: heldHandler({ status: 200, body: insights }),
         })
         renderPage(client)
 
-        const loading = await screen.findByText(
-            "Loading portfolio insights\u2026"
-        )
+        // Shown as the first render completes, while the instruments still
+        // load and nothing gives a row estimate yet.
+        const loading = screen.getByText("Loading portfolio insights\u2026")
         expect(loading).toHaveAttribute("id", "insights-loading")
         // Announced through the summary's persistent status region.
         const statusRegion = document.getElementById("insights-status")
@@ -637,64 +646,86 @@ describe("PortfolioInsights page", () => {
 
     // A status region inserted already holding its text may stay silent, so
     // the loading message enters the region one commit after the region
-    // itself, even when the page's first render already reserves rows from
-    // the cached instruments and so shows the message at once.
-    it("portfolioInsightsPage_reservedOnFirstRender_addsLoadingMessageToPresentStatusRegion", async () => {
-        client.setQueryData(
-            instrumentKeys.byUser(ACCOUNT_ID),
-            instrumentListing(4, 2)
-        )
-        stub = stubFetch({
-            [INSIGHTS_KEY]: heldHandler({ status: 200, body: insights }),
-        })
-        const records: MutationRecord[] = []
-        const observer = new MutationObserver((delivered) => {
-            records.push(...delivered)
-        })
-        observer.observe(document.body, { childList: true, subtree: true })
-        try {
-            renderPage(client)
-            await screen.findByText("Loading portfolio insights\u2026")
-            records.push(...observer.takeRecords())
-        } finally {
-            observer.disconnect()
-        }
+    // itself in either first-render state: with rows already reserved from
+    // the cached instruments, or while the estimate is unknown. The
+    // instruments request is held, so only the cache gives an estimate.
+    it.each<{
+        state: string
+        cached?: Instrument[]
+        reserved: ReservedFootprint | null
+    }>([
+        {
+            state: "rows reserved from cached instruments",
+            cached: instrumentListing(4, 2),
+            reserved: { allocationRows: 2, emptyStates: 0 },
+        },
+        { state: "estimate unknown", reserved: null },
+    ])(
+        "portfolioInsightsPage_firstRender_addsLoadingMessageToPresentStatusRegion ($state)",
+        async ({ cached, reserved }) => {
+            if (cached !== undefined) {
+                client.setQueryData(instrumentKeys.byUser(ACCOUNT_ID), cached)
+            }
+            stub = stubFetch({
+                [INSIGHTS_KEY]: heldHandler({ status: 200, body: insights }),
+                [INSTRUMENTS_KEY]: heldHandler({
+                    status: 200,
+                    body: { results: instruments },
+                }),
+            })
+            const records: MutationRecord[] = []
+            const observer = new MutationObserver((delivered) => {
+                records.push(...delivered)
+            })
+            observer.observe(document.body, { childList: true, subtree: true })
+            try {
+                renderPage(client)
+                await screen.findByText("Loading portfolio insights\u2026")
+                records.push(...observer.takeRecords())
+            } finally {
+                observer.disconnect()
+            }
 
-        const statusRegion = document.getElementById("insights-status")
-        const loading = document.getElementById("insights-loading")
-        // The insertion that put the region in the page, and the one that
-        // added the message as a node of its own.
-        const regionInserted = records.findIndex((record) =>
-            Array.from(record.addedNodes).some((node) =>
-                node.contains(statusRegion)
+            const statusRegion = document.getElementById("insights-status")
+            const loading = document.getElementById("insights-loading")
+            // The insertion that put the region in the page, and the one that
+            // added the message as a node of its own.
+            const regionInserted = records.findIndex((record) =>
+                Array.from(record.addedNodes).some((node) =>
+                    node.contains(statusRegion)
+                )
             )
-        )
-        const loadingAdded = records.find((record) =>
-            Array.from(record.addedNodes).some((node) => node === loading)
-        )
-        expect({
-            loadingAddedTo:
-                loadingAdded?.target instanceof Element
-                    ? loadingAdded.target.id
-                    : null,
-            regionPresentBefore:
-                loadingAdded !== undefined &&
-                regionInserted !== -1 &&
-                regionInserted < records.indexOf(loadingAdded),
-        }).toEqual({
-            loadingAddedTo: "insights-status",
-            regionPresentBefore: true,
-        })
-    })
+            const loadingAdded = records.find((record) =>
+                Array.from(record.addedNodes).some((node) => node === loading)
+            )
+            expect({
+                reserved: reservedFootprint(),
+                loadingAddedTo:
+                    loadingAdded?.target instanceof Element
+                        ? loadingAdded.target.id
+                        : null,
+                regionPresentBefore:
+                    loadingAdded !== undefined &&
+                    regionInserted !== -1 &&
+                    regionInserted < records.indexOf(loadingAdded),
+            }).toEqual({
+                reserved,
+                loadingAddedTo: "insights-status",
+                regionPresentBefore: true,
+            })
+        }
+    )
 
     it("portfolioInsightsPage_loading_reservesSummaryWithHiddenPlaceholder", async () => {
         stub = stubFetch({
             [INSIGHTS_KEY]: heldHandler({ status: 200, body: insights }),
         })
         renderPage(client)
-        const loading = await screen.findByText(
-            "Loading portfolio insights\u2026"
+        // The placeholder shows once the instruments give a row estimate.
+        await waitFor(() =>
+            expect(document.querySelector(".insights-content")).not.toBeNull()
         )
+        const loading = screen.getByText("Loading portfolio insights\u2026")
 
         const placeholder = document.querySelector(".insights-content")
         const statusRegion = document.getElementById("insights-status")
@@ -743,7 +774,7 @@ describe("PortfolioInsights page", () => {
         })
         stub = stubFetch({ [INSIGHTS_KEY]: handler })
         renderPage(client)
-        await screen.findByText("Loading portfolio insights\u2026")
+        await waitForPlaceholder()
 
         release()
 
@@ -818,7 +849,7 @@ describe("PortfolioInsights page", () => {
             await showEarlier(earlier)
 
             renderPage(client)
-            await screen.findByText("Loading portfolio insights\u2026")
+            await waitForPlaceholder()
 
             expect(reservedFootprint()).toEqual(reserved)
         }
@@ -900,7 +931,7 @@ describe("PortfolioInsights page", () => {
                 )
             }
             renderPage(client)
-            await screen.findByText("Loading portfolio insights\u2026")
+            await waitForPlaceholder()
             const reservedAtStart = reservedFootprint()
 
             await waitFor(() =>
@@ -952,9 +983,11 @@ describe("PortfolioInsights page", () => {
 
     // With no count shown earlier in the session and none of the account's
     // instruments cached, as on a document load of /insights in a new tab,
-    // the page shows only the empty status region until its instruments query
-    // settles. Then the placeholder, the loading message and the alerts panel
-    // appear together, so the panel first paints where it stays, and a later
+    // the page shows only the status region with the loading message until
+    // its instruments query settles. Then the placeholder and the alerts
+    // panel appear together, so the panel first paints where it stays, and
+    // a new loading message node at the placeholder's end replaces the
+    // first, so the message is inserted there rather than moved. A later
     // listing never resizes the reservation.
     it.each<{
         instruments: string
@@ -1006,10 +1039,14 @@ describe("PortfolioInsights page", () => {
                 ).toBe("success")
             )
             const whileEstimating = summaryAndPanel()
+            const loadingWhileEstimating =
+                document.getElementById("insights-loading")
 
             firstListing.release()
-            await screen.findByText("Loading portfolio insights\u2026")
+            await waitForPlaceholder()
             const onceSettled = summaryAndPanel()
+            const loadingOnceSettled =
+                document.getElementById("insights-loading")
             await act(async () => {
                 await client.refetchQueries({
                     queryKey: instrumentKeys.byUser(ACCOUNT_ID),
@@ -1019,6 +1056,11 @@ describe("PortfolioInsights page", () => {
             expect({
                 whileEstimating,
                 onceSettled,
+                loadingNodeReplaced:
+                    loadingWhileEstimating !== null &&
+                    loadingOnceSettled !== null &&
+                    loadingOnceSettled !== loadingWhileEstimating &&
+                    !loadingWhileEstimating.isConnected,
                 afterRelisting: summaryAndPanel(),
                 relisted: client.getQueryData(
                     instrumentKeys.byUser(ACCOUNT_ID)
@@ -1026,11 +1068,15 @@ describe("PortfolioInsights page", () => {
             }).toEqual({
                 whileEstimating: {
                     blockChildren: ["insights-status"],
-                    status: { role: "status", text: "" },
+                    status: {
+                        role: "status",
+                        text: "Loading portfolio insights\u2026",
+                    },
                     reserved: null,
                     panelShown: false,
                 },
                 onceSettled: reservingState(reserved),
+                loadingNodeReplaced: true,
                 afterRelisting: reservingState(reserved),
                 relisted: relisting,
             })
@@ -1234,7 +1280,7 @@ describe("PortfolioInsights page", () => {
 
         invalidateOnLogout(client)
         renderPage(client)
-        await screen.findByText("Loading portfolio insights\u2026")
+        await waitForPlaceholder()
 
         expect(reservedFootprint()).toEqual(LISTING_FOOTPRINT)
     })
