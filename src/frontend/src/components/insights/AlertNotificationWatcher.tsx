@@ -88,9 +88,13 @@ function dismissToasts(messages: ReadonlySet<string>): void {
  *
  * A delivered Toast lasts only as long as the scope of the poll it came
  * from: that poll's account, session and activation, while the flag is on.
- * The Toast effect requests its Toasts one microtask after it runs, only if
- * that scope is still live, and through `flushSync`, so the provider
- * commits each one before the scope can end. When the scope ends, because
+ * The Toast effect collects the armings not yet shown and requests their
+ * Toasts one microtask after it runs, only if that scope is still live and
+ * the poll's request and the flag state still hold, and through `flushSync`,
+ * so the provider commits each one before the scope can end. An arming is
+ * recorded as shown only there, as its Toast is requested: one whose scope
+ * ends first is not recorded, so it toasts once after a re-login as the same
+ * account or a resume of the feature. When the scope ends, because
  * the watcher unmounts (as at logout), the account, session or activation
  * changes, or the flag turns off, the watcher dismisses the Toasts it
  * delivered in that scope that are still visible, so none of an earlier
@@ -167,29 +171,51 @@ export function AlertNotificationWatcher(): null {
             instrumentKeys.byUser(userId)
         )
         const deliveredIn = toastScope(produced)
-        const messages: string[] = []
+        // Only collected here; each arming is recorded as shown below, as its
+        // Toast is requested, so one whose scope ends first stays unrecorded.
+        const candidates: { key: string; message: string }[] = []
         for (const notification of data) {
             if (notification.triggeredAt === null) continue
             const key = notificationKey(notification)
             if (hasBeenShown(key)) continue
-            // Recorded before the Toast is requested, so a repeated effect
-            // run (StrictMode, a re-render with the same poll) never shows it
-            // twice.
-            markShown(key)
-            messages.push(toastMessage(notification, instruments))
-        }
-        if (messages.length === 0) return
-        // Requested one microtask later, because React commits nothing
-        // synchronously from inside an effect, and only while their scope
-        // is still live. Under `flushSync` the provider commits them at
-        // once, so each is on screen before its scope can end. A StrictMode
-        // remount makes the scope live again before this runs, and its
-        // repeated effect run finds every arming already marked.
-        queueMicrotask(() => {
-            if (liveScope.current !== deliveredIn) return
-            flushSync(() => {
-                for (const message of messages) showToast(message, "info")
+            candidates.push({
+                key,
+                message: toastMessage(notification, instruments),
             })
+        }
+        if (candidates.length === 0) return
+        // Requested one microtask later, because React commits nothing
+        // synchronously from inside an effect, and only while their scope is
+        // still live and the poll's request and the flag state still hold:
+        // a logout, account switch or shutdown can land in between, before
+        // the watcher re-renders. Under `flushSync` the provider commits them
+        // at once, so each is on screen before its scope can end.
+        queueMicrotask(() => {
+            if (
+                liveScope.current !== deliveredIn ||
+                !isCurrentFeatureContext(produced) ||
+                queryClient.getQueryData<boolean>(
+                    featureFlagKeys.portfolioInsights
+                ) !== true
+            ) {
+                return
+            }
+            // Each arming is checked again, because another run may have
+            // requested it since this one collected it: a StrictMode repeat
+            // run, a re-render with the same poll, or the same arming spelled
+            // in other letters within one poll. It is then recorded as shown
+            // and its Toast requested together, inside `flushSync`, so the
+            // first request wins and no arming is recorded without its Toast.
+            const messages: string[] = []
+            flushSync(() => {
+                for (const { key, message } of candidates) {
+                    if (hasBeenShown(key)) continue
+                    markShown(key)
+                    showToast(message, "info")
+                    messages.push(message)
+                }
+            })
+            if (messages.length === 0) return
             // Remembered under their scope, so the end of that scope
             // dismisses them.
             const shown =

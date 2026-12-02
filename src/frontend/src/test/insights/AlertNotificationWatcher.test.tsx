@@ -605,19 +605,30 @@ const logOutAtOnce: ScopeEnd = (show, target) => {
 }
 
 /**
+ * Continues on the tab `deliverAsScopeEnds` mounts, once the end of its scope
+ * has rendered and before it unmounts; `show` is the one `ScopeEnd` gets.
+ * Runs outside `act` too, so it waits with `waitFor` and `setImmediate`.
+ */
+type AfterScopeEnd = (
+    show: (userId: string | null) => void,
+    target: QueryClient
+) => Promise<void>
+
+/**
  * Mounts `appTree` for `ACCOUNT_ID` in a root of its own, outside `act`, so
  * React schedules the Toast provider's updates as it does in a browser. The
  * account's triggered arming is cached first, so the effects of the mount
  * commit deliver it, and `end` runs in a microtask of that commit, before or
  * after the microtasks the watcher's effects queue. Resolves with the Toasts
  * on screen as `end` starts, and once every update left pending has
- * rendered, then unmounts.
+ * rendered, then runs `afterEnd`, when given, and unmounts.
  */
 async function deliverAsScopeEnds(
     target: QueryClient,
     stub: FetchStub,
     endAt: "beforeWatcherMicrotasks" | "afterWatcherMicrotasks",
-    end: ScopeEnd
+    end: ScopeEnd,
+    afterEnd?: AfterScopeEnd
 ): Promise<{ atEnd: string[]; visible: string[] }> {
     // React schedules its renders through the real `setImmediate` it captured
     // when it loaded; on real timers, the one awaited below runs after them.
@@ -651,7 +662,9 @@ async function deliverAsScopeEnds(
         root.render(tab(ACCOUNT_ID))
         await waitFor(() => expect(ended).toHaveBeenCalledTimes(1))
         await new Promise<void>((resolve) => setImmediate(resolve))
-        return { atEnd, visible: visibleToasts() }
+        const visible = visibleToasts()
+        if (afterEnd !== undefined) await afterEnd(show, target)
+        return { atEnd, visible }
     } finally {
         root.unmount()
         container.remove()
@@ -1673,12 +1686,79 @@ describe("AlertNotificationWatcher", () => {
                 run
             )
 
-            // The delivery marked the arming, and no Toast was ever added,
-            // not even one dismissed at once.
+            // No Toast was ever added, not even one dismissed at once, and
+            // the arming is not recorded as shown.
             expect({
                 recorded: hasBeenShown(notificationKey(triggeredAlert)),
                 shown: shownToasts(),
-            }).toEqual({ recorded: true, shown: [] })
+            }).toEqual({ recorded: false, shown: [] })
+        }
+    )
+
+    // The scope ends at the same point, after the effects that deliver and
+    // before their microtask. The arming is neither toasted nor recorded, so
+    // once the account signs in again or the feature resumes, the next poll
+    // toasts it exactly once.
+    it.each<{ end: string; run: ScopeEnd; back: AfterScopeEnd }>([
+        {
+            end: "logout, then a re-login as the same account",
+            run: logOutAtOnce,
+            back: (show) => {
+                // The auth provider stores the account, then renders it.
+                sessionStorage.setItem(SESSION_KEY, ACCOUNT_ID)
+                show(ACCOUNT_ID)
+                return Promise.resolve()
+            },
+        },
+        {
+            // The shutdown lands before the watcher re-renders, so its
+            // scope is still the live one when the Toast would be requested.
+            end: "feature shutdown, then a resume",
+            run: (_show, target) => onPortfolioInsightsDisabled(target),
+            // A flag read that starts after the shutdown publishes `true`.
+            back: async (_show, target) => {
+                await target.query(portfolioInsightsFlagQuery(target))
+            },
+        },
+    ])(
+        "watcher_scopeEndsBeforeToastRequestThenReturns_toastsArmingOnce ($end)",
+        async ({ run, back }) => {
+            const key = notificationKey(triggeredAlert)
+            let afterEnd: { shown: string[]; recorded: boolean } | null = null
+            await deliverAsScopeEnds(
+                client,
+                stub,
+                "beforeWatcherMicrotasks",
+                run,
+                async (show, target) => {
+                    afterEnd = {
+                        shown: [...shownToasts()],
+                        recorded: hasBeenShown(key),
+                    }
+                    const pollsAtEnd = stub.notificationRequests
+                    await back(show, target)
+                    // Every poll answers the arming, so the one the return
+                    // starts toasts it; the Toast is requested as the arming
+                    // is recorded.
+                    await waitFor(() =>
+                        expect(stub.notificationRequests).toBeGreaterThan(
+                            pollsAtEnd
+                        )
+                    )
+                    await waitFor(() => expect(hasBeenShown(key)).toBe(true))
+                    await waitFor(() =>
+                        expect(
+                            stub.served.every((response) => response.bodyUsed)
+                        ).toBe(true)
+                    )
+                    await new Promise<void>((resolve) => setImmediate(resolve))
+                }
+            )
+
+            expect({ afterEnd, afterReturn: shownToasts() }).toEqual({
+                afterEnd: { shown: [], recorded: false },
+                afterReturn: [ALERT_TOAST],
+            })
         }
     )
 
