@@ -50,12 +50,16 @@ import { FormatterWrapper, ToastWrapper } from "../providers"
 // which keeps a reserved footprint hidden under its message; disclaimer; and
 // the view event, sent once per mount for the first result that is current
 // for the request that produced it: after an in-place account change, only
-// for the new account, and after a shutdown and resume while the page stays
-// mounted, for the result loaded afresh. The 403 case checks that the shared
-// shutdown, which the insights query runs, sets the flag false and that the
-// page then leaves for /home; the page runs no shutdown itself, and renders
-// nothing of the feature while that navigation is pending. The figures, the
-// alerts panel and the flag query have their own suites.
+// for the new account, after a shutdown and resume while the page stays
+// mounted, for the result loaded afresh, and on a return after a trade or a
+// balance change outdated the cached figures, for the refetched result only,
+// with the loading state shown in place of the outdated figures meanwhile;
+// fresh cached figures, and figures that have only aged while their
+// background refresh runs, still send it at once. The 403 case checks that the
+// shared shutdown, which the insights query runs, sets the flag false and
+// that the page then leaves for /home; the page runs no shutdown itself, and
+// renders nothing of the feature while that navigation is pending. The
+// figures, the alerts panel and the flag query have their own suites.
 
 /** The account the page opens with, also stored as the tab's session user. */
 const ACCOUNT_ID = "ac000000-0000-4000-8000-000000000001"
@@ -195,6 +199,40 @@ const otherAccountInsights: InsightsResponse = {
         },
     ],
     largestPosition: otherTravelAllocation,
+    riskLevel: "MEDIUM",
+}
+
+const HOTELS_ID = "c0000000-0000-4000-8000-000000000003"
+
+/**
+ * The stub's holdings after a Quick Buy of a third instrument, EasyHotels:
+ * EasyTravel then holds exactly 50%, so the risk is MEDIUM.
+ */
+const threeHoldingTravelAllocation = { ...travelAllocation, percent: 50 }
+
+const threeHoldingInsights: InsightsResponse = {
+    totalValue: 600,
+    totalInvested: 550,
+    unrealizedPnl: 50,
+    unrealizedPnlPercent: 9.090909090909092,
+    allocations: [
+        threeHoldingTravelAllocation,
+        {
+            instrumentId: HOTELS_ID,
+            name: "EasyHotels",
+            quantity: 10,
+            value: 200,
+            percent: 33.333333333333336,
+        },
+        {
+            instrumentId: HEALTH_ID,
+            name: "EasyHealth",
+            quantity: 5,
+            value: 100,
+            percent: 16.666666666666668,
+        },
+    ],
+    largestPosition: threeHoldingTravelAllocation,
     riskLevel: "MEDIUM",
 }
 
@@ -588,6 +626,15 @@ function summaryAndPanel() {
         reserved: reservedFootprint(),
         panelShown: document.getElementById("alerts-panel") !== null,
     }
+}
+
+/** The text of each cell of each row of the loaded allocation table. */
+function allocationRowTexts(): (string | null)[][] {
+    return Array.from(
+        document.querySelectorAll("#insights-allocations tbody tr"),
+        (row) =>
+            Array.from(row.querySelectorAll("td"), (cell) => cell.textContent)
+    )
 }
 
 /** What `summaryAndPanel` reads while the placeholder of `reserved` shows. */
@@ -1785,6 +1832,304 @@ describe("PortfolioInsights page", () => {
             })
         }
     )
+
+    // A trade or a balance change while the page is not mounted invalidates
+    // the cached figures without refetching them, so a return to the page
+    // finds the pre-trade figures cached and refetches them, as the entry
+    // loader's prefetch also does. Until that refetch settles the page shows
+    // its loading state in place of the outdated figures, with the rows it
+    // last showed reserved, and the return's view event reports the
+    // refetched result, here with a third holding.
+    it.each<{
+        name: string
+        invalidate: (queryClient: QueryClient) => Promise<void>
+    }>([
+        // QuickBuyForm and QuickSellForm.
+        {
+            name: "invalidateQuickTransaction",
+            invalidate: invalidateQuickTransaction,
+        },
+        // DepositForm and WithdrawForm.
+        { name: "invalidateBalance", invalidate: invalidateBalance },
+    ])(
+        "portfolioInsightsPage_returnAfterInvalidation_sendsViewEventForRefetchedResult (invalidated by $name)",
+        async ({ invalidate }) => {
+            const { formatCurrency, formatPercent } = pageFormatter()
+            const viewSpy = vi
+                .spyOn(BizEvents, "portfolioInsightsView")
+                .mockImplementation(() => undefined)
+            const refetch = releasableHandler({
+                status: 200,
+                body: threeHoldingInsights,
+            })
+            const fetchStub = stubFetch({
+                [INSIGHTS_KEY]: handlerSequence(
+                    [() => ({ status: 200, body: insights })],
+                    refetch.handler
+                ),
+            })
+            stub = fetchStub
+            renderPage(client)
+            await screen.findByText(formatCurrency(insights.totalValue))
+            await waitFor(() => expect(viewSpy).toHaveBeenCalledTimes(1))
+            cleanup()
+
+            await act(async () => {
+                await invalidate(client)
+            })
+            const requestsWhileAway = insightsRequestCount(fetchStub)
+            renderPage(client)
+            // The message enters the status region one commit after the page
+            // mounts, so the view effect of its first render has run.
+            await screen.findByText("Loading portfolio insights\u2026")
+            await waitFor(() => expect(insightsRequestCount(fetchStub)).toBe(2))
+            const whileRefetching = {
+                ...summaryAndPanel(),
+                loadingShown:
+                    document.getElementById("insights-loading") !== null,
+                summaryIdsShown: SUMMARY_IDS.filter(
+                    (id) => document.getElementById(id) !== null
+                ),
+                viewEvents: [...viewSpy.mock.calls],
+            }
+
+            refetch.release()
+            // The refetched figures are on screen, so the view effect of the
+            // render that showed them has run.
+            await screen.findByText(
+                formatCurrency(threeHoldingInsights.totalValue)
+            )
+
+            const twoHoldingsView = {
+                accountId: ACCOUNT_ID,
+                holdingCount: 2,
+                riskLevel: "HIGH",
+            }
+            expect({
+                requestsWhileAway,
+                whileRefetching,
+                allocationRows: allocationRowTexts(),
+                viewEvents: viewSpy.mock.calls,
+            }).toEqual({
+                requestsWhileAway: 1,
+                whileRefetching: {
+                    // The two rows the page showed before the invalidation.
+                    ...reservingState({ allocationRows: 2, emptyStates: 0 }),
+                    loadingShown: true,
+                    summaryIdsShown: [],
+                    viewEvents: [[twoHoldingsView]],
+                },
+                allocationRows: threeHoldingInsights.allocations.map(
+                    (allocation) => [
+                        allocation.name,
+                        String(allocation.quantity),
+                        formatCurrency(allocation.value),
+                        formatPercent(allocation.percent / 100),
+                    ]
+                ),
+                viewEvents: [
+                    [twoHoldingsView],
+                    [
+                        {
+                            accountId: ACCOUNT_ID,
+                            holdingCount: 3,
+                            riskLevel: "MEDIUM",
+                        },
+                    ],
+                ],
+            })
+        }
+    )
+
+    // A refetch of outdated figures that fails shows the error state, never
+    // the outdated figures, and sends no view event; the next refetch that
+    // succeeds sends it for its own result.
+    it("portfolioInsightsPage_invalidatedRefetchFails_sendsViewEventOnlyForLaterSuccess", async () => {
+        // The page logs the failure; the log itself is not under test.
+        vi.spyOn(console, "error").mockImplementation(() => undefined)
+        vi.useFakeTimers({ shouldAdvanceTime: true })
+        const viewSpy = vi
+            .spyOn(BizEvents, "portfolioInsightsView")
+            .mockImplementation(() => undefined)
+        stub = stubFetch({
+            [INSIGHTS_KEY]: handlerSequence(
+                [
+                    () => ({ status: 200, body: insights }),
+                    // The page's refetch and its three retries.
+                    ...Array.from({ length: 4 }, (): Handler => () => ({
+                        status: 503,
+                    })),
+                ],
+                () => ({ status: 200, body: threeHoldingInsights })
+            ),
+        })
+        // Loaded by a current request of this session, as the entry loader's
+        // prefetch loads it, then outdated by a trade while no page observes
+        // the entry.
+        await client.query(portfolioInsightsQuery(ACCOUNT_ID))
+        await invalidateQuickTransaction(client)
+
+        renderPage(client)
+        // The message enters the status region one commit after the page
+        // mounts, so the view effect of its first render has run.
+        await screen.findByText("Loading portfolio insights\u2026")
+        const whileRefetching = {
+            figuresShown:
+                document.getElementById("insights-total-value") !== null,
+            viewEvents: [...viewSpy.mock.calls],
+        }
+        for (
+            let elapsed = 0;
+            elapsed <= DEFAULT_RETRY_BACKOFF_MS;
+            elapsed += 1_000
+        ) {
+            await advance(1_000)
+        }
+        await screen.findByText(
+            "Could not load portfolio insights. Please try again later."
+        )
+        const failed = {
+            figuresShown:
+                document.getElementById("insights-total-value") !== null,
+            viewEvents: [...viewSpy.mock.calls],
+        }
+
+        await act(async () => {
+            await client.refetchQueries({
+                queryKey: portfolioKeys.insights(ACCOUNT_ID),
+            })
+        })
+        // The refetched figures are on screen, so the view effect of the
+        // render that showed them has run.
+        await screen.findByText("$600.00")
+
+        expect({
+            whileRefetching,
+            failed,
+            viewEvents: viewSpy.mock.calls,
+        }).toEqual({
+            whileRefetching: { figuresShown: false, viewEvents: [] },
+            failed: { figuresShown: false, viewEvents: [] },
+            viewEvents: [
+                [
+                    {
+                        accountId: ACCOUNT_ID,
+                        holdingCount: 3,
+                        riskLevel: "MEDIUM",
+                    },
+                ],
+            ],
+        })
+    })
+
+    // Figures still fresh on a return, as within the app client's 60 s
+    // `staleTime` of a visit with no trade since, are not refetched, and the
+    // return's view event reports them as the page mounts.
+    it("portfolioInsightsPage_returnWithFreshCachedResult_sendsViewEventOnMount", async () => {
+        client.setQueryDefaults(portfolioKeys.insightsAll, {
+            staleTime: 60_000,
+        })
+        const viewSpy = vi
+            .spyOn(BizEvents, "portfolioInsightsView")
+            .mockImplementation(() => undefined)
+        const fetchStub = stubFetch({})
+        stub = fetchStub
+        renderPage(client)
+        await screen.findByText("$400.00")
+        await waitFor(() => expect(viewSpy).toHaveBeenCalledTimes(1))
+        cleanup()
+        const alertsRequestCount = () =>
+            fetchStub.requests.filter((key) => key === ALERTS_KEY).length
+        const alertsRequestsBefore = alertsRequestCount()
+
+        renderPage(client)
+        // `render` runs the effects of the first commit before it returns.
+        const sentOnMount = [...viewSpy.mock.calls]
+        // The alerts list, which is not fresh, is refetched by the same
+        // mount that would have refetched the figures.
+        await waitFor(() =>
+            expect(alertsRequestCount()).toBeGreaterThan(alertsRequestsBefore)
+        )
+
+        const view = {
+            accountId: ACCOUNT_ID,
+            holdingCount: 2,
+            riskLevel: "HIGH",
+        }
+        expect({
+            sentOnMount,
+            insightsRequests: insightsRequestCount(fetchStub),
+        }).toEqual({ sentOnMount: [[view], [view]], insightsRequests: 1 })
+    })
+
+    // Figures that have only aged by a return, as past the suite client's
+    // default `staleTime` of 0 with no trade or balance change since, show as
+    // loaded while the mount refreshes them in the background, and the
+    // return's view event reports them as the page mounts. Leaving before
+    // that refresh settles sends nothing more, nor does its late response.
+    it("portfolioInsightsPage_returnWithAgedCachedResultLeftDuringRefresh_sendsViewEventOnMount", async () => {
+        const viewSpy = vi
+            .spyOn(BizEvents, "portfolioInsightsView")
+            .mockImplementation(() => undefined)
+        // The same holdings at a later price, as a refresh with no trade
+        // since answers.
+        const refresh = releasableHandler({
+            status: 200,
+            body: refreshedInsights,
+        })
+        let refreshAnswer: ReturnType<Handler> | undefined
+        const fetchStub = stubFetch({
+            [INSIGHTS_KEY]: handlerSequence(
+                [() => ({ status: 200, body: insights })],
+                () => {
+                    refreshAnswer = refresh.handler()
+                    return refreshAnswer
+                }
+            ),
+        })
+        stub = fetchStub
+        renderPage(client)
+        await screen.findByText("$400.00")
+        await waitFor(() => expect(viewSpy).toHaveBeenCalledTimes(1))
+        cleanup()
+
+        renderPage(client)
+        // `render` runs the effects of the first commit before it returns.
+        const sentOnMount = [...viewSpy.mock.calls]
+        await waitFor(() => expect(insightsRequestCount(fetchStub)).toBe(2))
+        const whileRefreshing = {
+            totalValue:
+                document.getElementById("insights-total-value")?.textContent ??
+                null,
+            allocationRows: allocationRowTexts().length,
+            loadingShown: document.getElementById("insights-loading") !== null,
+        }
+
+        cleanup()
+        await act(async () => {
+            refresh.release()
+            await refreshAnswer
+        })
+
+        const view = {
+            accountId: ACCOUNT_ID,
+            holdingCount: 2,
+            riskLevel: "HIGH",
+        }
+        expect({
+            sentOnMount,
+            whileRefreshing,
+            viewEvents: viewSpy.mock.calls,
+        }).toEqual({
+            sentOnMount: [[view], [view]],
+            whileRefreshing: {
+                totalValue: "$400.00",
+                allocationRows: 2,
+                loadingShown: false,
+            },
+            viewEvents: [[view], [view]],
+        })
+    })
 
     // The OneAgent call and its `reportError` fallback both throw, so the
     // event call itself throws: the loaded page must stay and log that throw.

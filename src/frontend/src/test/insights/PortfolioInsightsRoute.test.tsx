@@ -12,6 +12,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import {
     type LoaderFunctionArgs,
     NavigationType,
+    Outlet,
     type RouteObject,
     RouterProvider,
     createBrowserRouter,
@@ -977,7 +978,8 @@ describe("Portfolio Insights route and flag query", () => {
     })
 
     afterEach(() => {
-        // Unmount first, so restoring focus below starts no flag read.
+        // Unmount first, so restoring focus and connectivity below starts no
+        // flag read.
         cleanup()
         router?.dispose()
         // Closing a tab drops its entries, their state and any Back still
@@ -997,6 +999,7 @@ describe("Portfolio Insights route and flag query", () => {
         }
         vi.useRealTimers()
         focusManager.setFocused(undefined)
+        onlineManager.setOnline(true)
         sessionStorage.clear()
         vi.restoreAllMocks()
         client.clear()
@@ -1992,6 +1995,218 @@ describe("Portfolio Insights route and flag query", () => {
             shown: flagShown(),
         }).toEqual({ readsAborted: [true, false], shown: "flag off" })
     })
+
+    // The page's exit to `/home` once the flag reads `false` while the tab is
+    // offline. `/home` loads its data and its module, and offline both fail,
+    // as uncached transactions and an uncached route module do: the root
+    // route's error element would replace the shell, and the flag observer
+    // in it, for good.
+
+    /** What `/home` shows once its route module has loaded. */
+    function HomeScreen() {
+        return <p>{HOME_MARKER}</p>
+    }
+
+    /** Rejects as `fetch` does when the tab has no connection. */
+    function offlineFailure(): Promise<never> {
+        return Promise.reject(new TypeError("Failed to fetch"))
+    }
+
+    /**
+     * Mounts the page on `/insights` in a shell that observes the flag, as
+     * `Navigation` does in the app's shell, under a root route whose error
+     * element replaces that shell, as `ErrorPage` does. `/home` has a loader,
+     * as `transactionsLoader`, and loads its component lazily, as `lazyPage`
+     * does; both reject while query-core's online state is offline.
+     * `homeModuleLoads` records the online state of each module load. The
+     * flag starts on, as the `/insights` loader leaves it for an accepted
+     * entry.
+     */
+    function renderOfflineExitRoute(): {
+        shown: AppRouter
+        homeModuleLoads: boolean[]
+    } {
+        const homeModuleLoads: boolean[] = []
+        client.setQueryData<boolean>(featureFlagKeys.portfolioInsights, true)
+        const built = createMemoryRouter(
+            [
+                {
+                    path: "/",
+                    element: (
+                        <>
+                            <FlagProbe />
+                            <Outlet />
+                        </>
+                    ),
+                    errorElement: <p>{ROOT_ERROR_TEXT}</p>,
+                    children: [
+                        { path: "insights", element: <PortfolioInsights /> },
+                        { path: "other", element: <p>{OTHER_MARKER}</p> },
+                        {
+                            path: "home",
+                            loader: () =>
+                                onlineManager.isOnline()
+                                    ? null
+                                    : offlineFailure(),
+                            lazy: {
+                                Component: () => {
+                                    const online = onlineManager.isOnline()
+                                    homeModuleLoads.push(online)
+                                    return online
+                                        ? Promise.resolve(HomeScreen)
+                                        : offlineFailure()
+                                },
+                            },
+                        },
+                    ],
+                },
+            ],
+            { initialEntries: ["/insights"] }
+        )
+        return { shown: mountRouter(built), homeModuleLoads }
+    }
+
+    /**
+     * Loads the page with the flag on, takes the tab offline and lets the
+     * regular flag poll fail there, which shuts the feature down. The flag
+     * service stays on, so every later read answers `true`.
+     */
+    async function shutDownWhileOffline(): Promise<{
+        shown: AppRouter
+        homeModuleLoads: boolean[]
+    }> {
+        muteExpectedErrors()
+        const route = renderOfflineExitRoute()
+        await waitFor(() => expect(totalValueText()).toBe(TOTAL_A))
+        act(() => {
+            onlineManager.setOnline(false)
+        })
+        flagMode = "networkError"
+        await act(async () => {
+            await client.refetchQueries({
+                queryKey: featureFlagKeys.portfolioInsights,
+                exact: true,
+            })
+        })
+        await waitFor(() =>
+            expect({
+                flag: flagShown(),
+                content: document.getElementById("portfolio-insights"),
+            }).toEqual({ flag: "flag off", content: null })
+        )
+        flagMode = "enabled"
+        return route
+    }
+
+    it("portfolioInsightsPage_shutdownWhileOffline_leavesForHomeOnReconnect", async () => {
+        const { shown, homeModuleLoads } = await shutDownWhileOffline()
+        // Figures loaded from now on are new; the old ones never show again.
+        insightsResponse = { status: 200, body: insightsB }
+        const staleTotalSeen = watchForText(TOTAL_A)
+        const offline = {
+            ...landing(shown),
+            navigation: shown.state.navigation.state,
+            homeModuleLoads: [...homeModuleLoads],
+            flag: flagShown(),
+        }
+
+        act(() => {
+            onlineManager.setOnline(true)
+        })
+        await waitFor(() =>
+            expect({ ...landing(shown), flag: flagShown() }).toEqual({
+                ...HOME,
+                flag: "flag on",
+            })
+        )
+
+        expect({
+            offline,
+            online: {
+                ...landing(shown),
+                homeModuleLoads,
+                staleTotalSeen: staleTotalSeen(),
+            },
+        }).toEqual({
+            // Offline the page shows nothing of the feature and starts no
+            // navigation, and the shell with its flag observer stays.
+            offline: {
+                path: "/insights",
+                screen: "pending",
+                navigation: "idle",
+                homeModuleLoads: [],
+                flag: "flag off",
+            },
+            // The reconnect loads `/home` once, and the shell's reconnect
+            // read has turned the feature back on for a fresh entry.
+            online: { ...HOME, homeModuleLoads: [true], staleTotalSeen: false },
+        })
+    })
+
+    /** A way the page's wait for a connection ends before the tab reconnects. */
+    type OfflineExitCancellation = {
+        cancellation: string
+        cancel: (shown: AppRouter) => Promise<unknown>
+        /** Where the tab is once the wait has ended, and after it reconnects. */
+        expected: Landing
+    }
+
+    const OFFLINE_EXIT_CANCELLATIONS: OfflineExitCancellation[] = [
+        {
+            // The page unmounts.
+            cancellation: "user leaves for another page",
+            cancel: (shown) => shown.navigate("/other"),
+            expected: OTHER,
+        },
+        {
+            // A read that still reaches the flag service, as a focus read can
+            // while the browser reports no connection, resumes the feature.
+            cancellation: "flag reads true again",
+            cancel: () =>
+                client.refetchQueries({
+                    queryKey: featureFlagKeys.portfolioInsights,
+                    exact: true,
+                }),
+            expected: INSIGHTS,
+        },
+    ]
+
+    it.each(OFFLINE_EXIT_CANCELLATIONS)(
+        "portfolioInsightsPage_offlineExitCancelled_startsNoNavigationOnReconnect ($cancellation)",
+        async ({ cancel, expected }) => {
+            const { shown, homeModuleLoads } = await shutDownWhileOffline()
+            await act(async () => {
+                await cancel(shown)
+            })
+            await waitFor(() => expect(landing(shown)).toEqual(expected))
+            const readsBefore = flagRequestCount()
+
+            act(() => {
+                onlineManager.setOnline(true)
+            })
+            // The shell's reconnect read has answered, so the reconnect has
+            // reached every listener.
+            await waitFor(() =>
+                expect({
+                    reconnectRead: flagRequestCount() > readsBefore,
+                    fetchStatus: client.getQueryState(
+                        featureFlagKeys.portfolioInsights
+                    )?.fetchStatus,
+                    flag: flagShown(),
+                }).toEqual({
+                    reconnectRead: true,
+                    fetchStatus: "idle",
+                    flag: "flag on",
+                })
+            )
+
+            expect({
+                ...landing(shown),
+                navigation: shown.state.navigation.state,
+                homeModuleLoads,
+            }).toEqual({ ...expected, navigation: "idle", homeModuleLoads: [] })
+        }
+    )
 })
 
 // Covers `guardFeatureRequest` through the three feature queries built on it:

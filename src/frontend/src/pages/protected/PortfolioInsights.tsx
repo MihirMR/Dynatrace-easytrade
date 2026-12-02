@@ -1,3 +1,4 @@
+import { onlineManager, useQueryClient } from "@tanstack/react-query"
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { useNavigate } from "react-router"
 import { BizEvents } from "../../api/bizEvents"
@@ -18,7 +19,7 @@ import {
     isCurrentFeatureContext,
     isFeatureDisabledError,
 } from "../../utils/portfolioInsightsFeature"
-import { onLogout } from "../../utils/queryKeys"
+import { onLogout, portfolioKeys } from "../../utils/queryKeys"
 
 /**
  * Renders its content one commit after it mounts, so text placed in a live
@@ -136,10 +137,29 @@ export function PortfolioInsights() {
         AllocationRowsReservation | undefined
     >(undefined)
 
+    // Leaves for `/home` once the flag reads `false`. Offline, that
+    // navigation could load neither the `/home` route's lazy module nor its
+    // loader data, and the router would replace the shell with its error
+    // page and keep the failed module load, so nothing would recover. The
+    // page therefore waits until query-core reports the connection back,
+    // rendering nothing of the feature meanwhile, so the shell's flag
+    // observer stays to re-read the flag on reconnect. An unmount or the
+    // flag turning `true` again ends the wait, which navigates at most once.
     useEffect(() => {
-        if (!flag) {
-            void navigate("/home", { replace: true })
+        if (flag) {
+            return
         }
+        if (onlineManager.isOnline()) {
+            void navigate("/home", { replace: true })
+            return
+        }
+        let navigated = false
+        return onlineManager.subscribe((online) => {
+            if (online && !navigated) {
+                navigated = true
+                void navigate("/home", { replace: true })
+            }
+        })
     }, [flag, navigate])
 
     useEffect(() => {
@@ -151,18 +171,48 @@ export function PortfolioInsights() {
         }
     }, [insights.error])
 
-    // Sent once per mount, on the first result whose own request is still
-    // current for the account shown: the account, session and activation it
-    // was requested under all still hold. A refetch never sends it again.
-    // Data cached under an earlier session or activation, or for another
-    // account, is skipped, and a result loaded afresh after an in-place
-    // account change or a shutdown and resume while the page stays mounted
-    // still sends it. `dataUpdatedAt` re-runs the check when a refetch
-    // returns equal data, which keeps its reference but carries the context
-    // of the request that just returned it.
-    const { data, dataUpdatedAt } = insights
+    // Whether the account's figures were invalidated since they loaded, as a
+    // trade or a balance change invalidates them through `portfolioKeys.all`.
+    // An entry no page observes keeps its old figures until the next visit
+    // refetches it, and a failed refetch leaves it invalidated as well. Read
+    // from the cache during render: the invalidation alone may render
+    // nothing, but the refetch that replaces those figures renders the page
+    // as it starts and as it settles.
+    const invalidated =
+        useQueryClient().getQueryState(portfolioKeys.insights(userId))
+            ?.isInvalidated === true
+    // Figures known to be outdated while their refetch runs or waits for the
+    // network: the page shows its loading state in their place, never the
+    // outdated figures.
+    const outdated =
+        flag &&
+        insights.isSuccess &&
+        insights.fetchStatus !== "idle" &&
+        invalidated
+
+    // Sent once per mount, on the first successful result the page shows as
+    // loaded whose own request is still current for the account shown. A
+    // result invalidated since it loaded, as a trade or a balance change
+    // invalidates it, is never reported; the event waits for its refetch and
+    // reports that result. A failed refetch sends nothing, and a later one
+    // that succeeds sends it. A cached result that has only aged is reported
+    // at once, even while its background refresh runs. A refetch after the
+    // event never sends it again. Current: the account, session and
+    // activation it was requested under all still hold. Data cached under an
+    // earlier session or activation, or for another account, is skipped, and
+    // a result loaded afresh after an in-place account change or a shutdown
+    // and resume while the page stays mounted still sends it. `dataUpdatedAt`
+    // re-runs the check when a refetch returns equal data, which keeps its
+    // reference but carries the context of the request that just returned it.
+    const { data, dataUpdatedAt, status } = insights
     useEffect(() => {
-        if (viewSent.current || !flag || data === undefined) {
+        if (
+            viewSent.current ||
+            !flag ||
+            data === undefined ||
+            status !== "success" ||
+            invalidated
+        ) {
             return
         }
         const produced = featureResultContext(data)
@@ -191,9 +241,10 @@ export function PortfolioInsights() {
                 error
             )
         }
-    }, [data, dataUpdatedAt, flag, userId])
+    }, [data, dataUpdatedAt, flag, invalidated, status, userId])
 
-    const awaitingFigures = flag && insights.isPending
+    // The figures are awaited while they load and while outdated ones reload.
+    const awaitingFigures = flag && (insights.isPending || outdated)
 
     // The footprint the summary reserves while its figures load, decided
     // once per loading period of an account, in the first render that has
@@ -204,10 +255,14 @@ export function PortfolioInsights() {
     // placeholder or the error state shows it, so neither a later listing
     // nor a refetch resizes it. It is dropped once the figures show, the
     // flag turns off or the account changes, and the next loading period
-    // decides afresh. Kept in state and adjusted during render, so the
-    // render that first has an estimate already shows its placeholder.
+    // decides afresh. A reload of outdated figures is a loading period too,
+    // whose placeholder takes their place with the rows last shown, so the
+    // alerts panel stays put. Kept in state and adjusted during render, so
+    // the render that first has an estimate already shows its placeholder.
     let reserved =
-        flag && !insights.isSuccess && reservation?.accountId === userId
+        flag &&
+        (!insights.isSuccess || outdated) &&
+        reservation?.accountId === userId
             ? reservation
             : undefined
     if (reserved === undefined && awaitingFigures) {
@@ -231,9 +286,10 @@ export function PortfolioInsights() {
     const estimating = awaitingFigures && reservedRows === undefined
 
     // The rows of the summary on screen, remembered for the account it shows
-    // once it has rendered; the error state shows none.
+    // once it has rendered; the error state shows none, and outdated figures
+    // are not on screen.
     const shownAllocationRows =
-        flag && !insights.isError && data !== undefined
+        flag && !insights.isError && !outdated && data !== undefined
             ? data.allocations.length
             : undefined
     useEffect(() => {
@@ -253,19 +309,19 @@ export function PortfolioInsights() {
         }
         // One block keeps the page stack's spacing in every state. The status
         // region in it stays mounted, holds the loading message while the
-        // figures load and is empty otherwise, and takes no space: it lies
-        // over the block, with the message at the block's end, over the
-        // placeholder, which holds the loaded summary's place with one-line
-        // allocation rows, as tall as the loaded rows, whose cells never
-        // wrap. While the estimate is unknown the block holds the region
-        // alone, and the message starts at its top and extends below it.
-        // The message is a new node in each of those two places, keyed by
-        // the state, so it is inserted where it shows rather than moved
-        // there, which the browser would count as a layout shift.
+        // figures load or outdated ones reload and is empty otherwise, and
+        // takes no space: it lies over the block, with the message at the
+        // block's end, over the placeholder, which holds the loaded summary's
+        // place with one-line allocation rows, as tall as the loaded rows,
+        // whose cells never wrap. While the estimate is unknown the block
+        // holds the region alone, and the message starts at its top and
+        // extends below it. The message is a new node in each of those two
+        // places, keyed by the state, so it is inserted where it shows rather
+        // than moved there, which the browser would count as a layout shift.
         return (
             <div className="insights-summary-block">
                 <div id="insights-status" role="status">
-                    {insights.isPending && (
+                    {awaitingFigures && (
                         <AfterMount>
                             <p
                                 id="insights-loading"
@@ -305,7 +361,9 @@ export function PortfolioInsights() {
                 </div>
             )
         }
-        if (insights.isPending) {
+        // `awaitingFigures`, as the flag is on here, written out so that the
+        // loaded branch below knows the figures are present.
+        if (insights.isPending || outdated) {
             return reservedRows === undefined ? null : (
                 <InsightsSummaryPlaceholder allocationRows={reservedRows} />
             )
