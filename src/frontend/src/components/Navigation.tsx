@@ -6,7 +6,7 @@ import {
     useRef,
     useState,
 } from "react"
-import { NavLink } from "react-router"
+import { NavLink, useLocation } from "react-router"
 import { useQueryClient } from "@tanstack/react-query"
 import {
     HomeIcon,
@@ -115,6 +115,55 @@ function revealKeyboardFocusedLink(event: FocusEvent<HTMLAnchorElement>) {
 }
 
 /**
+ * Scrolls the sidebar sideways just far enough to show the Portfolio Insights
+ * link in full while it marks the current page.
+ *
+ * On narrow screens the sidebar is one horizontally scrolling row that opens
+ * at its start, so entering `/insights` directly would leave the current
+ * link, laid out after the five existing links, outside the row, and nothing
+ * would show which page is open. Only a row that overflows, with the link
+ * not wholly inside it, is scrolled: the column sidebar of wide screens shows
+ * every link, and a link already in view stays where it is. `nearest`
+ * scrolls no further than needed and keeps the link's scroll margin, as the
+ * keyboard reveal does. Scrolling leaves focus where it is.
+ *
+ * Keyboard focus shown on another control in the row takes precedence, and
+ * the row stays where it is: a route change, such as one through the
+ * browser history, can leave that focus in place, and scrolling would carry
+ * it out of view, so a keyboard user would lose track of where input goes.
+ * Pointer focus shows no indicator, so, as in the keyboard reveal, it does
+ * not hold the row, and the current link is shown.
+ */
+function revealCurrentLinkInStrip(link: HTMLAnchorElement): void {
+    const strip = link.closest(".sidebar")
+    if (
+        !(strip instanceof HTMLElement) ||
+        strip.scrollWidth <= strip.clientWidth
+    ) {
+        return
+    }
+    // The row scrolls only sideways, so only the link's horizontal extent
+    // decides whether it is in view.
+    const stripBox = strip.getBoundingClientRect()
+    const linkBox = link.getBoundingClientRect()
+    if (linkBox.left >= stripBox.left && linkBox.right <= stripBox.right) {
+        return
+    }
+    // Only focus on another control in the row can be carried out of view by
+    // the scroll, and only keyboard focus shows where it is.
+    const focused = document.activeElement
+    if (
+        focused !== null &&
+        focused !== link &&
+        strip.contains(focused) &&
+        focused.matches(":focus-visible")
+    ) {
+        return
+    }
+    link.scrollIntoView({ block: "nearest", inline: "nearest" })
+}
+
+/**
  * The sixth sidebar entry, rendered only while the Portfolio Insights flag is
  * on.
  *
@@ -123,6 +172,11 @@ function revealKeyboardFocusedLink(event: FocusEvent<HTMLAnchorElement>) {
  * Focus held anywhere else is left untouched, and so is focus on the link
  * when the whole sidebar unmounts, because no sidebar link survives to take
  * it.
+ *
+ * While the link marks the current page, the narrow-screen row is scrolled
+ * to show it, without moving focus. Keyboard focus shown on another sidebar
+ * control takes precedence and keeps the row where it is, so the focused
+ * control stays in view.
  */
 function PortfolioInsightsNavItem({
     sidebarUnmounting,
@@ -131,6 +185,7 @@ function PortfolioInsightsNavItem({
     sidebarUnmounting: RefObject<boolean>
 }) {
     const linkRef = useRef<HTMLAnchorElement>(null)
+    const { pathname } = useLocation()
 
     // React runs a removed component's layout-effect cleanup before it takes
     // the component's elements out of the document, so the link is still
@@ -148,6 +203,17 @@ function PortfolioInsightsNavItem({
             previousItem?.querySelector<HTMLAnchorElement>("a")?.focus()
         }
     }, [sidebarUnmounting])
+
+    // Runs when the link mounts and after each route change, once `NavLink`
+    // has marked the current page, and before the browser paints, so a direct
+    // entry to `/insights` never shows the row with its current link out of
+    // view.
+    useLayoutEffect(() => {
+        const link = linkRef.current
+        if (link !== null && link.getAttribute("aria-current") === "page") {
+            revealCurrentLinkInStrip(link)
+        }
+    }, [pathname])
 
     return (
         <li>

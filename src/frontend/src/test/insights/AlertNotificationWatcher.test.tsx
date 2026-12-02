@@ -13,6 +13,7 @@ import {
     screen,
     waitFor,
 } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import {
     type ReactElement,
     type ReactNode,
@@ -670,6 +671,116 @@ async function deliverAsScopeEnds(
         container.remove()
         reactActEnvironment.IS_REACT_ACT_ENVIRONMENT = actEnvironment
     }
+}
+
+/** The button `appTree` renders outside the Toasts, focused before them. */
+const ORIGIN_CONTROL = "Show unrelated Toast"
+
+/** The Toast text of `triggeredAlert`, the first alert of the focus cases. */
+const FIRST_TOAST =
+    "Alert triggered: \u2068EasyTravel\u2069 Price above 10 (now 10.5)"
+
+/** Another alert of the account, whose Toast reads as no other one does. */
+const belowAlert: Alert = {
+    ...triggeredAlert,
+    id: "a0000000-0000-4000-8000-0000000000a2",
+    direction: "BELOW",
+    threshold: 11,
+    triggerValue: 10.75,
+}
+
+const SECOND_TOAST =
+    "Alert triggered: \u2068EasyTravel\u2069 Price below 11 (now 10.75)"
+
+/** A third alert of the account, with a Toast text of its own too. */
+const profitAlert: Alert = {
+    ...triggeredAlert,
+    id: "a0000000-0000-4000-8000-0000000000a3",
+    type: "PROFIT_LOSS",
+    threshold: 5,
+    triggerValue: 5.25,
+}
+
+const THIRD_TOAST =
+    "Alert triggered: \u2068EasyTravel\u2069 P/L above 5 (now 5.25)"
+
+/** The Dismiss button of the Toast on screen that reads `message`. */
+function dismissOf(message: string): HTMLElement {
+    const toast = Array.from(
+        document.querySelectorAll(".toast-container .toast")
+    ).find(
+        (candidate) =>
+            candidate.querySelector(".toast-message")?.textContent === message
+    )
+    const close = toast?.querySelector(".toast-close")
+    if (!(close instanceof HTMLElement)) {
+        throw new Error(`No Toast on screen reads ${message}`)
+    }
+    return close
+}
+
+/** The control `appTree` renders outside the Toasts. */
+function originControl(): HTMLElement {
+    return screen.getByRole("button", { name: ORIGIN_CONTROL })
+}
+
+/** Moves keyboard focus to `element`, as Tab or a click on it does. */
+function focusOn(element: HTMLElement): void {
+    act(() => element.focus())
+}
+
+/** What `focusedControl` reads while the Dismiss of the Toast reading `message` holds focus. */
+function dismissFocus(message: string): string {
+    return `Dismiss of "${message}"`
+}
+
+/**
+ * Where keyboard focus is now: "body" when nothing holds it, a Toast's
+ * Dismiss by the text of its Toast, or any other control by its text.
+ */
+function focusedControl(): string {
+    const active = document.activeElement
+    if (active === null || active === document.body) return "body"
+    if (active.matches(".toast-close")) {
+        const toast = active.closest(".toast")
+        return dismissFocus(
+            toast?.querySelector(".toast-message")?.textContent ?? ""
+        )
+    }
+    return active.textContent ?? ""
+}
+
+/** Runs the next notification poll `ms` after the first, which toasts its new alerts. */
+async function toastLaterPoll(
+    target: QueryClient,
+    stub: FetchStub,
+    ms: number
+): Promise<void> {
+    await advance(ms)
+    await act(async () => {
+        await target.refetchQueries({
+            queryKey: alertKeys.notifications(ACCOUNT_ID),
+        })
+    })
+    await servedPollsSettled(stub)
+}
+
+/** What a focus case does once the Toasts of its first poll are on screen. */
+type FocusSteps = (tab: {
+    view: RenderResult
+    target: QueryClient
+    stub: FetchStub
+}) => Promise<void>
+
+/**
+ * One focus case: the alerts each notification poll answers, the steps
+ * taken once the first poll's Toasts are up, and where focus ends.
+ */
+type FocusCase = {
+    toast: string
+    polls: Alert[][]
+    steps: FocusSteps
+    expected: string
 }
 
 describe("AlertNotificationWatcher", () => {
@@ -1785,4 +1896,265 @@ describe("AlertNotificationWatcher", () => {
             expect(outcome).toEqual({ atEnd: [ALERT_TOAST], visible: [] })
         }
     )
+
+    /** Renders `appTree` and waits for the Toasts of the first of `polls`. */
+    async function showFirstPollToasts(
+        polls: Alert[][]
+    ): Promise<RenderResult> {
+        stub.replies = [...polls]
+        seedInstruments(client)
+        const view = render(appTree(client, ACCOUNT_ID))
+        await waitFor(() =>
+            expect(visibleToasts()).toHaveLength(polls[0]?.length ?? 0)
+        )
+        return view
+    }
+
+    it.each<FocusCase>([
+        {
+            toast: "first of two, dismissed by a click",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(dismissOf(FIRST_TOAST))
+                act(() => dismissOf(FIRST_TOAST).click())
+                await settle()
+            },
+            expected: dismissFocus(SECOND_TOAST),
+        },
+        {
+            toast: "first of two, dismissed by Enter",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(dismissOf(FIRST_TOAST))
+                await userEvent.setup({ delay: null }).keyboard("{Enter}")
+                await settle()
+            },
+            expected: dismissFocus(SECOND_TOAST),
+        },
+        {
+            // No alert Toast follows the last, so the one before it takes focus.
+            toast: "second of two, dismissed",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(dismissOf(SECOND_TOAST))
+                act(() => dismissOf(SECOND_TOAST).click())
+                await settle()
+            },
+            expected: dismissFocus(FIRST_TOAST),
+        },
+        {
+            // Both go in one commit, so the Toast after the first is gone too.
+            toast: "first of three, dismissed with the second",
+            polls: [[triggeredAlert, belowAlert, profitAlert]],
+            steps: async () => {
+                focusOn(dismissOf(FIRST_TOAST))
+                act(() => {
+                    dismissOf(FIRST_TOAST).click()
+                    dismissOf(SECOND_TOAST).click()
+                })
+                await settle()
+            },
+            expected: dismissFocus(THIRD_TOAST),
+        },
+        {
+            // Chrome reports the removal of a focused element as focus leaving
+            // for nothing, while the element is still attached; jsdom reports
+            // nothing, so the event is sent as Chrome sends it, in the same
+            // task as the removal and ahead of it.
+            toast: "first of two, removed as Chrome reports it",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(dismissOf(FIRST_TOAST))
+                act(() => {
+                    const close = dismissOf(FIRST_TOAST)
+                    close.dispatchEvent(
+                        new FocusEvent("focusout", {
+                            bubbles: true,
+                            relatedTarget: null,
+                        })
+                    )
+                    close.click()
+                })
+                await settle()
+            },
+            expected: dismissFocus(SECOND_TOAST),
+        },
+        {
+            toast: "the only one, dismissed",
+            polls: [[triggeredAlert]],
+            steps: async () => {
+                focusOn(originControl())
+                focusOn(dismissOf(FIRST_TOAST))
+                act(() => dismissOf(FIRST_TOAST).click())
+                await settle()
+            },
+            expected: ORIGIN_CONTROL,
+        },
+        {
+            // A later poll toasts the second alert while the first is up.
+            toast: "first of two, timed out while the later one stays",
+            polls: [[triggeredAlert], [triggeredAlert, belowAlert]],
+            steps: async ({ target, stub }) => {
+                focusOn(dismissOf(FIRST_TOAST))
+                await toastLaterPoll(target, stub, TOAST_LIFETIME_MS / 2)
+                await advance(TOAST_LIFETIME_MS / 2)
+            },
+            expected: dismissFocus(SECOND_TOAST),
+        },
+        {
+            toast: "the only one, timed out",
+            polls: [[triggeredAlert]],
+            steps: async () => {
+                focusOn(originControl())
+                focusOn(dismissOf(FIRST_TOAST))
+                await advance(TOAST_LIFETIME_MS)
+            },
+            expected: ORIGIN_CONTROL,
+        },
+        {
+            toast: "first of two, timed out with the second",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(originControl())
+                focusOn(dismissOf(FIRST_TOAST))
+                await advance(TOAST_LIFETIME_MS)
+            },
+            expected: ORIGIN_CONTROL,
+        },
+        {
+            // `focus` passes over a disabled control, so focus stays put.
+            toast: "the only one, dismissed after its origin was disabled",
+            polls: [[triggeredAlert]],
+            steps: async () => {
+                const origin = originControl()
+                focusOn(origin)
+                focusOn(dismissOf(FIRST_TOAST))
+                origin.setAttribute("disabled", "")
+                act(() => dismissOf(FIRST_TOAST).click())
+                await settle()
+            },
+            expected: "body",
+        },
+    ])(
+        "watcher_focusedAlertToastGoes_movesFocusToNearestToastElseOrigin ($toast)",
+        async ({ polls, steps, expected }) => {
+            const view = await showFirstPollToasts(polls)
+
+            await steps({ view, target: client, stub })
+
+            expect(focusedControl()).toBe(expected)
+        }
+    )
+
+    it.each<FocusCase>([
+        {
+            toast: "an unfocused alert Toast, dismissed while a control holds focus",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(originControl())
+                act(() => dismissOf(FIRST_TOAST).click())
+                await settle()
+            },
+            expected: ORIGIN_CONTROL,
+        },
+        {
+            // Focus is on the body, and the alert Toast left takes none.
+            toast: "an unfocused alert Toast, timed out while nothing holds focus",
+            polls: [[triggeredAlert], [triggeredAlert, belowAlert]],
+            steps: async ({ target, stub }) => {
+                await toastLaterPoll(target, stub, TOAST_LIFETIME_MS / 2)
+                await advance(TOAST_LIFETIME_MS / 2)
+            },
+            expected: "body",
+        },
+        {
+            // A click on the page takes focus off the Toast before it times
+            // out, so its timeout takes nothing back.
+            toast: "a focused alert Toast, left for the page, then timed out",
+            polls: [[triggeredAlert], [triggeredAlert, belowAlert]],
+            steps: async ({ target, stub }) => {
+                focusOn(originControl())
+                focusOn(dismissOf(FIRST_TOAST))
+                act(() => dismissOf(FIRST_TOAST).blur())
+                await toastLaterPoll(target, stub, TOAST_LIFETIME_MS / 2)
+                await advance(TOAST_LIFETIME_MS / 2)
+            },
+            expected: "body",
+        },
+        {
+            // A page handler swallows the move to the control, so only the
+            // focus the browser reports keeps the watcher from taking it.
+            toast: "a focused alert Toast, dismissed after an unseen move to a control",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async () => {
+                focusOn(dismissOf(FIRST_TOAST))
+                const swallow = (event: FocusEvent): void => {
+                    event.stopImmediatePropagation()
+                }
+                window.addEventListener("focusin", swallow, true)
+                try {
+                    focusOn(originControl())
+                } finally {
+                    window.removeEventListener("focusin", swallow, true)
+                }
+                act(() => dismissOf(FIRST_TOAST).click())
+                await settle()
+            },
+            expected: ORIGIN_CONTROL,
+        },
+        {
+            // Other components' Toasts keep the provider's behaviour.
+            toast: "a focused legacy Toast, dismissed beside an alert Toast",
+            polls: [[triggeredAlert]],
+            steps: async () => {
+                focusOn(originControl())
+                showUnrelatedToast()
+                focusOn(dismissOf(UNRELATED_TOAST))
+                act(() => dismissOf(UNRELATED_TOAST).click())
+                await settle()
+            },
+            expected: "body",
+        },
+        {
+            // The logout unmounts the watcher, which then dismisses its Toasts.
+            toast: "a focused alert Toast, dismissed after the watcher unmounted",
+            polls: [[triggeredAlert, belowAlert]],
+            steps: async ({ view, target }) => {
+                focusOn(originControl())
+                focusOn(dismissOf(FIRST_TOAST))
+                await inAct(() => logOut(view, target))
+                await settle()
+            },
+            expected: "body",
+        },
+    ])(
+        "watcher_toastGoesWithoutAlertFocusToKeep_leavesFocusAlone ($toast)",
+        async ({ polls, steps, expected }) => {
+            const view = await showFirstPollToasts(polls)
+
+            await steps({ view, target: client, stub })
+
+            expect(focusedControl()).toBe(expected)
+        }
+    )
+
+    it("watcher_noToastProvider_keepsProtectedContent", async () => {
+        stub.replies = [[triggeredAlert]]
+        seedInstruments(client)
+        render(
+            <QueryClientProvider client={client}>
+                <UserContextProvider
+                    userId={ACCOUNT_ID}
+                    logoutHandler={vi.fn()}
+                >
+                    <p>protected content</p>
+                    <AlertNotificationWatcher />
+                </UserContextProvider>
+            </QueryClientProvider>
+        )
+        await waitFor(() => expect(stub.notificationRequests).toBe(1))
+        await servedPollsSettled(stub)
+
+        expect(screen.queryByText("protected content")).not.toBeNull()
+    })
 })

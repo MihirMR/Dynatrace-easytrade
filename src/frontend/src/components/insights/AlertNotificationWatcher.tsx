@@ -73,6 +73,155 @@ function dismissToasts(messages: ReadonlySet<string>): void {
 }
 
 /**
+ * The Dismiss button of `node` while it is an alert Toast on screen, `null`
+ * for any other node. Only this watcher shows info Toasts, so the variant
+ * class tells its Toasts from those of every other component.
+ */
+function alertToastDismiss(node: Node): HTMLElement | null {
+    if (!(node instanceof Element) || !node.isConnected) return null
+    if (!node.matches(".toast-info")) return null
+    const close = node.querySelector(".toast-close")
+    return close instanceof HTMLElement ? close : null
+}
+
+/**
+ * The Dismiss button of the nearest alert Toast still on screen, walking the
+ * siblings from `start` in the `step` direction. A sibling removed in the
+ * same batch, as when two Toasts time out together, has no neighbours left,
+ * so the walk continues from those its removal record kept.
+ */
+function nearestAlertToastDismiss(
+    start: Node | null,
+    step: "nextSibling" | "previousSibling",
+    removals: ReadonlyMap<Node, MutationRecord>
+): HTMLElement | null {
+    let node: Node | null = start
+    while (node !== null) {
+        if (node.isConnected) {
+            const close = alertToastDismiss(node)
+            if (close !== null) return close
+            node = node[step]
+        } else {
+            node = removals.get(node)?.[step] ?? null
+        }
+    }
+    return null
+}
+
+/**
+ * Keeps keyboard focus in place when an alert Toast that holds it goes,
+ * whether its Dismiss was pressed or its 4 s ran out. The shared Toast
+ * provider removes the Toast's element, and the browser then drops focus to
+ * the page body, which leaves a keyboard user with no control in focus.
+ * Focus moves instead to the Dismiss of the nearest alert Toast still on
+ * screen, the next one first, else back to the element it came from when
+ * it entered the Toasts, if that is still on the page and enabled, else it
+ * stays on the body. It moves only when the removed Toast held focus and
+ * focus is still on the body, so it is never taken from where the user put
+ * it, and the Toasts of other components keep the provider's behaviour.
+ * Returns the cleanup that stops it.
+ */
+function keepFocusOnAlertToasts(container: Element): () => void {
+    // The element inside the Toasts that last took focus, `null` while focus
+    // is anywhere else.
+    let focused: Element | null = null
+    // The element focus came from when it entered the Toasts.
+    let returnTarget: HTMLElement | null = null
+
+    const onFocusIn = (event: FocusEvent): void => {
+        const target = event.target
+        if (!(target instanceof Element) || !container.contains(target)) {
+            focused = null
+            returnTarget = null
+            return
+        }
+        // Only an entry from outside sets where to return; a move between
+        // Toasts, or to the next one after a Toast went, keeps it.
+        if (focused === null) {
+            const origin = event.relatedTarget
+            returnTarget =
+                origin instanceof HTMLElement && !container.contains(origin)
+                    ? origin
+                    : null
+        }
+        focused = target
+    }
+
+    // Focus that leaves for nothing, as when the user clicks the page or the
+    // window loses focus, no longer belongs to the Toast, so its later
+    // timeout moves nothing. The browser reports the removal of a focused
+    // element the same way, before it is detached, so whether the element
+    // is still on the page is checked one microtask later, which runs before
+    // the observer below sees the removal.
+    const onFocusOut = (event: FocusEvent): void => {
+        const target = event.target
+        if (event.relatedTarget !== null || !(target instanceof Element)) return
+        if (target !== focused) return
+        queueMicrotask(() => {
+            if (focused !== target || !target.isConnected) return
+            focused = null
+            returnTarget = null
+        })
+    }
+
+    const observer = new MutationObserver((records: MutationRecord[]) => {
+        const removals = new Map<Node, MutationRecord>()
+        for (const record of records) {
+            record.removedNodes.forEach((node) => removals.set(node, record))
+        }
+        for (const [removed, record] of removals) {
+            if (focused === null || !removed.contains(focused)) continue
+            // The removed Toast held focus, so nothing in it can hold it now.
+            const origin = returnTarget
+            focused = null
+            returnTarget = null
+            // Other components' Toasts leave focus where the browser puts it,
+            // as they always have, and focus the browser or another handler
+            // already moved off the body stays where it is.
+            if (!(removed instanceof Element)) return
+            if (!removed.matches(".toast-info")) return
+            const active = document.activeElement
+            if (active !== null && active !== document.body) return
+            const next =
+                nearestAlertToastDismiss(
+                    record.nextSibling,
+                    "nextSibling",
+                    removals
+                ) ??
+                nearestAlertToastDismiss(
+                    record.previousSibling,
+                    "previousSibling",
+                    removals
+                )
+            if (next !== null) {
+                // Recorded first, so the focus event reads as a move between
+                // Toasts and keeps the element to return to after the last.
+                focused = next
+                returnTarget = origin
+                next.focus()
+                return
+            }
+            // The origin was outside the Toasts when focus left it, and
+            // `focus` passes over it if it has since left the page or been
+            // disabled, so focus then stays on the body.
+            origin?.focus()
+            return
+        }
+    })
+
+    // Listened to in the capture phase, so no handler of the page that stops
+    // a focus event on its way up hides that move from the watcher.
+    document.addEventListener("focusin", onFocusIn, true)
+    document.addEventListener("focusout", onFocusOut, true)
+    observer.observe(container, { childList: true })
+    return () => {
+        observer.disconnect()
+        document.removeEventListener("focusin", onFocusIn, true)
+        document.removeEventListener("focusout", onFocusOut, true)
+    }
+}
+
+/**
  * Polls the account's unacknowledged notifications while Portfolio Insights
  * is on and shows one info Toast per triggered arming. Renders no markup.
  *
@@ -100,6 +249,13 @@ function dismissToasts(messages: ReadonlySet<string>): void {
  * delivered in that scope that are still visible, so none of an earlier
  * account's figures stays on screen for the rest of its 4 s. Toasts of
  * other components are never touched.
+ *
+ * Keyboard focus on an alert Toast survives that Toast going, by its
+ * Dismiss or its 4 s: from mount to unmount the watcher observes the
+ * provider's Toast container and moves focus to the nearest alert Toast
+ * still on screen, else back to where focus came from, as
+ * `keepFocusOnAlertToasts` describes. Focus elsewhere, and focus on the
+ * Toasts of other components, is left to the browser as before.
  */
 export function AlertNotificationWatcher(): null {
     const { userId } = useAuthUser()
@@ -123,6 +279,15 @@ export function AlertNotificationWatcher(): null {
     const delivered = useRef(new Map<string, Set<string>>())
     // The scope whose effect below is mounted, `null` once it has ended.
     const liveScope = useRef<string | null>(null)
+
+    // Runs once per mount: the Toast provider above the watcher renders its
+    // container and keeps it for the watcher's whole life. Without that
+    // provider no Toast is ever shown, so there is no focus to keep.
+    useEffect(() => {
+        const container = document.querySelector(".toast-container")
+        if (container === null) return
+        return keepFocusOnAlertToasts(container)
+    }, [])
 
     // Ends every scope other than the one now shown, and on unmount every
     // scope, by dismissing its Toasts that are still visible. The end waits

@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { act, cleanup, render, screen } from "@testing-library/react"
 import {
     QueryClient,
@@ -5,7 +6,7 @@ import {
     defaultScheduler,
     notifyManager,
 } from "@tanstack/react-query"
-import { MemoryRouter } from "react-router"
+import { MemoryRouter, useNavigate } from "react-router"
 import Navigation from "../../components/Navigation"
 import { PortfolioInsightsFlagId } from "../../api/featureFlags"
 import { featureFlagKeys } from "../../utils/queryKeys"
@@ -102,11 +103,14 @@ function flagResponse(enabled: boolean): Response {
 /**
  * Renders the sidebar on `path`, `/home` unless given, with the Portfolio
  * Insights flag cached as `cached`, or with no cached value when it is
- * `undefined`.
+ * `undefined`. A list of paths is the router's history, its last entry
+ * current. `besideSidebar`, when given, renders after the sidebar inside the
+ * same router.
  */
 function mountNavigation(
     cached: boolean | undefined,
-    path = "/home"
+    path: string | string[] = "/home",
+    besideSidebar?: ReactNode
 ): QueryClient {
     // No garbage-collection timer, so a fake clock holds only the timers that
     // Navigation and a flag read in flight schedule, and the next flag poll
@@ -119,8 +123,11 @@ function mountNavigation(
     }
     render(
         <QueryClientProvider client={client}>
-            <MemoryRouter initialEntries={[path]}>
+            <MemoryRouter
+                initialEntries={typeof path === "string" ? [path] : path}
+            >
                 <Navigation />
+                {besideSidebar}
             </MemoryRouter>
         </QueryClientProvider>
     )
@@ -130,16 +137,17 @@ function mountNavigation(
 /**
  * Renders the sidebar on `path`, `/home` unless given, with the Portfolio
  * Insights flag seeded as `enabled` and the flag service answering the same
- * value.
+ * value. `path` and `besideSidebar` are as `mountNavigation` takes them.
  */
 async function renderNavigation(
     enabled: boolean,
-    path = "/home"
+    path: string | string[] = "/home",
+    besideSidebar?: ReactNode
 ): Promise<QueryClient> {
     vi.spyOn(window, "fetch").mockImplementation(() =>
         Promise.resolve(flagResponse(enabled))
     )
-    const client = mountNavigation(enabled, path)
+    const client = mountNavigation(enabled, path, besideSidebar)
     // The mount read is answered at once; awaiting it leaves no read in
     // flight when the test ends.
     await act(async () => {
@@ -430,6 +438,231 @@ it("navigation_sidebarUnmountWhileInsightsLinkFocused_doesNotMoveFocus", async (
 
     expect(creditCardFocus).not.toHaveBeenCalled()
 })
+
+/** A box's horizontal extent, in CSS pixels from the viewport's left edge. */
+type HorizontalBox = { left: number; right: number }
+
+/** The layout of the sidebar and the Portfolio Insights link on one screen. */
+type StripLayout = {
+    /** The sidebar's scrollable width and its visible width. */
+    scrollWidth: number
+    clientWidth: number
+    /** The sidebar's box and the Portfolio Insights link's box. */
+    strip: HorizontalBox
+    link: HorizontalBox
+}
+
+/**
+ * The 375 px row as a direct entry opens it, scrolled to its start: the
+ * current link lies past the row's end.
+ */
+const ROW_AT_START: StripLayout = {
+    scrollWidth: 733,
+    clientWidth: 375,
+    strip: { left: 0, right: 375 },
+    link: { left: 561.58, right: 724.63 },
+}
+
+/**
+ * Gives the sidebar and the Portfolio Insights link the layout `layout`
+ * describes, which jsdom does not compute; every other element keeps jsdom's
+ * empty layout. Installed before the sidebar renders, because the reveal runs
+ * in the commit that mounts the link.
+ */
+function stubStripLayout(layout: StripLayout): void {
+    vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(
+        function (this: Element) {
+            return this.classList.contains("sidebar") ? layout.scrollWidth : 0
+        }
+    )
+    vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(
+        function (this: Element) {
+            return this.classList.contains("sidebar") ? layout.clientWidth : 0
+        }
+    )
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+        function (this: Element) {
+            const box = this.classList.contains("sidebar")
+                ? layout.strip
+                : this.id === INSIGHTS_LINK_ID
+                  ? layout.link
+                  : { left: 0, right: 0 }
+            return new DOMRect(box.left, 0, box.right - box.left, 0)
+        }
+    )
+}
+
+it.each([
+    {
+        name: "currentLinkPastRowEnd_scrollsLinkIntoViewWithoutMovingFocus",
+        path: "/insights",
+        layout: ROW_AT_START,
+        scrolls: true,
+    },
+    {
+        name: "currentLinkBeforeRowStart_scrollsLinkIntoViewWithoutMovingFocus",
+        path: "/insights",
+        layout: { ...ROW_AT_START, link: { left: -60, right: 103.05 } },
+        scrolls: true,
+    },
+    {
+        name: "currentLinkInsideRow_doesNotScroll",
+        path: "/insights",
+        layout: { ...ROW_AT_START, link: { left: 203.58, right: 366.63 } },
+        scrolls: false,
+    },
+    {
+        name: "sidebarWithoutHorizontalOverflow_doesNotScroll",
+        path: "/insights",
+        layout: { ...ROW_AT_START, scrollWidth: 375 },
+        scrolls: false,
+    },
+    {
+        name: "linkNotCurrent_doesNotScroll",
+        path: "/home",
+        layout: ROW_AT_START,
+        scrolls: false,
+    },
+])("revealCurrentLinkInStrip_$name", async ({ path, layout, scrolls }) => {
+    const scrollIntoView = installScrollIntoView()
+    stubStripLayout(layout)
+
+    await renderNavigation(true, path)
+
+    expect({
+        scrolled: scrollIntoView.mock.contexts.map((element) => element.id),
+        options: scrollIntoView.mock.calls,
+        focused: focusedElementName(),
+    }).toEqual({
+        scrolled: scrolls ? [INSIGHTS_LINK_ID] : [],
+        options: scrolls ? [[{ block: "nearest", inline: "nearest" }]] : [],
+        focused: "body",
+    })
+})
+
+it.each([
+    {
+        name: "routeChangesToInsights_scrollsLinkIntoView",
+        inStrip: true,
+        scrolls: true,
+    },
+    {
+        name: "routeChangesToInsightsWithNoStripAroundLink_doesNotScroll",
+        inStrip: false,
+        scrolls: false,
+    },
+])("revealCurrentLinkInStrip_$name", async ({ inStrip, scrolls }) => {
+    const scrollIntoView = installScrollIntoView()
+    // The link is partly in view at the row's end, where a pointer reaches it.
+    stubStripLayout({ ...ROW_AT_START, link: { left: 300, right: 463.05 } })
+    await renderNavigation(true, "/home")
+    const insightsLink = sidebarLink(INSIGHTS_LINK_ID)
+    if (!inStrip) {
+        // React leaves an unchanged class alone on later renders, so the link
+        // stays without a `.sidebar` ancestor while the route changes.
+        insightsLink.closest(".sidebar")?.classList.remove("sidebar")
+    }
+
+    act(() => {
+        insightsLink.click()
+    })
+
+    expect({
+        ariaCurrent: insightsLink.getAttribute("aria-current"),
+        scrolled: scrollIntoView.mock.contexts.map((element) => element.id),
+        options: scrollIntoView.mock.calls,
+    }).toEqual({
+        ariaCurrent: "page",
+        scrolled: scrolls ? [INSIGHTS_LINK_ID] : [],
+        options: scrolls ? [[{ block: "nearest", inline: "nearest" }]] : [],
+    })
+})
+
+const HISTORY_BACK_ID = "history-back"
+
+/**
+ * Stands in for the browser's Back button: it returns to the previous history
+ * entry, and its click leaves focus where it is.
+ */
+function HistoryBackButton() {
+    const navigate = useNavigate()
+    return (
+        <button
+            id={HISTORY_BACK_ID}
+            type="button"
+            onClick={() => void navigate(-1)}
+        >
+            Back
+        </button>
+    )
+}
+
+it.each([
+    {
+        name: "historyBackWithKeyboardFocusOnExistingLink_keepsRowAndFocus",
+        focusedId: "nav-home",
+        focusVisible: true,
+        scrolls: false,
+    },
+    {
+        name: "historyBackWithPointerFocusOnExistingLink_scrollsLinkIntoViewWithoutMovingFocus",
+        focusedId: "nav-home",
+        focusVisible: false,
+        scrolls: true,
+    },
+    {
+        // The row was moved off the focused link, by a swipe for one.
+        name: "historyBackWithKeyboardFocusOnInsightsLink_scrollsLinkIntoView",
+        focusedId: INSIGHTS_LINK_ID,
+        focusVisible: true,
+        scrolls: true,
+    },
+    {
+        name: "historyBackWithKeyboardFocusOutsideSidebar_scrollsLinkIntoViewWithoutMovingFocus",
+        focusedId: HISTORY_BACK_ID,
+        focusVisible: true,
+        scrolls: true,
+    },
+])(
+    "revealCurrentLinkInStrip_$name",
+    async ({ focusedId, focusVisible, scrolls }) => {
+        const scrollIntoView = installScrollIntoView()
+        stubStripLayout(ROW_AT_START)
+        // `/insights` was left for `/home`, the current entry.
+        await renderNavigation(
+            true,
+            ["/insights", "/home"],
+            <HistoryBackButton />
+        )
+        const back = screen.getByRole("button", { name: "Back" })
+        const focusTarget =
+            focusedId === HISTORY_BACK_ID ? back : sidebarLink(focusedId)
+        stubFocusVisible(focusTarget, focusVisible)
+        act(() => {
+            focusTarget.focus()
+        })
+        // Keyboard focus on the Portfolio Insights link reveals it on its own;
+        // only what the Back does is recorded.
+        scrollIntoView.mockClear()
+
+        act(() => {
+            back.click()
+        })
+
+        expect({
+            ariaCurrent:
+                sidebarLink(INSIGHTS_LINK_ID).getAttribute("aria-current"),
+            scrolled: scrollIntoView.mock.contexts.map((element) => element.id),
+            options: scrollIntoView.mock.calls,
+            focused: focusedElementName(),
+        }).toEqual({
+            ariaCurrent: "page",
+            scrolled: scrolls ? [INSIGHTS_LINK_ID] : [],
+            options: scrolls ? [[{ block: "nearest", inline: "nearest" }]] : [],
+            focused: focusedId,
+        })
+    }
+)
 
 describe("navigationAvailabilityStatus", () => {
     const AVAILABLE = "Portfolio Insights is now available in the navigation."

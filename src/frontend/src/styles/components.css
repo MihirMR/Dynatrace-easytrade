@@ -958,7 +958,7 @@ dialog::backdrop {
 }
 
 /* ---- Portfolio insights ---- */
-/* Insights feature sizes, named for the rules below */
+/* Insights feature sizes and colours, named for the rules below */
 :root {
     /* Row divider hairline, as wide as the .card-header and .data-table dividers */
     --insights-divider-width: 1px;
@@ -966,12 +966,42 @@ dialog::backdrop {
     --insights-focus-ring-width: 2px;
     /* Gap that keeps the ring visible beside a border of the ring's colour */
     --insights-focus-ring-offset: 2px;
-    /* Smallest touch target of an alerts control on narrow screens (WCAG 2.5.5) */
+    /* Smallest touch target (WCAG 2.5.5): the Portfolio Insights sidebar link and the alert Toast's Dismiss at every width, each alerts control on narrow screens */
     --insights-touch-target: 44px;
     /* Alert form width, matching the Deposit and Withdraw form width */
     --insights-alert-form-max-width: 420px;
     /* Alert list and notifications width: the widest realistic row or notification ("Lemke - Braun Garden" with an 18-character threshold and trigger value, beside Re-arm, Disable and Delete or Acknowledge) measures 728px on one line; the rest leaves room for wider system fonts */
     --insights-alert-list-max-width: 800px;
+    /* Disclaimer and current Portfolio Insights link text: 5.27:1 on --accent-muted, where --accent reaches 3.43:1 (WCAG AA 4.5:1) */
+    --insights-accent-text: color-mix(
+        in srgb,
+        var(--accent) 60%,
+        var(--text-primary)
+    );
+    /* Create alert fill: its white label reaches 5.66:1, where --accent gives 3.34:1 */
+    --insights-primary-fill: color-mix(
+        in srgb,
+        var(--accent) 70%,
+        var(--bg-base)
+    );
+    /* Hovered Create alert fill, lighter as the .btn-primary hover is: 5.06:1 */
+    --insights-primary-fill-hover: color-mix(
+        in srgb,
+        var(--accent) 76%,
+        var(--bg-base)
+    );
+    /* Delete fill: its white label reaches 5.79:1, where --danger gives 3.35:1 */
+    --insights-danger-fill: color-mix(
+        in srgb,
+        var(--danger) 70%,
+        var(--bg-base)
+    );
+    /* Hovered Delete fill, dimmer as the .btn-danger hover is: 6.77:1 */
+    --insights-danger-fill-hover: color-mix(
+        in srgb,
+        var(--danger) 62%,
+        var(--bg-base)
+    );
 }
 
 /* The figure grid, then the Allocation section or the empty state, a section gap apart as on Home */
@@ -1129,12 +1159,51 @@ dialog::backdrop {
     overflow-wrap: anywhere;
 }
 
+/* The triggered-alert Toast's Dismiss is a full touch target on every screen, instead of the 24px square of every .toast-close */
+/* Negative margins of half the difference keep its 24px layout footprint: the Toast keeps its size and the close glyph its size and place, and the larger box reaches only into the Toast's padding and the gap beside the message */
+.toast-info .toast-close {
+    width: var(--insights-touch-target);
+    height: var(--insights-touch-target);
+    margin: calc((24px - var(--insights-touch-target)) / 2);
+}
+
 /* Keyboard focus ring of the alert buttons, the allocation scroll region and the alerts panel heading, which script focuses when a Dismiss or a settled action leaves no control to take focus */
 #alerts-panel .btn:focus-visible,
 #alerts-panel-heading:focus-visible,
 .insights-allocations-scroll:focus-visible {
     outline: var(--insights-focus-ring-width) solid var(--border-focus);
     outline-offset: var(--insights-focus-ring-offset);
+}
+
+/* The disclaimer and the current Portfolio Insights link: --accent text on their --accent-muted fill misses WCAG AA (4.5:1), so their text takes the lighter insights accent */
+/* Scoped by id, so .status-info and the active .nav-link keep their colours on every other screen; fill and border stay, and the link's icon follows the text colour */
+#insights-disclaimer,
+#nav-portfolio-insights.active {
+    color: var(--insights-accent-text);
+}
+
+/* Create alert and Delete: a white label on --accent or --danger misses WCAG AA (4.5:1), so both take darker fills at rest and on hover */
+/* Scoped to the panel, so every other .btn-primary and .btn-danger keeps its colours; disabled buttons keep the shared opacity, and the pressed rules below keep precedence */
+#alerts-panel .btn-primary {
+    background-color: var(--insights-primary-fill);
+    border-color: var(--insights-primary-fill);
+}
+
+#alerts-panel .btn-primary:hover:not(:disabled) {
+    background-color: var(--insights-primary-fill-hover);
+    border-color: var(--insights-primary-fill-hover);
+}
+
+#alerts-panel .btn-danger {
+    background-color: var(--insights-danger-fill);
+    border-color: var(--insights-danger-fill);
+}
+
+/* Delete dims on hover through its fill instead of the shared 0.85 opacity, which would blend the label into the card */
+#alerts-panel .btn-danger:hover:not(:disabled) {
+    opacity: 1;
+    background-color: var(--insights-danger-fill-hover);
+    border-color: var(--insights-danger-fill-hover);
 }
 
 /* Pressed alert buttons change colour only: no transition, no size change */
@@ -1208,25 +1277,37 @@ dialog::backdrop {
     }
 }
 
+/* The Portfolio Insights sidebar link is a full touch target at every width; .nav-link centres its icon and label in the taller box */
+/* Height only: the link is already wider than the target in the column and in the row */
+#nav-portfolio-insights {
+    min-height: var(--insights-touch-target);
+}
+
 /* Mobile sidebar row: the Portfolio Insights entry takes no width in the row's flex sizing, so the five existing links keep the sizes and wrapping they have without it */
 /* The entry is laid out after the five links and is reached by the row's existing horizontal scroll */
 @media (max-width: 768px) {
     /* No flex basis and no intrinsic width; the negative start margin cancels the row gap the entry adds (layout.css: .sidebar-nav ul gap) */
-    /* A row of the link and its end spacer, both overflowing the item; the link stays at its content height at the top, as the other links do in their items */
+    /* No intrinsic height either, so the taller link adds nothing to the row's height: the row keeps the height the five links give it, and the item is stretched to it */
+    /* A row of the link and its end spacer, both overflowing the item from its top, where the other links sit in their items */
     .sidebar-nav li:has(> #nav-portfolio-insights) {
         display: flex;
         align-items: flex-start;
         flex: 0 0 0;
         min-width: 0;
-        contain: inline-size;
+        contain: size;
         margin-inline-start: calc(-1 * var(--space-1));
     }
 
-    /* The link overflows its zero-width item on one line without shrinking, restores the row gap before it, and keeps the sidebar's end padding in view when keyboard focus scrolls it into the row */
+    /* The link overflows its zero-width item on one line without shrinking, restores the row gap before it, and keeps the sidebar's end padding in view when keyboard focus or the current-page reveal scrolls it into the row */
+    /* Its touch target extends it equally above and below the height of the other links, one line inside the .nav-link block padding of --space-2 (layout.css), so its label stays level with theirs; the overflow stays inside the .sidebar-nav block padding, so the row neither grows nor scrolls vertically */
     #nav-portfolio-insights {
         flex-shrink: 0;
         width: max-content;
         margin-inline-start: var(--space-1);
+        margin-block-start: min(
+            0px,
+            (1lh + 2 * var(--space-2) - var(--insights-touch-target)) / 2
+        );
         scroll-margin-inline: var(--space-2);
     }
 
