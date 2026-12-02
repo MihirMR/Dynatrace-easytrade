@@ -20,6 +20,90 @@ SQL dialect, connection retry, UUID handling, and identifier quoting all live in
 one Go service. Every other service gets the same stack-independent gRPC contract
 regardless of which backend is running.
 
+The adapter also owns the `AlertService` gRPC service and the `Alerts` table behind the
+Portfolio Insights alerts. The contract is `src/proto/alert_service.proto` (package
+`easytrade.dbadapter.alert`), and its consumer is broker-service. Its RPCs are
+`CreateAlert`, `ListAlerts`, `GetAlert`, `UpdateAlertEnabled`, `DeleteAlert`,
+`TriggerAlert` and `AcknowledgeAlert`. Table and column names are identical on both
+dialects. Decimals (`Threshold`, `TriggerValue`) cross gRPC as strings, never as
+`double`. The adapter stamps `CreatedAt` and `TriggeredAt` from its own UTC clock, and no
+request carries a timestamp.
+
+`TriggerAlert` is the only writer of a non-null `TriggeredAt`. It is one statement, run
+by the same GORM code on PostgreSQL and SQL Server, with every value bound as a
+parameter, booleans included:
+
+```sql
+UPDATE "Alerts" SET "TriggeredAt" = ?, "TriggerValue" = ?, "Acknowledged" = ?
+WHERE "Id" = ? AND "ArmingRevision" = ? AND "Enabled" = ? AND "TriggeredAt" IS NULL
+```
+
+One affected row means the alert triggered (`triggered = true`). Zero rows is not an
+error: another evaluator won, or the alert was disabled, deleted or re-armed meanwhile.
+Re-arming (`PATCH {"enabled": true}` → `UpdateAlertEnabled`) clears `TriggeredAt`,
+`TriggerValue` and `Acknowledged` and increments `ArmingRevision` in one statement, so an
+evaluator still holding the old revision cannot trigger. A successful trigger records
+exactly one notification, and each arming therefore produces at most one, even with
+concurrent evaluators: under READ COMMITTED, a second statement waits for the first's
+row lock, re-checks the predicate and affects zero rows, on PostgreSQL and on SQL Server.
+An arming whose threshold is never crossed produces none: the broker calls `TriggerAlert`
+only for a crossed alert.
+
+### Recreating the database for alerts
+
+A fresh database gets the `Alerts` table from its init scripts. No init script upgrades an
+existing database safely, so it needs one of the procedures below.
+
+- **Fresh databases:** PostgreSQL runs `src/db/postgres/sql-scripts/13-alerts.sql`, which
+  sorts after `12-creditcards.sql`. MSSQL's `run-initialization.sh` runs
+  `src/db/mssql/sql-scripts/sql-alerts.sql` last, after `sql-creditcards.sql`.
+- **Existing databases:** PostgreSQL runs `/docker-entrypoint-initdb.d` only when its
+  data directory is empty, so it never reruns the scripts against existing data. MSSQL
+  reruns its whole script list on every start without stopping on errors. The guarded
+  `sql-alerts.sql` would create a missing table, but the same run replays the seeds against
+  the surviving data: the fixed-key inserts, such as the owner account, fail as key
+  violations, while the inserts with generated ids add the preset accounts and the seeded
+  holdings again. Restarting a persistent MSSQL database is therefore **not** a safe way to
+  get the table.
+- **Compose:** run `make build services=db`, then `make clean`, which runs `down --volumes`
+  and so removes the database's anonymous volume, then `make start`, each only once the
+  step before it has succeeded.
+  - **This deletes the stack's data**, but only after the rebuild has succeeded: a failed
+    rebuild deletes nothing and leaves the old image and data in place. The build is
+    required: `make clean` does not reliably remove the custom-tagged
+    `easytrade-db-${DB_TYPE}` image, and `make start` (`up` without `--build`) reuses it, so
+    an image built before `Alerts` existed would leave it out.
+  - Once the PostgreSQL `db` container has been recreated (for example by
+    `make restart services=db`), its data volume is mounted by name and survives
+    `make clean` as a dangling volume that nothing ties to this stack. Take its name from the
+    one `db` container before teardown and remove only that volume, and only if Docker
+    labelled it `com.docker.volume.anonymous` as the image's own data volume: a named or
+    external volume that an override file mounts there is never removed. If it cannot be
+    attributed, leave volumes alone, as the new database starts on a new volume anyway.
+  - Run every step against one verified stack, never as a bare `make clean`: the Makefile
+    takes `DOCKER_COMPOSE_CMD` and `COMPOSE_DEV_FILE` from the environment when they are
+    set, and `COMPOSE_PROJECT_NAME` or a `docker context use` in another shell changes what
+    a bare `docker compose` addresses, so a plain `make clean` can remove a project nothing
+    inspected.
+  - Use the sequence in
+    [`src/db/README.md`](https://github.com/Dynatrace/easytrade/blob/main/src/db/README.md#compose):
+    it pins the Docker context, stops before anything is deleted unless
+    `docker compose ls -a` lists the project `NAME` as started from exactly this checkout's
+    `FILE`, checks that the rebuilt image ships the `Alerts` script and that the `db`
+    container carries the project's label, and passes that one target to every step:
+    `docker compose -p "$NAME" -f "$FILE"` for `config` and `ps`, and
+    `make DOCKER_COMPOSE_CMD="docker compose -p $NAME" COMPOSE_DEV_FILE="$FILE"` for
+    `build services=db`, `clean` and `start`.
+- **Helm:** persistence is off by default, so a new database pod starts empty. With
+  persistence enabled, `helm uninstall` keeps the StatefulSet's PVC; delete that PVC
+  explicitly, which destroys its data.
+- **Keeping data:** back up first, then apply the dialect's script once by hand:
+  `sqlcmd -I -i sql-alerts.sql` (MSSQL) or `psql -f 13-alerts.sql` (PostgreSQL). Both
+  scripts are guarded (`IF OBJECT_ID(N'dbo.Alerts', N'U') IS NULL` /
+  `CREATE TABLE IF NOT EXISTS`), so applying one again is harmless.
+
+See [Portfolio insights (demo feature)](https://github.com/Dynatrace/easytrade/blob/main/README.md#portfolio-insights-demo-feature) for the endpoints, flag, variables and walkthrough.
+
 ## Pluggable backends
 
 `DB_TYPE` selects which backend `db-adapter` instantiates. Two ship today:

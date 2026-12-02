@@ -1,5 +1,7 @@
 import type { DepositRequest, WithdrawRequest } from "../creditCard"
 import type { QuickTransactionRequest } from "../transaction"
+import type { RiskLevel } from "../portfolioInsights/types"
+import type { AlertType, AlertDirection } from "../alerts/types"
 
 export class BizEvents {
     private static sendBizEvent(type: string, body: unknown): void {
@@ -81,5 +83,29 @@ export class BizEvents {
             status: "error",
             message,
         })
+    }
+
+    static portfolioInsightsView(body: {
+        accountId: string
+        holdingCount: number
+        riskLevel: RiskLevel | null
+    }): void {
+        this.sendBizEvent("com.easytrade.portfolio-insights.view", body)
+    }
+
+    static alertCreate(body: {
+        accountId: string
+        alertId: string
+        type: AlertType
+        instrumentId: string
+        direction: AlertDirection
+        /**
+         * The exact normalised decimal text the create request carried, so
+         * the event is lossless: a Number would turn `9999999999.99999999`
+         * into `10000000000`.
+         */
+        threshold: string
+    }): void {
+        this.sendBizEvent("com.easytrade.alert.create", body)
     }
 }

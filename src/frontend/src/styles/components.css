@@ -956,3 +956,366 @@ dialog::backdrop {
     line-height: 1;
     border-radius: var(--radius-md);
 }
+
+/* ---- Portfolio insights ---- */
+/* Insights feature sizes and colours, named for the rules below */
+:root {
+    /* Row divider hairline, as wide as the .card-header and .data-table dividers */
+    --insights-divider-width: 1px;
+    /* Keyboard focus ring of the insights controls */
+    --insights-focus-ring-width: 2px;
+    /* Gap that keeps the ring visible beside a border of the ring's colour */
+    --insights-focus-ring-offset: 2px;
+    /* Smallest touch target (WCAG 2.5.5): the Portfolio Insights sidebar link and the alert Toast's Dismiss at every width, each alerts control on narrow screens */
+    --insights-touch-target: 44px;
+    /* Alert form width, matching the Deposit and Withdraw form width */
+    --insights-alert-form-max-width: 420px;
+    /* Alert list and notifications width: the widest realistic row or notification ("Lemke - Braun Garden" with an 18-character threshold and trigger value, beside Re-arm, Disable and Delete or Acknowledge) measures 728px on one line; the rest leaves room for wider system fonts */
+    --insights-alert-list-max-width: 800px;
+    /* Disclaimer and current Portfolio Insights link text: 5.27:1 on --accent-muted, where --accent reaches 3.43:1 (WCAG AA 4.5:1) */
+    --insights-accent-text: color-mix(
+        in srgb,
+        var(--accent) 60%,
+        var(--text-primary)
+    );
+    /* Create alert fill: its white label reaches 5.66:1, where --accent gives 3.34:1 */
+    --insights-primary-fill: color-mix(
+        in srgb,
+        var(--accent) 70%,
+        var(--bg-base)
+    );
+    /* Hovered Create alert fill, lighter as the .btn-primary hover is: 5.06:1 */
+    --insights-primary-fill-hover: color-mix(
+        in srgb,
+        var(--accent) 76%,
+        var(--bg-base)
+    );
+    /* Delete fill: its white label reaches 5.79:1, where --danger gives 3.35:1 */
+    --insights-danger-fill: color-mix(
+        in srgb,
+        var(--danger) 70%,
+        var(--bg-base)
+    );
+    /* Hovered Delete fill, dimmer as the .btn-danger hover is: 6.77:1 */
+    --insights-danger-fill-hover: color-mix(
+        in srgb,
+        var(--danger) 62%,
+        var(--bg-base)
+    );
+}
+
+/* The figure grid, then the Allocation section or the empty state, a section gap apart as on Home */
+/* Also the size container the grid's column count is read from, in the loaded and the loading state */
+.insights-content {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-8);
+    container-type: inline-size;
+    container-name: insights-content;
+}
+
+/* The six cards sit in 1, 2, 3 or 6 equal columns, so no row is left part-filled */
+/* n columns start where n cards of 180px and the n - 1 gaps of --space-4 (16px) fit: n * 180 + (n - 1) * 16 = 376px for 2, 572px for 3, 1160px for 6 */
+/* Container conditions cannot read custom properties, so those widths are written out */
+.insights-summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-4);
+}
+
+@container insights-content (min-width: 376px) {
+    .insights-summary {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@container insights-content (min-width: 572px) {
+    .insights-summary {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
+
+@container insights-content (min-width: 1160px) {
+    .insights-summary {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+}
+
+/* Loading state: the summary block is the box the loading message is placed in */
+.insights-summary-block {
+    position: relative;
+}
+
+/* The status region takes no space: it covers the whole block, so its start never moves whatever the block holds, and the block is as tall while loading as the summary the placeholder reserves */
+/* It paints above the placeholder, whose size container is a stacking context later in the page */
+/* It takes no pointer events, so the summary it covers once loaded keeps its clicks, hover, selection and scrolling */
+/* It is never a scroll anchor: the loading message in it changes place as the block's content changes, and the browser would scroll by that distance to follow it */
+#insights-status {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    z-index: 1;
+    overflow-anchor: none;
+    pointer-events: none;
+}
+
+/* Set as a .data-table body cell, so the message fills the row it lies over and fits inside the empty state's block */
+/* Its auto start margin puts it at the block's end, over the placeholder's last empty table row or its empty state; in the empty block of an unknown estimate the margin is 0, so it starts at the block's top and extends below it, where nothing follows */
+#insights-loading {
+    margin-block-start: auto;
+    padding: var(--space-3);
+    font-size: var(--text-sm);
+}
+
+/* An empty value of the loading placeholder, drawn as a bar: in a figure card it is one value line tall */
+.insights-value-placeholder {
+    inline-size: 60%;
+    border-radius: var(--radius-sm);
+    background-color: var(--bg-hover);
+}
+
+/* In an allocation row it is inline, so a numeric cell aligns it right as it does a number, and as tall as the cell's text, centred in the line, so the row keeps its one-line height */
+.data-table .insights-value-placeholder {
+    display: inline-block;
+    vertical-align: middle;
+    block-size: 1em;
+}
+
+/* Allocation cells, loaded and placeholder, stay on one line whatever a name's length, so every row is one line tall and the loading placeholder reserves the loaded table's exact height; a longer row scrolls the table sideways instead */
+.insights-allocations-scroll .data-table td {
+    white-space: nowrap;
+}
+
+/* Error state after the placeholder showed: the error message and the placeholder share one full-width grid cell, so the block stays as tall as the placeholder made it and nothing below it moves */
+.insights-error-footprint {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+}
+
+.insights-error-footprint > * {
+    grid-area: 1 / 1;
+}
+
+/* The message keeps its own height at the top of the block */
+.insights-error-footprint > #insights-error {
+    align-self: start;
+}
+
+/* The placeholder only holds the space; nothing of it is seen */
+.insights-error-footprint > .insights-content {
+    visibility: hidden;
+}
+
+.insights-figure {
+    background: var(--bg-card);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-md);
+    padding: var(--space-4);
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    /* An unbroken name or long amount wraps inside the card instead of overflowing it */
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#alerts-list,
+#alert-notifications {
+    list-style: none;
+    padding: 0;
+    margin: 0;
+}
+
+.alert-item,
+.alert-notification {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border-bottom: var(--insights-divider-width) solid var(--border);
+}
+
+.alert-item:last-child,
+.alert-notification:last-child {
+    border-bottom: none;
+}
+
+/* A catalog instrument name in an alert row, a notification or the largest position: a long unbroken name wraps inside its row or card instead of widening it */
+.insights-instrument-name {
+    overflow-wrap: anywhere;
+}
+
+/* The text of the panel's feedback banners names the alert's instrument: a long unbroken name wraps there, so Dismiss stays inside the panel */
+#alerts-panel .status-message > span {
+    overflow-wrap: anywhere;
+}
+
+/* The triggered-alert Toast names an instrument: a long unbroken name wraps inside it, so its Dismiss button stays in view */
+/* Only that Toast uses the info variant, so every other Toast renders as before */
+.toast-info .toast-message {
+    overflow-wrap: anywhere;
+}
+
+/* The triggered-alert Toast's Dismiss is a full touch target on every screen, instead of the 24px square of every .toast-close */
+/* Negative margins of half the difference keep its 24px layout footprint: the Toast keeps its size and the close glyph its size and place, and the larger box reaches only into the Toast's padding and the gap beside the message */
+.toast-info .toast-close {
+    width: var(--insights-touch-target);
+    height: var(--insights-touch-target);
+    margin: calc((24px - var(--insights-touch-target)) / 2);
+}
+
+/* Keyboard focus ring of the alert buttons, the allocation scroll region and the alerts panel heading, which script focuses when a Dismiss or a settled action leaves no control to take focus */
+#alerts-panel .btn:focus-visible,
+#alerts-panel-heading:focus-visible,
+.insights-allocations-scroll:focus-visible {
+    outline: var(--insights-focus-ring-width) solid var(--border-focus);
+    outline-offset: var(--insights-focus-ring-offset);
+}
+
+/* The disclaimer and the current Portfolio Insights link: --accent text on their --accent-muted fill misses WCAG AA (4.5:1), so their text takes the lighter insights accent */
+/* Scoped by id, so .status-info and the active .nav-link keep their colours on every other screen; fill and border stay, and the link's icon follows the text colour */
+#insights-disclaimer,
+#nav-portfolio-insights.active {
+    color: var(--insights-accent-text);
+}
+
+/* Create alert and Delete: a white label on --accent or --danger misses WCAG AA (4.5:1), so both take darker fills at rest and on hover */
+/* Scoped to the panel, so every other .btn-primary and .btn-danger keeps its colours; disabled buttons keep the shared opacity, and the pressed rules below keep precedence */
+#alerts-panel .btn-primary {
+    background-color: var(--insights-primary-fill);
+    border-color: var(--insights-primary-fill);
+}
+
+#alerts-panel .btn-primary:hover:not(:disabled) {
+    background-color: var(--insights-primary-fill-hover);
+    border-color: var(--insights-primary-fill-hover);
+}
+
+#alerts-panel .btn-danger {
+    background-color: var(--insights-danger-fill);
+    border-color: var(--insights-danger-fill);
+}
+
+/* Delete dims on hover through its fill instead of the shared 0.85 opacity, which would blend the label into the card */
+#alerts-panel .btn-danger:hover:not(:disabled) {
+    opacity: 1;
+    background-color: var(--insights-danger-fill-hover);
+    border-color: var(--insights-danger-fill-hover);
+}
+
+/* Pressed alert buttons change colour only: no transition, no size change */
+#alerts-panel .btn-primary:active:not(:disabled) {
+    background-color: var(--accent-muted);
+    border-color: var(--accent);
+}
+
+#alerts-panel .btn-secondary:active:not(:disabled) {
+    background-color: var(--bg-surface);
+    border-color: var(--text-secondary);
+}
+
+#alerts-panel .btn-danger:active:not(:disabled) {
+    background-color: var(--danger-muted);
+    border-color: var(--danger);
+}
+
+/* Alert fields: hover as on .btn-secondary; focus keeps the focus border */
+/* Disabled and .error fields keep their own rules */
+#alerts-panel select:not(:disabled):not(.error):hover,
+#alerts-panel input[type="text"]:not(:disabled):not(.error):hover {
+    border-color: var(--text-secondary);
+}
+
+#alerts-panel select:not(:disabled):not(.error):focus,
+#alerts-panel input[type="text"]:not(:disabled):not(.error):focus {
+    border-color: var(--border-focus);
+}
+
+/* Focused .error alert fields keep the error border; the focus shadow still applies */
+#alerts-panel select.error:focus,
+#alerts-panel input[type="text"].error:focus {
+    border-color: var(--danger);
+}
+
+/* Pressed alert fields add the hover surface to the focus border */
+/* Background colour only, so the select arrow image stays */
+#alerts-panel select:not(:disabled):not(.error):active,
+#alerts-panel input[type="text"]:not(:disabled):not(.error):active {
+    border-color: var(--border-focus);
+    background-color: var(--bg-hover);
+}
+
+/* Alert receipts and loading messages: --text-secondary meets WCAG AA (4.5:1) on the card; --text-muted does not */
+/* Scoped to the panel, so .form-hint and .empty-state keep their colour on every other screen */
+#alerts-panel .form-hint,
+#alerts-panel .alerts-loading {
+    color: var(--text-secondary);
+}
+
+/* Alert form fields as wide as the Deposit and Withdraw fields, not the panel */
+#alert-form {
+    width: 100%;
+    max-width: var(--insights-alert-form-max-width);
+}
+
+/* Each row's and notification's actions stay near its text on wide screens */
+#alerts-list,
+#alert-notifications {
+    max-width: var(--insights-alert-list-max-width);
+}
+
+/* Narrow screens: every alerts control is a full touch target */
+/* Height only: each alerts button's label and padding already exceed the target width, and an explicit min-width would let a button in a non-wrapping row (the Dismiss feedback) shrink below its label */
+@media (max-width: 768px) {
+    #alerts-panel .btn,
+    #alerts-panel select,
+    #alerts-panel input[type="text"] {
+        min-height: var(--insights-touch-target);
+    }
+}
+
+/* The Portfolio Insights sidebar link is a full touch target at every width; .nav-link centres its icon and label in the taller box */
+/* Height only: the link is already wider than the target in the column and in the row */
+#nav-portfolio-insights {
+    min-height: var(--insights-touch-target);
+}
+
+/* Mobile sidebar row: the Portfolio Insights entry takes no width in the row's flex sizing, so the five existing links keep the sizes and wrapping they have without it */
+/* The entry is laid out after the five links and is reached by the row's existing horizontal scroll */
+@media (max-width: 768px) {
+    /* No flex basis and no intrinsic width; the negative start margin cancels the row gap the entry adds (layout.css: .sidebar-nav ul gap) */
+    /* No intrinsic height either, so the taller link adds nothing to the row's height: the row keeps the height the five links give it, and the item is stretched to it */
+    /* A row of the link and its end spacer, both overflowing the item from its top, where the other links sit in their items */
+    .sidebar-nav li:has(> #nav-portfolio-insights) {
+        display: flex;
+        align-items: flex-start;
+        flex: 0 0 0;
+        min-width: 0;
+        contain: size;
+        margin-inline-start: calc(-1 * var(--space-1));
+    }
+
+    /* The link overflows its zero-width item on one line without shrinking, restores the row gap before it, and keeps the sidebar's end padding in view when keyboard focus or the current-page reveal scrolls it into the row */
+    /* Its touch target extends it equally above and below the height of the other links, one line inside the .nav-link block padding of --space-2 (layout.css), so its label stays level with theirs; the overflow stays inside the .sidebar-nav block padding, so the row neither grows nor scrolls vertically */
+    #nav-portfolio-insights {
+        flex-shrink: 0;
+        width: max-content;
+        margin-inline-start: var(--space-1);
+        margin-block-start: min(
+            0px,
+            (1lh + 2 * var(--space-2) - var(--insights-touch-target)) / 2
+        );
+        scroll-margin-inline: var(--space-2);
+    }
+
+    /* Extends the row's scroll range past the link by the sidebar's end padding, so its focus ring stays in view at the end of the row */
+    /* It follows the link instead of sitting inside it, so the link's focus ring outlines the link alone, as on the five existing links */
+    .sidebar-nav li:has(> #nav-portfolio-insights)::after {
+        content: "";
+        flex: 0 0 var(--space-2);
+        block-size: 1px;
+    }
+}
