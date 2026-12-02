@@ -19,7 +19,12 @@ import {
 import userEvent from "@testing-library/user-event"
 import type { PropsWithChildren } from "react"
 import type { MockInstance } from "vitest"
-import type { Alert, CreateAlertRequest } from "../../api/alerts/types"
+import type {
+    Alert,
+    AlertDirection,
+    AlertType,
+    CreateAlertRequest,
+} from "../../api/alerts/types"
 import { BizEvents } from "../../api/bizEvents"
 import { ApiError } from "../../api/http"
 import type { Instrument } from "../../api/instrument/types"
@@ -352,14 +357,13 @@ async function waitForInitialLoad(): Promise<void> {
 
 async function fillAndSubmit(
     user: User,
-    thresholdText = THRESHOLD_TEXT
+    thresholdText = THRESHOLD_TEXT,
+    type: AlertType = "TARGET_PRICE",
+    direction: AlertDirection = "ABOVE"
 ): Promise<void> {
-    await user.selectOptions(
-        screen.getByLabelText("Alert type"),
-        "TARGET_PRICE"
-    )
+    await user.selectOptions(screen.getByLabelText("Alert type"), type)
     await user.selectOptions(screen.getByLabelText("Instrument"), INSTRUMENT_ID)
-    await user.selectOptions(screen.getByLabelText("Direction"), "ABOVE")
+    await user.selectOptions(screen.getByLabelText("Direction"), direction)
     await user.type(screen.getByLabelText("Threshold"), thresholdText)
     await user.click(screen.getByRole("button", { name: "Create alert" }))
 }
@@ -914,7 +918,7 @@ describe("Alert mutations", () => {
             type: "TARGET_PRICE",
             instrumentId: INSTRUMENT_ID,
             direction: "ABOVE",
-            threshold: createdAlert.threshold,
+            threshold: THRESHOLD_TEXT,
         })
     })
 
@@ -942,7 +946,7 @@ describe("Alert mutations", () => {
                         type: "TARGET_PRICE",
                         instrumentId: INSTRUMENT_ID,
                         direction: "ABOVE",
-                        threshold: 105.5,
+                        threshold: "105.5",
                     },
                 ],
             ])
@@ -951,6 +955,68 @@ describe("Alert mutations", () => {
             delete window.dynatrace
         }
     })
+
+    // The 201 carries each boundary as a JSON number token, which
+    // `response.json()` reads as `10000000000` or `-10000000000`; the event
+    // still reports the exact text the request carried.
+    it.each([
+        {
+            type: "TARGET_PRICE",
+            direction: "ABOVE",
+            threshold: "9999999999.99999999",
+        },
+        {
+            type: "PROFIT_LOSS",
+            direction: "BELOW",
+            threshold: "-9999999999.99999999",
+        },
+    ] as const)(
+        "createAlert_boundaryThreshold_sendsExactThresholdText ($type $direction $threshold)",
+        async ({ type, direction, threshold }) => {
+            createSpy.mockRestore()
+            const sendBizEvent = vi.fn<(type: string, body: unknown) => void>()
+            window.dynatrace = { sendBizEvent }
+            try {
+                // `undefined` drops the member, so the token is spliced in
+                // unquoted, as the broker writes it.
+                const head = JSON.stringify({
+                    ...createdAlert,
+                    type,
+                    direction,
+                    threshold: undefined,
+                })
+                stubFetch({
+                    [CREATE]: () => ({
+                        status: 201,
+                        text: `${head.slice(0, -1)},"threshold":${threshold}}`,
+                    }),
+                })
+                const user = userEvent.setup({ delay: null })
+                renderPanel(client)
+                await waitForInitialLoad()
+
+                await fillAndSubmit(user, threshold, type, direction)
+                await screen.findByText(createdAlert.id, { selector: "output" })
+
+                expect(sendBizEvent.mock.calls).toEqual([
+                    [
+                        "com.easytrade.alert.create",
+                        {
+                            accountId: ACCOUNT_ID,
+                            alertId: createdAlert.id,
+                            type,
+                            instrumentId: INSTRUMENT_ID,
+                            direction,
+                            threshold,
+                        },
+                    ],
+                ])
+            } finally {
+                // jsdom does not define the global; no other case expects it.
+                delete window.dynatrace
+            }
+        }
+    )
 
     // The confirmation reports the token the body carried, not the typed text.
     it("createAlert_nonCanonicalThreshold_reportsSentToken", async () => {

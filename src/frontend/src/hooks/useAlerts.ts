@@ -423,6 +423,9 @@ export function useCreateAlertMutation(accountId: string) {
             // `createAlert` spliced into the body, whatever text the caller
             // passed.
             setCreated({ alert, thresholdText: threshold })
+            // The event carries that token too: `alert.threshold` is the
+            // display-only Number parsed from the 201, which would report
+            // `9999999999.99999999` as `10000000000`.
             // The event is best effort, and its `reportError` fallback can
             // throw as well. That throw is logged whole rather than
             // propagated (an exception to the propagate-errors convention):
@@ -435,7 +438,7 @@ export function useCreateAlertMutation(accountId: string) {
                     type: alert.type,
                     instrumentId: alert.instrumentId,
                     direction: alert.direction,
-                    threshold: alert.threshold,
+                    threshold,
                 })
             } catch (error) {
                 console.error(

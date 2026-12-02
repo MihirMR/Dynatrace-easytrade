@@ -99,7 +99,12 @@ export class BizEvents {
         type: AlertType
         instrumentId: string
         direction: AlertDirection
-        threshold: number
+        /**
+         * The exact normalised decimal text the create request carried, so
+         * the event is lossless: a Number would turn `9999999999.99999999`
+         * into `10000000000`.
+         */
+        threshold: string
     }): void {
         this.sendBizEvent("com.easytrade.alert.create", body)
     }

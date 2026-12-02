@@ -1023,7 +1023,8 @@ capture rule is needed:
 - `com.easytrade.portfolio-insights.view` - once per successful page load, with
   `accountId`, `holdingCount` and `riskLevel`.
 - `com.easytrade.alert.create` - after a successful create (201), with `accountId`,
-  `alertId`, `type`, `instrumentId`, `direction` and `threshold`.
+  `alertId`, `type`, `instrumentId`, `direction` and `threshold`, the exact submitted
+  decimal as a string.
 
 ## Body types
 
