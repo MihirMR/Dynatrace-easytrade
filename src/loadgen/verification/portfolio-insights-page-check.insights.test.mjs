@@ -292,11 +292,12 @@ const HOLDER_AT_LOSS = {
 }
 
 for (const [pnlText, mismatched] of [
-    ["-$1.57", []],
     // FormatterContext's own format for a value below 0.01, as every loss is.
-    ["-$1.56839895", ["#insights-unrealized-pnl"]],
+    ["-$1.56839895", []],
+    // The loss rounded to two places is not what FormatterContext gives it.
+    ["-$1.57", ["#insights-unrealized-pnl"]],
 ]) {
-    test(`compareInsights_lossPnl_expectsTwoPlacesAfterSign (${pnlText})`, async () => {
+    test(`compareInsights_lossPnl_expectsFormatterContextOutput (${pnlText})`, async () => {
         const dom = {
             ...HOLDER_DOM,
             unrealizedPnl: pnlText,

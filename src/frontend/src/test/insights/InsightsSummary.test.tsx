@@ -97,26 +97,22 @@ const pnlColours: ReadonlyArray<{
     },
 ]
 
-// A loss shows the format of the gain of the same size, signed.
-const pnlAmounts: ReadonlyArray<{ sign: string; pnl: number; text: string }> = [
-    { sign: "gain", pnl: 8.04, text: "$8.04" },
-    { sign: "loss", pnl: -1.56839895, text: "-$1.57" },
-    { sign: "zero", pnl: 0, text: "$0" },
-]
-
-// Below one cent the amount is rounded to whole cents: from half a cent it
-// shows one cent, signed for a loss; below that the unsigned zero. Its
-// colour still follows the received sign.
-const subCentPnls: ReadonlyArray<{
+// The P/L goes to formatCurrency as received, which gives every value below
+// 0.01, and so every loss, its significant-digits format: a loss or a
+// sub-cent amount keeps its digits. Its colour follows the received sign.
+const signedPnls: ReadonlyArray<{
     pnl: number
-    expected: { text: string; className: string }
+    expected: { text: string; className: string | null }
 }> = [
-    { pnl: 0.006, expected: { text: "$0.01", className: "text-success" } },
-    { pnl: -0.006, expected: { text: "-$0.01", className: "text-danger" } },
-    { pnl: 0.005, expected: { text: "$0.01", className: "text-success" } },
-    { pnl: -0.005, expected: { text: "-$0.01", className: "text-danger" } },
-    { pnl: 0.004, expected: { text: "$0", className: "text-success" } },
-    { pnl: -0.004, expected: { text: "$0", className: "text-danger" } },
+    { pnl: -0.004, expected: { text: "-$0.004", className: "text-danger" } },
+    { pnl: -7.5, expected: { text: "-$7.5", className: "text-danger" } },
+    {
+        pnl: -1.56839895,
+        expected: { text: "-$1.56839895", className: "text-danger" },
+    },
+    { pnl: 0.004, expected: { text: "$0.004", className: "text-success" } },
+    { pnl: 8.04, expected: { text: "$8.04", className: "text-success" } },
+    { pnl: 0, expected: { text: "$0", className: null } },
 ]
 
 /** The production formatter, so expectations follow the FormatterContext contract. */
@@ -184,18 +180,6 @@ function readRenderedSummary(): RenderedSummary {
     }
 }
 
-/**
- * Signed money as `InsightsSummary` writes it: the sign, then the magnitude,
- * rounded to whole cents below one cent; a magnitude rounded to 0 is unsigned.
- */
-function signedCurrency(n: number, { formatCurrency }: Formatter): string {
-    const absolute = Math.abs(n)
-    const magnitude =
-        absolute < 0.01 ? Math.round(absolute * 100) / 100 : absolute
-    const text = formatCurrency(magnitude)
-    return n < 0 && magnitude > 0 ? `-${text}` : text
-}
-
 function expectedSummary(
     insights: PortfolioInsights,
     formatter: Formatter
@@ -205,10 +189,7 @@ function expectedSummary(
         figures: {
             "insights-total-value": formatCurrency(insights.totalValue),
             "insights-total-invested": formatCurrency(insights.totalInvested),
-            "insights-unrealized-pnl": signedCurrency(
-                insights.unrealizedPnl,
-                formatter
-            ),
+            "insights-unrealized-pnl": formatCurrency(insights.unrealizedPnl),
             "insights-unrealized-pnl-percent": formatPercent(
                 insights.unrealizedPnlPercent / 100
             ),
@@ -293,24 +274,20 @@ describe("InsightsSummary", () => {
         }
     )
 
-    it.each(pnlAmounts)(
-        "insightsSummary_pnlSign_showsSignedAmountInGainFormat ($sign)",
-        ({ pnl, text }) => {
-            renderSummary({ ...twoHoldings, unrealizedPnl: pnl })
-
-            expect(textOf("insights-unrealized-pnl")).toBe(text)
-        }
-    )
-
-    it.each(subCentPnls)(
-        "insightsSummary_pnlBelowOneCent_showsWholeCentsColouredBySign ($pnl)",
+    // The literal text is also the production formatter's output for the
+    // value, so the page shows exactly what FormatterContext gives it.
+    it.each(signedPnls)(
+        "insightsSummary_signedPnl_showsSharedFormatterOutputColouredBySign ($pnl)",
         ({ pnl, expected }) => {
+            const { formatCurrency } = productionFormatter()
+
             renderSummary({ ...twoHoldings, unrealizedPnl: pnl })
 
             expect({
                 text: textOf("insights-unrealized-pnl"),
                 className: classOf("insights-unrealized-pnl"),
-            }).toEqual(expected)
+                formatterText: formatCurrency(pnl),
+            }).toEqual({ ...expected, formatterText: expected.text })
         }
     )
 

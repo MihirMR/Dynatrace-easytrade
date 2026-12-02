@@ -1,6 +1,5 @@
 import type { PortfolioInsights } from "../../api/portfolioInsights/types"
 import { useFormatter } from "../../contexts/FormatterContext/context"
-import type { IFormatterContext } from "../../contexts/FormatterContext/types"
 import { containBidiText } from "../../utils/alertValidation"
 import { AllocationTable, AllocationTableHead } from "./AllocationTable"
 import { RiskBadge } from "./RiskBadge"
@@ -36,31 +35,13 @@ function pnlClassName(signedValue: number): string | undefined {
 }
 
 /**
- * Signed money through `formatCurrency`, which gives every value below 0.01,
- * and so every loss, its significant-digits format. Formatting the magnitude
- * and writing the sign in front shows a loss with two places as a gain is
- * shown. A magnitude below one cent is first rounded to whole cents, so from
- * half a cent it shows as `$0.01`, after a minus for a loss, and below that
- * as the formatter's zero, `$0`, unsigned, as a P/L of exactly 0 shows.
- */
-function formatSignedCurrency(
-    formatCurrency: IFormatterContext["formatCurrency"],
-    n: number
-): string {
-    const absolute = Math.abs(n)
-    const magnitude =
-        absolute < 0.01 ? Math.round(absolute * 100) / 100 : absolute
-    const text = formatCurrency(magnitude)
-    return n < 0 && magnitude > 0 ? `-${text}` : text
-}
-
-/**
  * Figures, risk and allocations of `GET /v1/portfolio/insights/{accountId}`.
  * Every number is the broker's, formatted through `FormatterContext` and never
- * recomputed; percents arrive in percent and are passed to `formatPercent` as
- * ratios, and the signed P/L is formatted by `formatSignedCurrency`. Each
- * id-bearing element holds only its formatted value, because the browser
- * check compares that text with the response.
+ * recomputed: every money figure, the signed P/L included, goes to
+ * `formatCurrency` as received, and percents arrive in percent and are passed
+ * to `formatPercent` as ratios. Each id-bearing element holds only its
+ * formatted value, because the browser check compares that text with the
+ * response.
  */
 export function InsightsSummary({ insights }: { insights: PortfolioInsights }) {
     const { formatCurrency, formatPercent } = useFormatter()
@@ -101,7 +82,7 @@ export function InsightsSummary({ insights }: { insights: PortfolioInsights }) {
                         id="insights-unrealized-pnl"
                         className={pnlClassName(unrealizedPnl)}
                     >
-                        {formatSignedCurrency(formatCurrency, unrealizedPnl)}
+                        {formatCurrency(unrealizedPnl)}
                     </span>
                 </div>
                 <div className="insights-figure">
