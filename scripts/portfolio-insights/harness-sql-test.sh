@@ -12,7 +12,11 @@
 #     chunk's query, a non-canonical id is refused before any SQL reaches the database, a
 #     failing client is a failed count that carries the client's error, and, with the client
 #     timeouts lowered, a count that outlasts them fails as the client's own timeout, well before
-#     the call limit, and leaves no client running in the container.
+#     the call limit, and leaves no client running in the container;
+#   - db_query of perf.sh and db_count_ids of loadgen-check.sh on SQL Server, while the slow
+#     query's client runs: a probe inside the container compares its process list with the
+#     container's own SA password and returns only counts, which show that sqlcmd running, no
+#     process whose arguments hold that password and no sqlcmd -P option.
 # One disposable container per dialect runs an image built from src/db/mssql or src/db/postgres,
 # so the schema of this checkout is the one queried. The checkout's perf.sh and loadgen-check.sh
 # are sourced, each in its own subshell, and their helpers run unchanged. Only the Compose
@@ -54,8 +58,9 @@ PERF_SH="scripts/portfolio-insights/perf.sh"
 LOADGEN_CHECK_SH="scripts/portfolio-insights/loadgen-check.sh"
 DIALECTS=(mssql postgres)
 # A container's initialisation raises no event to wait on, so readiness is polled every
-# POLL_STEP_SECONDS up to a deadline, as the harnesses themselves wait. The testing convention's
-# rule against sleeping cannot be met by this wait; nothing else in this file waits.
+# POLL_STEP_SECONDS up to a deadline, as the harnesses themselves wait, and so is the container's
+# process list while a slow query's client runs. The testing convention's rule against sleeping
+# cannot be met by these waits; nothing else in this file waits.
 READY_TIMEOUT_SECONDS=300
 POLL_STEP_SECONDS=2
 # The PostgreSQL entrypoint runs the init scripts on a temporary server that accepts local
@@ -65,6 +70,9 @@ PG_INIT_DONE='PostgreSQL init process complete'
 # lower them, and the marker that names that query's client in the container's process list.
 SLOW_CLIENT_TIMEOUT_SECONDS=2
 SLOW_QUERY_MARKER="harness_sql_test_slow_query"
+# The longest the argument check lists the container's processes for that client: the harnesses'
+# 60 s call limit, by which the helper has returned.
+CLIENT_WATCH_TIMEOUT_SECONDS=60
 # loadgen-check.sh's ID_CHUNK_SIZE; the chunk check also compares the sourced value with it.
 CHUNK_SIZE=100
 CHUNK_SEED_COUNT=150
@@ -271,7 +279,7 @@ db_try() {
     if [[ "$1" == mssql ]]; then
         # shellcheck disable=SC2016 # $SA_PASSWORD and $1 expand in the container's shell.
         docker exec "${db_container[mssql]}" bash -c \
-            '/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -b -h -1 -W -Q "$1"' \
+            'SQLCMDPASSWORD="$SA_PASSWORD" /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -d TradeManagement -b -h -1 -W -Q "$1"' \
             _ "SET NOCOUNT ON; $2" >"$run_dir/sql.out" 2>&1 </dev/null
     else
         docker exec "${db_container[postgres]}" psql -v ON_ERROR_STOP=1 -U postgres -d TradeManagement -At -c "$2" \
@@ -559,7 +567,7 @@ postgres_ready="postgresContainer_freshStart_createsAlertsTable"
 
 # SQL Server requires upper case, lower case, a digit and a symbol; the random part makes the
 # password unique per run. It reaches docker only through the environment, never the command
-# line, and the helpers read it inside the container.
+# line, and the helpers and the argument check read it only inside the container.
 if ! random_hex="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')" ||
     [[ ! "$random_hex" =~ ^[0-9a-f]{32}$ ]]; then
     abort "$mssql_ready" "could not read 16 random bytes from /dev/urandom for the database passwords"
@@ -885,6 +893,100 @@ for dialect in "${DIALECTS[@]}"; do
     if [[ ! "$seconds" =~ ^[0-9]+$ || ! "$REPLY" =~ ^[0-9]+$ || "$seconds" -ge "$REPLY" ]]; then
         reasons+=("$dialect: took [${seconds}] s, not less than the [${REPLY}] s at which the call gets TERM")
     fi
+done
+conclude "$check"
+
+# ---------------------------------------------------------------------------------------------
+# perf.sh and loadgen-check.sh: the SQL Server client's arguments
+
+check="dbQuery_mssqlClientRunning_argvHoldsNoPassword"
+# perf.sh and loadgen-check.sh each carry their own copy of db_query, so one row runs each. The
+# helper runs its slow query as a background job while argv_probe reads the container's process
+# list every POLL_STEP_SECONDS, until it shows that query's sqlcmd, the helper has written its
+# status (its client has ended), or CLIENT_WATCH_TIMEOUT_SECONDS have passed. In the last list
+# read, no process's arguments may hold the container's SA password, and no command line naming
+# sqlcmd may carry a -P option. The password is compared only inside the container: it never
+# reaches a host process's arguments or a host file, and only the probe's three counts reach the
+# host, so no PASS or FAIL line can show it.
+#
+# argv_probe runs in the container's sh with the query marker as $1. It reads `ps -eo args` once
+# and counts with case patterns alone, so no other program is given the password: the sqlcmd
+# command lines that hold the marker, the lines that hold the container's SA_PASSWORD, and the
+# sqlcmd command lines that carry " -P ". It prints them as one "clients=N password=N options=N"
+# line. An empty SA_PASSWORD would match every line, so the probe refuses it instead. sh runs
+# the loop of a pipeline in a subshell, so the counts are printed in the same group as the loop.
+# shellcheck disable=SC2016 # $SA_PASSWORD, $1 and the probe's own variables expand in the container's shell.
+argv_probe='if [ -z "$SA_PASSWORD" ]; then
+    echo "SA_PASSWORD is empty in the container"
+    exit 3
+fi
+if ! list="$(ps -eo args)"; then
+    echo "ps -eo args failed"
+    exit 3
+fi
+printf "%s\n" "$list" | {
+    clients=0 password=0 options=0
+    while IFS= read -r line; do
+        case "$line" in
+            "/opt/mssql-tools/bin/sqlcmd "*"$1"*) clients=$((clients + 1)) ;;
+        esac
+        case "$line" in
+            *"$SA_PASSWORD"*) password=$((password + 1)) ;;
+        esac
+        case "$line" in
+            "/opt/mssql-tools/bin/sqlcmd "*" -P "*) options=$((options + 1)) ;;
+        esac
+    done
+    echo "clients=$clients password=$password options=$options"
+}'
+for row in "perf.sh db_query" "loadgen-check.sh db_count_ids"; do
+    new_case_dir
+    if [[ "$row" == "perf.sh db_query" ]]; then
+        run_slow_db_query mssql "${db_container[mssql]}" "${slow_sql[mssql]}" &
+    else
+        printf '%s\n' "$ARMED_REV1_ID" >"$case_dir/ids"
+        run_slow_db_count_ids mssql "${db_container[mssql]}" "${slow_count_prefix[mssql]}" &
+    fi
+    helper_job=$!
+    deadline=$((SECONDS + CLIENT_WATCH_TIMEOUT_SECONDS))
+    while true; do
+        # Each read replaces the last one's counts; a read that is not exactly the probe's count
+        # line keeps none and leaves a reason naming what the probe printed.
+        clients=0
+        password_lines="none"
+        option_lines="none"
+        probe_error=""
+        probe_status=0
+        probe_out="$(docker exec "${db_container[mssql]}" sh -c "$argv_probe" _ "$SLOW_QUERY_MARKER" \
+            2>&1 </dev/null)" || probe_status=$?
+        probe_out="${probe_out//$'\r'/}"
+        if [[ $probe_status -eq 0 &&
+            "$probe_out" =~ ^clients=(0|[1-9][0-9]*)\ password=(0|[1-9][0-9]*)\ options=(0|[1-9][0-9]*)$ ]]; then
+            clients="${BASH_REMATCH[1]}"
+            password_lines="${BASH_REMATCH[2]}"
+            option_lines="${BASH_REMATCH[3]}"
+        else
+            probe_error="the argument probe exited ${probe_status} and printed [${probe_out//$'\n'/ }] instead of its counts"
+        fi
+        if [[ "$clients" -gt 0 || -f "$case_dir/status" || $SECONDS -ge $deadline ]]; then
+            break
+        fi
+        sleep "$POLL_STEP_SECONDS"
+    done
+    seen="no"
+    if [[ "$clients" -gt 0 ]]; then
+        seen="yes"
+    fi
+    if [[ -n "$probe_error" ]]; then
+        reasons+=("${row}: ${probe_error}")
+    fi
+    # The job's own status is the runner's; the helper's is the one it wrote.
+    wait "$helper_job" || true
+    read_result status
+    helper_status="${REPLY:-none: $(one_line "$case_dir/subshell.err")}"
+    count_lines "$case_dir/routed"
+    expect "$row" "status=1 queries=1 client seen=yes password lines=0 sqlcmd -P lines=0" \
+        "status=${helper_status} queries=${REPLY} client seen=${seen} password lines=${password_lines} sqlcmd -P lines=${option_lines}"
 done
 conclude "$check"
 

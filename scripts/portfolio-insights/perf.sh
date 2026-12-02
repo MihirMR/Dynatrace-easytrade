@@ -1051,8 +1051,10 @@ wait_cycle_line() {
 # db_query SQL: runs one read-only query through the db container's own client and prints one
 # line per row, lower-cased, without carriage returns or blank lines. A SQL error exits
 # non-zero. The SA password expands inside the container from its own SA_PASSWORD, so it never
-# appears on the host, in this script or in its output; PostgreSQL uses the container's local
-# postgres role. The exec has ended within DOCKER_CALL_TIMEOUT_SECONDS (compose), with status 124
+# appears on the host, in this script or in its output, and reaches sqlcmd through
+# SQLCMDPASSWORD in its environment, never its arguments, so a process listing in the container
+# does not show it; PostgreSQL uses the container's local postgres role. The exec has ended
+# within DOCKER_CALL_TIMEOUT_SECONDS (compose), with status 124
 # or 137 when cut off, and the client itself gives up after DB_LOGIN_TIMEOUT_SECONDS to log in
 # and DB_QUERY_TIMEOUT_SECONDS to run the query, so no query outlives the call. sqlcmd cancels a
 # query at its timeout and prints "Timeout expired", but then never exits, so the container's
@@ -1064,7 +1066,7 @@ db_query() {
         mssql)
             # shellcheck disable=SC2016 # $SA_PASSWORD, $1 and $rc expand in the container's shell.
             compose exec -T db sh -c \
-                'timeout -s KILL '"$client_limit"' /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -l '"$DB_LOGIN_TIMEOUT_SECONDS"' -t '"$DB_QUERY_TIMEOUT_SECONDS"' -b -h -1 -W -Q "$1"; rc=$?; if [ "$rc" -eq 137 ]; then echo "sqlcmd had not exited '"$client_limit"' s after it started" >&2; rc=1; fi; exit "$rc"' \
+                'SQLCMDPASSWORD="$SA_PASSWORD" timeout -s KILL '"$client_limit"' /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -d TradeManagement -l '"$DB_LOGIN_TIMEOUT_SECONDS"' -t '"$DB_QUERY_TIMEOUT_SECONDS"' -b -h -1 -W -Q "$1"; rc=$?; if [ "$rc" -eq 137 ]; then echo "sqlcmd had not exited '"$client_limit"' s after it started" >&2; rc=1; fi; exit "$rc"' \
                 sh "SET NOCOUNT ON; $1"
             ;;
         postgres)

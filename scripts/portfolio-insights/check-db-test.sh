@@ -140,7 +140,7 @@ one_line() {
 sql_or_abort() {
     local check="$1" query="$2"
     if ! docker exec "$container" bash -c \
-        "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"\$SA_PASSWORD\" -d TradeManagement -b -h -1 -W -Q \"\$1\"" \
+        "SQLCMDPASSWORD=\"\$SA_PASSWORD\" /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -d TradeManagement -b -h -1 -W -Q \"\$1\"" \
         _ "$query" >"$run_dir/sql.out" 2>&1; then
         abort "$check" "query failed: ${query} -> $(one_line "$run_dir/sql.out")"
     fi
@@ -372,6 +372,9 @@ conclude "$check"
 # the client's own status and stops at the row counts.
 check="checkDb_clientLoginFails_propagatesClientExitStatus"
 client_status=0
+# This client keeps -P because it mirrors the client form of the image's own _sqlcmd.sh, whose
+# exit status check-db.sh must propagate; it passes only the fixed WRONG_SA_PASSWORD, never the
+# container's SA password.
 docker exec -e "SA_PASSWORD=${WRONG_SA_PASSWORD}" "$container" bash -c \
     "/opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P \"\$SA_PASSWORD\" -d TradeManagement -Q 'SELECT 1'" \
     >"$run_dir/client.out" 2>&1 || client_status=$?

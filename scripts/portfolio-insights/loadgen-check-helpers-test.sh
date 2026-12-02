@@ -2144,7 +2144,7 @@ exec
 db
 sh
 -c
-timeout -s KILL 50 /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -l 15 -t 30 -b -h -1 -W -Q "$1"; rc=$?; if [ "$rc" -eq 137 ]; then echo "sqlcmd had not exited 50 s after it started" >&2; rc=1; fi; exit "$rc"
+SQLCMDPASSWORD="$SA_PASSWORD" timeout -s KILL 50 /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -d TradeManagement -l 15 -t 30 -b -h -1 -W -Q "$1"; rc=$?; if [ "$rc" -eq 137 ]; then echo "sqlcmd had not exited 50 s after it started" >&2; rc=1; fi; exit "$rc"
 sh
 SET NOCOUNT ON; SELECT 1
 --'

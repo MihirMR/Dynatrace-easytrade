@@ -1399,7 +1399,7 @@ db_query_case() {
     db_query "SELECT 1" >"$TEST_OUT" || true
     # shellcheck disable=SC2016 # $SA_PASSWORD, $1 and $rc are expanded by the container's shell.
     expect_file "mssql" "$STUB/exec.args" MSYS_NO_PATHCONV=1 "${COMPOSE_ARGS[@]}" exec -T db sh -c \
-        'timeout -s KILL 50 /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$SA_PASSWORD" -d TradeManagement -l 15 -t 30 -b -h -1 -W -Q "$1"; rc=$?; if [ "$rc" -eq 137 ]; then echo "sqlcmd had not exited 50 s after it started" >&2; rc=1; fi; exit "$rc"' \
+        'SQLCMDPASSWORD="$SA_PASSWORD" timeout -s KILL 50 /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -d TradeManagement -l 15 -t 30 -b -h -1 -W -Q "$1"; rc=$?; if [ "$rc" -eq 137 ]; then echo "sqlcmd had not exited 50 s after it started" >&2; rc=1; fi; exit "$rc"' \
         sh "SET NOCOUNT ON; SELECT 1"
     expect_file "mssql limit" "$STUB/timeouts" "-k 5 55"
     : >"$STUB/timeouts"

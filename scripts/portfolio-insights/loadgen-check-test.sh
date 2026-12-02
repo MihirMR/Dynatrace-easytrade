@@ -2533,7 +2533,10 @@ t_stats_line() {
 # t_flag_off_window BREAKDOWN [LINE...]: runs flag_off_window with the flag, loadgen and log reads
 # stubbed. Its B-flag-off.log holds the visit's skip line, no create, a cumulative stats line
 # whose breakdown, BREAKDOWN, flag_off_window saves as breakdown-B-flag-off.json, and then each
-# LINE, logged after that breakdown and before the stop.
+# LINE, logged after that breakdown and before the stop. T_FLAG_OFF_LOG, when "removed" or
+# "directory", removes that log once the window is closed, or puts a directory in its place,
+# before flag_off_window counts its lines; when "error-file", a directory takes the place of the
+# file that count writes grep's errors to.
 t_flag_off_window() {
     local line
     {
@@ -2570,8 +2573,13 @@ t_flag_off_window() {
     loadgen_logs() {
         cat "$RUN_DIR/fixture.log"
     }
+    # flag_off_window reports the ids it owned right after closing the window.
     report_new_owned() {
-        :
+        case "${T_FLAG_OFF_LOG:-}" in
+            removed) rm -f "$RUN_DIR/B-flag-off.log" ;;
+            directory) rm -f "$RUN_DIR/B-flag-off.log" && mkdir "$RUN_DIR/B-flag-off.log" ;;
+            error-file) mkdir "$RUN_DIR/B-flag-off.count-error.log" ;;
+        esac
     }
     flag_off_window
 }
@@ -3577,6 +3585,32 @@ test_flag_off_window_visitErrorAfterBreakdown_judgesFailRateThroughStop() {
             t_flag_off_window "$T_FLAG_OFF_BREAKDOWN"
         fi
         t_report_has "flag_off_window judges the failRate through the stop with $scenario" "$line"
+    done
+}
+
+test_flag_off_window_createdCount_judgesNoAlertCreatedFromReadableLog() {
+    local c scenario log outcome detail
+    # SCENARIO;LOG;OUTCOME;DETAIL: T_FLAG_OFF_LOG, the "no alert created" check's outcome, which
+    # is also the visit's verdict, and its detail, with {log} for the window log's path.
+    for c in "no create;;PASS;0 lines [$CREATED_MARKER]" \
+        "one create;;FAIL;1 lines [$CREATED_MARKER]" \
+        "the log removed;removed;FAIL;window log unreadable: {log}: counting its lines exited 2: grep: {log}: No such file or directory" \
+        "a directory for the log;directory;FAIL;window log unreadable: {log}: counting its lines exited 2: grep: {log}: Is a directory" \
+        "no file for grep's errors;error-file;FAIL;window log unreadable: {log}: counting its lines exited 1"; do
+        IFS=';' read -r scenario log outcome detail <<<"$c"
+        t_fresh_run_dir
+        detail="${detail//"{log}"/$RUN_DIR/B-flag-off.log}"
+        # The errors of a log removed or replaced, or of a count that could not run, stay in the
+        # run directory.
+        if [[ "$scenario" == "one create" ]]; then
+            T_FLAG_OFF_LOG="$log" t_flag_off_window "$T_FLAG_OFF_BREAKDOWN" \
+                "$(t_drain_resolved "$T_DRAIN_RUN_1" "$T_DRAIN_ALERT_1" ui)" 2>"$RUN_DIR/stderr"
+        else
+            T_FLAG_OFF_LOG="$log" t_flag_off_window "$T_FLAG_OFF_BREAKDOWN" 2>"$RUN_DIR/stderr"
+        fi
+        t_report_has "flag_off_window judges no alert created with $scenario" \
+            "$outcome flag-off no alert created: $detail"
+        t_eq "flag-off $VISIT verdict with $scenario" "$outcome" "$(verdict_of B-flag-off "$VISIT")"
     done
 }
 
